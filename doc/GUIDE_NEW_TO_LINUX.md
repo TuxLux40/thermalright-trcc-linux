@@ -48,7 +48,7 @@ cat /etc/os-release
 ```
 
 Look for the `NAME=` line. Common ones:
-- **Fedora** / **CachyOS** / **Nobara** → uses `dnf`
+- **Fedora** / **Nobara** → uses `dnf`
 - **Ubuntu** / **Debian** / **Pop!_OS** / **Linux Mint** → uses `apt`
 - **Arch** / **Manjaro** / **EndeavourOS** / **CachyOS** → uses `pacman`
 
@@ -56,32 +56,34 @@ Look for the `NAME=` line. Common ones:
 
 ## Step 3: Install TRCC
 
-Pick your distro and copy-paste **one line**. It auto-detects the latest version — no manual editing needed.
+Pick your distro and copy-paste **one line**. It always downloads the latest release — no manual editing needed.
 
 ### Arch / Manjaro / CachyOS / EndeavourOS
 ```bash
-curl -s https://api.github.com/repos/Lexonight1/thermalright-trcc-linux/releases/latest | grep -o 'https://.*pkg.tar.zst' | xargs wget -c && sudo pacman -U trcc-linux-*.pkg.tar.zst
+curl -LO https://github.com/Lexonight1/thermalright-trcc-linux/releases/latest/download/trcc-linux-latest-any.pkg.tar.zst && sudo pacman -U trcc-linux-latest-any.pkg.tar.zst
 ```
 
 ### Fedora / Nobara
 ```bash
-curl -s https://api.github.com/repos/Lexonight1/thermalright-trcc-linux/releases/latest | grep -o 'https://.*noarch.rpm' | xargs wget -c && sudo dnf install ./trcc-linux-*.rpm
+curl -LO https://github.com/Lexonight1/thermalright-trcc-linux/releases/latest/download/trcc-linux-latest.fc$(rpm -E %fedora).noarch.rpm && sudo dnf install ./trcc-linux-latest.fc*.noarch.rpm
 ```
 
-### Ubuntu (24.04+) / Debian 13+ / Pop!_OS / Linux Mint 22+
+### Ubuntu 25.10+ / Debian 13+
 ```bash
-curl -s https://api.github.com/repos/Lexonight1/thermalright-trcc-linux/releases/latest | grep -o 'https://.*_all.deb' | head -1 | xargs wget -c && sudo apt install -y ./trcc-linux_*_all.deb
+curl -LO https://github.com/Lexonight1/thermalright-trcc-linux/releases/latest/download/trcc-linux-latest_all.deb && sudo apt install -y ./trcc-linux-latest_all.deb
 ```
 
-### Ubuntu 22.04 / Debian 12 / Linux Mint 21 (legacy)
+### Ubuntu 22.04 / 24.04 / Debian 12 / Linux Mint 21–22 / Pop!_OS / Zorin (legacy)
 ```bash
-curl -s https://api.github.com/repos/Lexonight1/thermalright-trcc-linux/releases/latest | grep -o 'https://.*legacy_all.deb' | xargs wget -c && sudo apt install -y ./trcc-linux_*legacy_all.deb
+curl -LO https://github.com/Lexonight1/thermalright-trcc-linux/releases/latest/download/trcc-linux-latest.legacy_all.deb && sudo apt install -y ./trcc-linux-latest.legacy_all.deb
 ```
 
-### pip (any distro, if packages don't work)
+### pipx (any distro, if packages don't work)
 ```bash
-pip install trcc-linux
+pipx install trcc-linux
 ```
+
+Needs Python 3.10 or newer. Install the system packages first — your distro's section in the [Installation Guide](GUIDE_INSTALL.md#pypi-install-alternative) lists them.
 
 ---
 
@@ -90,8 +92,10 @@ pip install trcc-linux
 On Windows, the app just talks to USB devices. On Linux, you need to tell the system "this user is allowed to talk to this USB device." It's a one-time setup:
 
 ```bash
-sudo trcc system setup
+trcc system setup
 ```
+
+Run it as yourself, without `sudo`: it asks for your password itself for the parts that need administrator rights, and the per-user parts are skipped when it runs as root.
 
 Then restart your computer. That's it.
 
@@ -105,13 +109,9 @@ trcc gui
 
 You should see the same familiar interface you know from Windows. Click your device, pick a theme, done.
 
-**Want it to start automatically when you log in?**
-```bash
-trcc system autostart enable
-```
-
-This adds the autostart entry (no sudo needed). `trcc system autostart status`
-tells you whether it is on, and `disable` removes it again.
+**It starts automatically when you log in.** The first time you open `trcc gui`
+it turns autostart on (no sudo needed). `trcc system autostart status` tells you
+whether it is on, and `trcc system autostart disable` turns it off.
 
 ---
 
@@ -122,12 +122,15 @@ Run the built-in doctor to check all dependencies:
 trcc doctor
 ```
 
-You should see all `[OK]` entries. If something says `[FAIL]`, follow the suggestion it gives you.
+Each line starts with `[OK  ]`, `[WARN]` or `[FAIL]`. If something says `[FAIL]` or `[WARN]`, follow the `hint:` line printed under it, if there is one.
 
 To see your device:
 ```bash
 trcc detect
 ```
+
+Or let TRCC walk you through it: `trcc quickstart` runs the doctor, scans for
+devices and tells you what to do next. It is safe to run any time.
 
 ---
 
@@ -143,7 +146,7 @@ trcc detect
 
 **`~`** — Shorthand for your home folder. `~/.trcc/` means `/home/yourname/.trcc/`.
 
-**`pip`** — Python's package installer. If you installed via pip, you update with `pip install --upgrade trcc-linux`.
+**`pip` / `pipx`** — Python's package installers. If you installed via pipx, you update with `pipx upgrade trcc-linux` (via pip: `pip install --upgrade trcc-linux`).
 
 ---
 
@@ -151,14 +154,14 @@ trcc detect
 
 ### "Permission denied" or device not found
 ```bash
-sudo trcc system setup
+trcc system setup
 ```
 Then restart your computer.
 
 ### Screen stays on the splash/boot logo
 Run `trcc doctor` and check for `[FAIL]` entries. Most common fix:
 ```bash
-sudo trcc system setup
+trcc system setup
 ```
 
 ### "command not found: trcc"
@@ -177,14 +180,14 @@ trcc gui --decorated
 ### Device disconnects every 30 seconds
 Update your udev rules — this was fixed in v9.2.10:
 ```bash
-sudo trcc system setup
+trcc system setup
 ```
 
 ### Need more help?
 ```bash
 trcc report
 ```
-This generates a diagnostic report. Paste it in a [GitHub issue](https://github.com/Lexonight1/thermalright-trcc-linux/issues) and we'll help you out.
+This saves a diagnostic report, `trcc-report.txt`, in your home folder. Attach it to a [GitHub issue](https://github.com/Lexonight1/thermalright-trcc-linux/issues) and we'll help you out.
 
 ---
 
@@ -219,12 +222,13 @@ Everything you could do on Windows works on Linux:
 | Launch GUI | `trcc gui` |
 | Detect devices | `trcc detect` |
 | Check health | `trcc doctor` |
-| Set up permissions | `sudo trcc system setup` |
+| Set up permissions | `trcc system setup` |
 | Generate bug report | `trcc report` |
-| Update (Arch) | `sudo pacman -U trcc-linux-*.pkg.tar.zst` |
-| Update (Fedora) | `sudo dnf install ./trcc-linux-*.rpm` |
-| Update (Ubuntu) | `sudo apt install ./trcc-linux_*.deb` |
-| Update (pip) | `pip install --upgrade trcc-linux` |
+| Guided first run | `trcc quickstart` |
+| Where my files and logs are | `trcc system paths` |
+| The upgrade command for my install | `trcc system upgrade` |
+| Update (Arch / Fedora / Ubuntu) | re-run the Step 3 line for your distro — it always fetches the latest |
+| Update (pipx) | `pipx upgrade trcc-linux` |
 | Start API server | `trcc serve` |
 | Interactive shell | `trcc shell` |
 

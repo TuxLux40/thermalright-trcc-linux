@@ -8,8 +8,6 @@ Every panel:
 * holds the ``BusBridge`` (so it can subscribe to typed Qt signals
   forwarded from the EventBus);
 * implements ``_setup_ui()`` to build its widget tree;
-* may override ``apply_language(code)`` to re-render localized strings
-  (default no-op);
 * may override ``get_state()`` / ``set_state(dict)`` for save / restore.
 
 Why a metaclass-style enforcement: legacy hit ``TypeError`` when QFrame
@@ -31,11 +29,13 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QFrame, QWidget
 
 from ...core.results import Result
+from ..device_selection import DeviceSelection
 from ..qt_periodic import PeriodicUpdater
+from ..qt_shown import TicksWhileShown
 
 if TYPE_CHECKING:
-    from ...app import App
     from ...core.commands import Command
+    from ...core.ports import CommandBus
     from ..bus_bridge import BusBridge
 
 log = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 R = TypeVar("R", bound=Result)
 
 
-class BasePanel(QFrame):
+class BasePanel(TicksWhileShown, QFrame):
     """Common QFrame substrate for every TRCC GUI panel.
 
     Subclasses receive ``app`` + ``bus`` via __init__, build their UI in
@@ -59,14 +59,21 @@ class BasePanel(QFrame):
 
     def __init__(
         self,
-        app: App,
+        app: CommandBus,
         bus: BusBridge,
         parent: QWidget | None = None,
+        *,
+        selection: DeviceSelection | None = None,
     ) -> None:
-        log.debug("__init__: app=%s bus=%s", app, bus)
+        log.debug("__init__: app=%s bus=%s selection=%s", app, bus, selection)
         super().__init__(parent)
         self._app = app
         self._bus = bus
+        # Assigned BEFORE _setup_ui(): panels build their picker in there and
+        # hand it this selection.  A panel built without one (every test that
+        # constructs a panel bare) gets a private selection and behaves as it
+        # always did -- MainWindow is what makes them share.
+        self._selection = selection or DeviceSelection(self)
         self._updates = PeriodicUpdater(self)
         self._setup_ui()
 
@@ -97,11 +104,6 @@ class BasePanel(QFrame):
             f"{type(self).__name__} must implement _setup_ui()"
         )
 
-    def apply_language(self, lang: str) -> None:
-        """Re-render localized strings.  Default no-op."""
-        log.debug("apply_language: lang=%s", lang)
-        del lang
-
     def get_state(self) -> dict:
         """Serialize panel state for save / restore.  Default empty."""
         log.debug("get_state")
@@ -120,7 +122,24 @@ class BasePanel(QFrame):
         return self._app.dispatch(command)
 
     @property
-    def app(self) -> App:
+    def device_key(self) -> str:
+        """The device this panel edits — one per window, not per widget.
+
+        Read this rather than a panel's own picker: the picker is a VIEW of
+        the selection, and step 2 of the workspace rebuild deletes most of
+        them in favour of the device rail.
+        """
+        log.debug("device_key -> %r", self._selection.key)
+        return self._selection.key
+
+    @property
+    def selection(self) -> DeviceSelection:
+        """The shared selection, for panels that build their own picker."""
+        log.debug("selection")
+        return self._selection
+
+    @property
+    def app(self) -> CommandBus:
         log.debug("app")
         return self._app
 
@@ -136,9 +155,4 @@ class BasePanel(QFrame):
     ) -> None:
         """Run *callback* every *interval_ms* on the Qt main thread."""
         log.debug("start_periodic_updates: interval_ms=%s callback=%s", interval_ms, callback)
-        self._updates.start(interval_ms, callback)
-
-    def stop_periodic_updates(self) -> None:
-        """Stop the periodic update timer if running."""
-        log.debug("stop_periodic_updates")
-        self._updates.stop()
+        self._start_updates(interval_ms, callback)

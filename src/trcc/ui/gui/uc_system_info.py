@@ -16,6 +16,7 @@ Matches Windows TRCC UCSystemInfoOptions:
 from __future__ import annotations
 
 import logging
+from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -25,15 +26,17 @@ from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QWidget
 if TYPE_CHECKING:
     from ...core.models import HardwareMetrics
 
-from ...app import App
 from ...core.commands import GetSensorDashboard, SetSensorDashboard
+from ...core.i18n import tr
 from ...core.models import (
     CATEGORY_COLORS,
     CATEGORY_IMAGES,
     PanelConfig,
     SensorBinding,
 )
+from ...core.ports import CommandBus
 from ..presentation.sensor_display import format_sensor_value
+from ..qt_words import Tr, retranslate, say_tip
 from .assets import Assets
 from .base import set_background_pixmap
 from .constants import Layout
@@ -66,6 +69,11 @@ SELECTOR_POSITIONS = [
     (245, 154, 16, 30),
 ]
 
+# Row name boxes on a custom panel -- the C#'s textBox1..4
+# (UCSystemInfoOptionsOne.cs:307-356): x, first y, row pitch, width, height.
+# The rect is exactly the dark slot the art leaves blank on a custom panel.
+ROW_NAME_X, ROW_NAME_Y, ROW_NAME_PITCH, ROW_NAME_W, ROW_NAME_H = 39, 55, 35, 96, 19
+
 # Page nav button positions (bottom center)
 PAGE_PREV_POS = (570, 655, 64, 24)
 PAGE_NEXT_POS = (650, 655, 64, 24)
@@ -83,6 +91,7 @@ class SystemInfoPanel(QWidget):
     sensor_select_requested = Signal(object, int)  # (self, row_index)
     delete_requested = Signal(object)              # self
     name_changed = Signal(object, str)             # (self, new_name)
+    row_name_changed = Signal(object, int, str)    # (self, row, new_name)
 
     def __init__(self, config: PanelConfig, parent=None):
         super().__init__(parent)
@@ -160,19 +169,44 @@ class SystemInfoPanel(QWidget):
                 "QPushButton:hover { color: #FF4444; }"
             )
             self._del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._del_btn.setToolTip("Delete panel")
+            say_tip(self._del_btn, "Delete panel")
             self._del_btn.clicked.connect(self._on_delete_clicked)
 
             # Editable name for custom panels
             self._name_edit = QLineEdit(config.name, self)
             self._name_edit.setGeometry(49, 24, 190, 16)
-            self._name_edit.setToolTip("Panel name")
+            say_tip(self._name_edit, "Panel name")
             self._name_edit.setStyleSheet(
                 "QLineEdit { background: transparent; border: none; "
                 "border-bottom: 1px solid #444; color: #C0C0C0; font-size: 10px; }"
                 "QLineEdit:focus { border-bottom: 1px solid #9375FF; }"
             )
             self._name_edit.editingFinished.connect(self._on_name_edited)
+
+            # Row names.  A stock panel's names are painted into its art; a
+            # custom panel's art leaves the slots blank, and the C# gives every
+            # row a text box so the user can name it (#223).
+            self._row_edits: list[QLineEdit] = []
+            row_font = QFont('Microsoft YaHei', 10)   # the C#'s 微软雅黑 10.5pt
+            for i, binding in enumerate(config.sensors[:4]):
+                edit = QLineEdit(binding.label, self)
+                edit.setMaxLength(SensorBinding.LABEL_MAX)
+                # Twelve wide letters overflow the C#'s 96 px, and ``setText``
+                # leaves the cursor at the END, so a long name showed its tail
+                # with the first letter cut.  Read from the start.
+                edit.setCursorPosition(0)
+                edit.setFont(row_font)
+                edit.setGeometry(ROW_NAME_X, ROW_NAME_Y + i * ROW_NAME_PITCH,
+                                 ROW_NAME_W, ROW_NAME_H)
+                say_tip(edit, "Row name")
+                edit.setStyleSheet(
+                    f"QLineEdit {{ background: transparent; border: none; "
+                    f"color: {self._color}; }}"
+                    "QLineEdit:focus { border-bottom: 1px solid #9375FF; }"
+                )
+                edit.setProperty('row_idx', i)
+                edit.editingFinished.connect(self._on_row_name_edited)
+                self._row_edits.append(edit)
 
     def _on_selector_clicked(self, *_qt_args) -> None:
         """Selector-button slot — reads row_idx from sender's property."""
@@ -197,6 +231,30 @@ class SystemInfoPanel(QWidget):
         log.info("SystemInfoPanel._on_name_edited: %r → %r",
                  self.config.name, new_name)
         self.name_changed.emit(self, new_name)
+
+    def _on_row_name_edited(self) -> None:
+        """editingFinished slot for a row name box.
+
+        Emits only when the user TYPED: ``setMaxLength`` cuts a longer name
+        (one filled in from a sensor's label on bind) the moment it is shown,
+        so emitting on every focus-out would save that cut on a mere click.
+        ``isModified`` is set by typing alone, never by ``setText``.
+        """
+        sender = self.sender()
+        if not isinstance(sender, QLineEdit):
+            log.debug("SystemInfoPanel._on_row_name_edited: sender is %r", sender)
+            return
+        row = sender.property('row_idx')
+        sender.setCursorPosition(0)        # show the name from its start again
+        if not sender.isModified():
+            log.debug("SystemInfoPanel._on_row_name_edited: panel=%r row=%s "
+                      "not typed in — nothing to save", self.config.name, row)
+            return
+        sender.setModified(False)
+        log.info("SystemInfoPanel._on_row_name_edited: panel=%r row=%s %r → %r",
+                 self.config.name, row, self.config.sensors[row].label,
+                 sender.text())
+        self.row_name_changed.emit(self, row, sender.text())
 
     def update_values(self, sensor_readings: dict[str, float]):
         """Update displayed values from sensor_id → value mapping."""
@@ -279,7 +337,7 @@ class UCSystemInfo(QWidget):
 
     panel_clicked = Signal(object)  # SystemInfoPanel
 
-    def __init__(self, app: App, parent=None):
+    def __init__(self, app: CommandBus, parent=None):
         super().__init__(parent)
         _, _, w, h = Layout.SYSINFO_PANEL
         self.setFixedSize(w, h)
@@ -290,6 +348,8 @@ class UCSystemInfo(QWidget):
         # to import the persistence adapter itself, which is why cli / api /
         # qtgui could not read the dashboard at all.
         self._dashboard: list[PanelConfig] = []
+        #: The window's language, for the panels this page rebuilds.
+        self._tr: Tr = str
         self._page = 0
         self._temp_unit = 0  # 0=Celsius, 1=Fahrenheit
         self._panels_list: list[SystemInfoPanel] = []
@@ -324,14 +384,22 @@ class UCSystemInfo(QWidget):
         # persisted when the user actually edits it.  So a dashboard
         # re-derives its unbound rows every launch instead of freezing at
         # whatever the very first run happened to see.
-        result = self._app.dispatch(GetSensorDashboard())
-        self._dashboard = result.panels
-        log.info(
-            "UCSystemInfo._setup_ui: %d panel(s), %d row(s) auto-mapped",
-            len(self._dashboard), result.auto_mapped,
-        )
+        self.show_dashboard(rebuild=True)    # the grid exists even when empty
 
-        self._rebuild_grid()
+    def show_dashboard(self, *, rebuild: bool = False) -> None:
+        """Show the layout the App holds -- at open, and when any UI saves one.
+
+        Rebuilt only when it differs from what is shown: every edit here is
+        saved at once, so this window's own save comes back identical.
+        """
+        result = self._app.dispatch(GetSensorDashboard())
+        changed = list(result.panels) != list(self._dashboard)
+        log.info("UCSystemInfo.show_dashboard: %d panel(s), %d row(s) "
+                 "auto-mapped, changed=%s", len(result.panels),
+                 result.auto_mapped, changed)
+        if rebuild or changed:
+            self._dashboard = result.panels
+            self._rebuild_grid()
 
     def _save(self) -> None:
         """Persist the edited layout through the bus."""
@@ -389,6 +457,7 @@ class UCSystemInfo(QWidget):
             panel.sensor_select_requested.connect(self._on_selector_clicked)
             panel.delete_requested.connect(self._on_delete_clicked)
             panel.name_changed.connect(self._on_name_changed)
+            panel.row_name_changed.connect(self._on_row_name_changed)
             panel.show()
             self._panels_list.append(panel)
 
@@ -412,7 +481,7 @@ class UCSystemInfo(QWidget):
                 )
             self._add_btn.setGeometry(add_x, add_y, PANEL_W, PANEL_H)
             self._add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._add_btn.mousePressEvent = self._handle_add_btn_press  # type: ignore[assignment]
+            self._add_btn.mousePressEvent = self._handle_add_btn_press
             self._add_btn.show()
 
             # Fill remaining slots with empty placeholders
@@ -429,6 +498,8 @@ class UCSystemInfo(QWidget):
 
         # Page navigation
         self._setup_page_nav(total_panels)
+        # Built after the window last translated: their tooltips said now.
+        retranslate(self, self._tr)
 
         log.info(
             "UCSystemInfo._rebuild_grid: rendered page=%d visible=%d total=%d",
@@ -438,6 +509,12 @@ class UCSystemInfo(QWidget):
         # Select first panel by default
         if self._panels_list:
             self._on_panel_clicked(self._panels_list[0])
+
+    def set_language(self, lang: str) -> None:
+        """The window's language, for what this panel builds from now on --
+        the window's own pass translated what is there already."""
+        log.info("%s.set_language: %s", type(self).__name__, lang)
+        self._tr = partial(tr, lang=lang)
 
     def _setup_page_nav(self, total_panels: int):
         """Create/update page navigation buttons."""
@@ -482,7 +559,7 @@ class UCSystemInfo(QWidget):
                 "QPushButton:hover { color: white; }"
             )
         self._page_prev.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._page_prev.setToolTip("Previous page")
+        say_tip(self._page_prev, "Previous page")
         self._page_prev.clicked.connect(self._on_prev_page)
         self._page_prev.setEnabled(self._page > 0)
         self._page_prev.show()
@@ -504,7 +581,7 @@ class UCSystemInfo(QWidget):
                 "QPushButton:hover { color: white; }"
             )
         self._page_next.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._page_next.setToolTip("Next page")
+        say_tip(self._page_next, "Next page")
         self._page_next.clicked.connect(self._on_next_page)
         self._page_next.setEnabled(self._page < total_pages - 1)
         self._page_next.show()
@@ -588,16 +665,9 @@ class UCSystemInfo(QWidget):
         """Add a new custom panel."""
         log.info("UCSystemInfo._on_add_clicked: existing=%d",
                  len(self._dashboard))
-        new_panel = PanelConfig(
-            category_id=0, name="Custom",
-            sensors=[
-                SensorBinding("Sensor 1", "", ""),
-                SensorBinding("Sensor 2", "", ""),
-                SensorBinding("Sensor 3", "", ""),
-                SensorBinding("Sensor 4", "", ""),
-            ],
-        )
-        self._dashboard.append(new_panel)
+        # What a new panel IS lives on the model, not here — qtgui and the
+        # CLI add panels too, and three literals would be three drifts.
+        self._dashboard.append(PanelConfig.custom())
         self._save()
 
         # Navigate to the page where the new panel is
@@ -623,6 +693,18 @@ class UCSystemInfo(QWidget):
         log.info("UCSystemInfo._on_name_changed: %r → %r",
                  panel.config.name, new_name)
         panel.config.name = new_name
+        self._save()
+
+    def _on_row_name_changed(self, panel: SystemInfoPanel, row: int,
+                             new_name: str) -> None:
+        """Name one row of a panel and save the layout."""
+        binding = panel.config.sensors[row]
+        log.info("UCSystemInfo._on_row_name_changed: %r row=%d %r → %r",
+                 panel.config.name, row, binding.label, new_name)
+        if new_name == binding.label:
+            log.info("UCSystemInfo._on_row_name_changed: unchanged — not saved")
+            return
+        binding.label = new_name
         self._save()
 
     def start_updates(self) -> None:

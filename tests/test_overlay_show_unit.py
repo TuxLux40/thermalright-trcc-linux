@@ -15,7 +15,7 @@ from trcc.core.commands._helpers import _element_to_entry
 from trcc.core.models import OverlayElement
 
 
-def _app_with_metric(fake_platform, show_unit: bool = True) -> tuple[App, str]:  # type: ignore[no-untyped-def]
+def _app_with_metric(fake_platform, show_unit: bool = True) -> tuple[App, str]:
     app = App(fake_platform, renderer=QtRenderer())
     key = "0402:3922"
     app.settings.set_user_overlay_elements(key, [
@@ -27,7 +27,14 @@ def _app_with_metric(fake_platform, show_unit: bool = True) -> tuple[App, str]: 
     return app, key
 
 
-def test_update_toggles_show_unit(fake_platform) -> None:  # type: ignore[no-untyped-def]
+def _stored(app: App, key: str) -> OverlayElement:
+    """The one element the device's saved user layout holds."""
+    elements = app.settings.for_device(key).user_overlay_elements
+    assert elements is not None
+    return elements[0]
+
+
+def test_update_toggles_show_unit(fake_platform) -> None:
     app, key = _app_with_metric(fake_platform, show_unit=True)
 
     result = app.dispatch(
@@ -37,26 +44,26 @@ def test_update_toggles_show_unit(fake_platform) -> None:  # type: ignore[no-unt
     assert result.element is not None
     assert result.element.show_unit is False
 
-    stored = app.settings.for_device(key).user_overlay_elements[0]
+    stored = _stored(app, key)
     assert stored.show_unit is False
 
 
-def test_update_can_turn_show_unit_back_on(fake_platform) -> None:  # type: ignore[no-untyped-def]
+def test_update_can_turn_show_unit_back_on(fake_platform) -> None:
     app, key = _app_with_metric(fake_platform, show_unit=False)
 
     result = app.dispatch(
         UpdateOverlayElement(key=key, element_id="el_temp", show_unit=True),
     )
     assert result.ok
-    assert app.settings.for_device(key).user_overlay_elements[0].show_unit is True
+    assert _stored(app, key).show_unit is True
 
 
-def test_update_without_show_unit_leaves_it_unchanged(fake_platform) -> None:  # type: ignore[no-untyped-def]
+def test_update_without_show_unit_leaves_it_unchanged(fake_platform) -> None:
     """Omitting show_unit (None) must not clobber the stored value."""
     app, key = _app_with_metric(fake_platform, show_unit=False)
 
     app.dispatch(UpdateOverlayElement(key=key, element_id="el_temp", size=40))
-    stored = app.settings.for_device(key).user_overlay_elements[0]
+    stored = _stored(app, key)
     assert stored.show_unit is False  # untouched
     assert stored.size == 40
 

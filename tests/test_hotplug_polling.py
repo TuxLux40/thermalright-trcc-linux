@@ -28,10 +28,11 @@ class _ScriptedScan:
         self._snapshots = list(snapshots)
         self._last: set[tuple[int, int]] = set()
 
-    def __call__(self) -> set[tuple[int, int]]:
+    def __call__(self) -> set[tuple[int, int, str]]:
+        """Scripted as ``(vid, pid)``; handed out as units with no port."""
         if self._snapshots:
             self._last = self._snapshots.pop(0)
-        return self._last
+        return {(vid, pid, "") for vid, pid in self._last}
 
 
 @pytest.fixture
@@ -155,7 +156,7 @@ def test_scan_exception_does_not_break_loop(
     """A failed scan should log + continue, not crash the thread."""
     bus, captured = bus_with_capture
 
-    def boom() -> set[tuple[int, int]]:
+    def boom() -> set[tuple[int, int, str]]:
         raise OSError("scan failed")
 
     monitor = PollingHotplugMonitor(scan=boom)
@@ -208,3 +209,91 @@ def test_start_is_idempotent() -> None:
         assert monitor._thread is first_thread
     finally:
         monitor.stop()
+
+
+# =========================================================================
+# macOS: the once-a-second poll is quiet (#283)
+# =========================================================================
+
+class _Panel:
+    """What pyusb hands back for a present device."""
+
+    def __init__(self, port: int) -> None:
+        self.bus, self.port_numbers, self.address = 1, (port,), port
+        self.iSerialNumber = 3
+        self.bcdDevice = 0x0407
+
+
+def _usb_with(monkeypatch: pytest.MonkeyPatch, panels: list[_Panel]) -> list:
+    """Every 0416:5302 lookup finds *panels*; return the serial reads made."""
+    import usb.util
+
+    from trcc.adapters.system import macos
+
+    monkeypatch.setattr(macos, "usb_find", lambda **kw: (
+        panels if (kw.get("idVendor"), kw.get("idProduct")) == (0x0416, 0x5302)
+        else []))
+    reads: list = []
+    monkeypatch.setattr(usb.util, "get_string", lambda *a: reads.append(a) or "SN")
+    return reads
+
+
+def test_a_quiet_poll_asks_each_panel_its_serial_and_writes_no_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each tick sends every panel one serial-string request and logs nothing
+    outside the per-frame family.
+
+    The log half is 8035beb's: the #283 report held 129 scans one second
+    apart, three INFO lines each, in a log capped at 5 MB.  The request half
+    reverses 8035beb: without it the reporter's 0416:5302 stayed black after
+    waking his Mac; with it, it left the bus and reconnected (his test, 10-19).
+
+    MUTATION CHECK: drop the request -> reads == []; log at INFO -> fails."""
+    import logging
+
+    from trcc.adapters.system import macos
+
+    reads = _usb_with(monkeypatch, [_Panel(2)])
+    monitor = PollingHotplugMonitor(scan=macos._present_units)
+    monitor._last_seen = monitor._known_units()
+    reads.clear()
+
+    with caplog.at_level(logging.DEBUG):
+        monitor._tick()
+
+    assert [index for _dev, index in reads] == [3]       # one request, its string index
+    assert [r.getMessage() for r in caplog.records
+            if not r.name.startswith("trcc.frame")] == []
+    assert monitor._last_seen == {(0x0416, 0x5302, "")}
+
+
+def test_a_panel_without_a_serial_string_is_sent_no_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trcc.adapters.system import macos
+
+    panel = _Panel(2)
+    panel.iSerialNumber = 0
+    reads = _usb_with(monkeypatch, [panel])
+
+    assert macos._present_units() == {(0x0416, 0x5302, "")}
+    assert reads == []
+
+
+def test_the_macos_hotplug_polls_the_quiet_enumeration() -> None:
+    from trcc.adapters.system import macos
+
+    monitor = macos.MacOSPlatform()._build_hotplug()
+
+    assert isinstance(monitor, PollingHotplugMonitor)
+    assert monitor._scan is macos._present_units
+
+
+def test_a_quiet_poll_still_tells_twins_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trcc.adapters.system import macos
+
+    _usb_with(monkeypatch, [_Panel(2), _Panel(3)])
+
+    assert macos._present_units() == {(0x0416, 0x5302, "1-2"),
+                                      (0x0416, 0x5302, "1-3")}

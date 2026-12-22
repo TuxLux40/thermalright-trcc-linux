@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from trcc.adapters.sensors import psutil_sources
+from trcc.core.models import MIN_REFRESH_INTERVAL_S
 
 
 class _Entry:
@@ -82,6 +83,22 @@ def test_a_role_owned_chip_is_not_reported_twice(
     assert psutil_sources.discover_board_temps() == []
 
 
+@pytest.mark.parametrize("chip, entries, expected", [
+    ("k10temp", [("Tctl", 61.0), ("Tccd1", 55.0), ("Tccd2", 57.0)],
+     ["k10temp_tccd1", "k10temp_tccd2"]),
+    ("coretemp", [("Package id 0", 48.0), ("Core 0", 45.0), ("Core 1", 47.0)],
+     ["coretemp_core_0", "coretemp_core_1"]),
+])
+def test_a_cpu_offers_its_cores_but_not_its_package_twice(
+    monkeypatch: pytest.MonkeyPatch, chip: str,
+    entries: list[tuple[str, float]], expected: list[str],
+) -> None:
+    """#301: CPU chips were claimed whole, so per-CCD and per-core readings
+    were read by nothing.  The first input IS ``cpu:temp`` and stays claimed."""
+    _fake_chips(monkeypatch, {chip: [_Entry(label, t) for label, t in entries]})
+    assert [s.key for s in psutil_sources.discover_board_temps()] == expected
+
+
 def test_the_key_is_built_from_the_LABEL_the_user_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -120,3 +137,101 @@ def test_psutil_refusing_is_not_an_error(
     monkeypatch.setattr(
         psutil_sources.psutil, "sensors_temperatures", _boom)
     assert psutil_sources.discover_board_temps() == []
+
+
+def test_one_poll_rescans_once_however_many_sensors_the_board_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``sensors_temperatures()`` returns EVERY chip, so calling it per source
+    makes the cost scale with the sensor count.
+
+    Each source called it independently until this was fixed: 9 sources on the
+    dev box meant 9 full rescans per poll (~2,500 file opens), and the metric
+    poll went 27.7 ms -> 180.8 ms when board temperatures landed (49b8143c) --
+    1.4% to 9.0% of a core.  That commit shipped 122 lines of tests and none of
+    them asked how long a poll takes.  This is that question.
+    """
+    chips = {
+        "nct6798": [
+            _Entry(f"SYS_TEMP{i}", 30.0 + i) for i in range(1, 10)
+        ],
+    }
+    calls = {"n": 0}
+
+    def counting() -> dict:
+        calls["n"] += 1
+        return chips
+
+    monkeypatch.setattr(psutil_sources.psutil, "sensors_temperatures", counting)
+
+    sources = psutil_sources.discover_board_temps()
+    assert len(sources) == 9, "fixture should build nine board sensors"
+
+    calls["n"] = 0
+    readings = [s.temp() for s in sources]
+
+    assert calls["n"] == 1, (
+        f"one poll over {len(sources)} board sensors rescanned "
+        f"{calls['n']} time(s) — each source is calling "
+        "psutil.sensors_temperatures() again, which returns every chip"
+    )
+    assert readings == [30.0 + i for i in range(1, 10)], (
+        "sharing the scan must not change what each source reads"
+    )
+
+
+def test_board_temps_are_not_rescanned_on_every_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Motherboard temperatures do not move at 1 Hz, and reading them is the
+    single most expensive thing a sensor sweep does.
+
+    MEASURED on the dev box: ``psutil.sensors_temperatures()`` opens **260 of
+    the sweep's 316 files** — it reads ``temp_input``, ``temp_max``,
+    ``temp_crit``, ``temp_label`` and ``name`` for ALL 35 temperature sensors,
+    to serve 9 board readings from one file each.  Every other source family
+    (gpus, fans, disks, dram, spd) contributes ~0 opens.
+
+    The scan is already shared, so a poll rescans once rather than nine times.
+    This is the other half: it must not rescan on every POLL either.  At a 5 s
+    TTL, 5 polls one second apart cost ONE scan instead of five — measured
+    316 -> 99.3 opens per sweep, a 69% cut, with all 9 keys still present.
+
+    Cadence belongs on the shared scan and nowhere else: ``chips()`` rescans
+    whenever ANY source is due, so nine sources each holding their own
+    schedule would drift apart and re-create the very rescan-per-poll this
+    prevents.  One scan, one timestamp, lockstep by construction.
+    """
+    chips = {"nct6798": [_Entry(f"SYS_TEMP{i}", 30.0 + i) for i in range(1, 10)]}
+    clock = {"t": 1000.0}
+    calls = {"n": 0}
+
+    def counting() -> dict:
+        calls["n"] += 1
+        return chips
+
+    monkeypatch.setattr(psutil_sources.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(psutil_sources.psutil, "sensors_temperatures", counting)
+
+    sources = psutil_sources.discover_board_temps()
+    assert len(sources) == 9, "fixture should build nine board sensors"
+    calls["n"] = 0
+
+    polls, seen = 5, []
+    for _ in range(polls):
+        clock["t"] += MIN_REFRESH_INTERVAL_S          # one poll apart
+        seen.append(frozenset(
+            s.key for s in sources if s.temp() is not None))
+
+    assert calls["n"] <= 2, (
+        f"{polls} polls {MIN_REFRESH_INTERVAL_S}s apart rescanned every chip "
+        f"on the machine {calls['n']} time(s).  psutil.sensors_temperatures() "
+        "is ~260 file opens; the shared scan's TTL must span at least one "
+        "poll interval so slow-moving board temperatures are not re-read at "
+        "the metric refresh rate."
+    )
+    assert len(set(seen)) == 1 and len(seen[0]) == 9, (
+        "a cached scan must still answer EVERY board sensor — a key that "
+        "disappears between polls reads as 'sensor not present' downstream "
+        f"and renders '--', not a stale value: {[len(s) for s in seen]}"
+    )

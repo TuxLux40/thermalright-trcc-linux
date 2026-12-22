@@ -14,9 +14,10 @@ subclassed (HwmonCpu adds temp on Linux).
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
-import psutil  # pyright: ignore[reportMissingImports]
+import psutil
 
 from ...core.logs import per_frame
 from ...core.ports import BoardTempSource, CpuSource, MemorySource
@@ -35,10 +36,10 @@ class PsutilCpu(CpuSource):
     def __init__(self) -> None:
         log.debug("__init__")
         self._warm = False
-        try:
-            self._name = psutil.cpu_info()[0].name  # type: ignore[attr-defined]
-        except (psutil.Error, AttributeError, OSError):
-            self._name = "CPU"
+        # psutil has no CPU model name.  This read psutil.cpu_info(), which
+        # does not exist -- it raised AttributeError every time, behind a
+        # `type: ignore`, and the name was always "CPU" (2026-10-20).
+        self._name = "CPU"
 
     @property
     def name(self) -> str:
@@ -119,12 +120,18 @@ class ComputedIo:
 
     def poll(self, readings: dict[str, float]) -> None:
         frame_log.debug("poll: called")
-        now = time.monotonic()
+        # A rate divides by this interval, so it is timed with perf_counter:
+        # on Windows below Python 3.13 ``monotonic`` moves in 15.6 ms ticks,
+        # up to 1.6% off a one-second poll -- and Windows reads these rates.
+        now = time.perf_counter()
         self._poll_disk(readings, now)
         self._poll_net(readings, now)
 
     def _poll_disk(self, readings: dict[str, float], now: float) -> None:
-        log.debug("_poll_disk: readings=%s now=%s", readings, now)
+        # Entry says only that we are polling; the readings it ADDS are logged
+        # on the way out.  Dumping the accumulator here cost 1,797 bytes a
+        # call -- see ``_store``.
+        frame_log.debug("_poll_disk: now=%s", now)
         try:
             disk = psutil.disk_io_counters()
         except (psutil.Error, AttributeError, OSError):
@@ -145,7 +152,7 @@ class ComputedIo:
         self._disk_prev = (disk, now)
 
     def _poll_net(self, readings: dict[str, float], now: float) -> None:
-        log.debug("_poll_net: readings=%s now=%s", readings, now)
+        frame_log.debug("_poll_net: now=%s", now)
         try:
             net = psutil.net_io_counters()
         except (psutil.Error, AttributeError, OSError):
@@ -172,14 +179,19 @@ class ComputedIo:
 #: step with ``hwmon._CPU_DRIVERS`` / ``_DISK_DRIVERS`` / ``_DRAM_DRIVERS`` and
 #: the GPU drivers beside them.
 _ROLE_OWNED_CHIPS = frozenset({
-    "coretemp", "k10temp", "zenpower",          # cpu
     "amdgpu", "nouveau", "i915", "xe",          # gpu
     "nvme", "drivetemp",                        # disk
     "spd5118", "jc42",                          # dram
 })
 
+#: CPU chips own only their FIRST input -- ``temp1``, the one ``HwmonCpu``
+#: reads as ``cpu:temp`` (Tctl on k10temp, "Package id 0" on coretemp).  They
+#: were claimed whole, so k10temp's Tccd* and coretemp's "Core N" were read by
+#: nothing at all (#301); the rest now reach the board family like any input.
+_CPU_CHIPS = frozenset({"coretemp", "k10temp", "zenpower"})
 
-def _slug(chip: str, label: str, index: int) -> str:
+
+def sensor_slug(chip: str, label: str, index: int) -> str:
     """A stable, readable key for one board input.
 
     The LABEL is the identity a user recognises -- they are looking for
@@ -187,10 +199,82 @@ def _slug(chip: str, label: str, index: int) -> str:
     the positional index only when the chip publishes no label, because a bare
     ``temp7`` tells the user nothing and two unlabelled chips would collide.
     """
-    log.debug("_slug: chip=%s label=%r index=%d", chip, label, index)
+    log.debug("sensor_slug: chip=%s label=%r index=%d", chip, label, index)
     base = label.strip() or f"temp{index}"
     cleaned = "".join(c if c.isalnum() else "_" for c in base).strip("_").lower()
     return f"{chip}_{cleaned}" if cleaned else f"{chip}_temp{index}"
+
+
+#: How long one ``sensors_temperatures()`` result is reused.
+#:
+#: This started at 0.25 s, chosen so the scan could collapse ONE poll's nine
+#: board reads and "never serve a second poll a stale scan".  That fixed the
+#: 9-rescans-per-poll regression but left the bigger one: every poll still
+#: paid a full scan.
+#:
+#: MEASURED, and it is the most expensive thing a sweep does --
+#: ``sensors_temperatures()`` opens **260 of the sweep's 316 files**, because
+#: it reads ``temp_input``, ``temp_max``, ``temp_crit``, ``temp_label`` and
+#: ``name`` for ALL 35 temperature sensors on the machine to serve 9 board
+#: readings that need one file each.  Every other source family (gpus, fans,
+#: disks, dram, spd clock) contributes ~0 opens.
+#:
+#: So the scan spans several polls now: **316 -> 99.3 opens per sweep, -69%**,
+#: with all 9 board keys still present on every poll (a cached scan still
+#: answers every sensor, so nothing downstream sees a key disappear and render
+#: "--").  The cost is granularity: a motherboard temperature can be up to
+#: this old.  They move over tens of seconds, and this is the one number to
+#: turn if that is ever too coarse.
+#:
+#: Cadence lives HERE and nowhere else, deliberately.  ``chips()`` rescans
+#: whenever ANY source is due, so nine sources each holding their own schedule
+#: would drift apart and re-create a rescan on every poll.  One scan, one
+#: timestamp, lockstep by construction.
+_SCAN_TTL_S = 5.0
+
+
+class _TemperatureScan:
+    """One ``psutil.sensors_temperatures()`` result, shared by the sources.
+
+    ``sensors_temperatures()`` returns EVERY chip on every call, so a source
+    that calls it to read its own chip pays for all of them.  Each board source
+    called it independently, which made the cost scale with how many sensors
+    the board exposes: 9 sources on the dev box meant 9 full rescans per poll,
+    ~2,500 file opens, and a metric poll that went from 27.7 ms to 180.8 ms
+    when board temperatures landed (49b8143c) -- 1.4% to 9.0% of a core, with
+    nothing measuring it.
+
+    One instance is shared by every source ``discover_board_temps`` builds, so
+    a poll scans once however many sensors the board has.
+    """
+
+    def __init__(self, ttl_s: float = _SCAN_TTL_S) -> None:
+        log.debug("_TemperatureScan.__init__: ttl=%.2fs", ttl_s)
+        self._ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._chips: dict[str, list] | None = None
+        self._read_at = 0.0
+
+    def chips(self) -> dict[str, list]:
+        """The current scan, rescanning only when the cached one has expired.
+
+        Returns ``{}`` when psutil cannot answer -- callers read their own chip
+        out of it, and a missing chip already means "no reading".
+        """
+        with self._lock:
+            age = time.monotonic() - self._read_at
+            if self._chips is not None and age < self._ttl_s:
+                frame_log.debug("_TemperatureScan.chips: cached (%.3fs old)", age)
+                return self._chips
+            try:
+                self._chips = psutil.sensors_temperatures()
+            except (psutil.Error, AttributeError, OSError) as e:
+                log.debug("_TemperatureScan.chips: psutil unreadable (%s)", e)
+                self._chips = {}
+            self._read_at = time.monotonic()
+            frame_log.debug("_TemperatureScan.chips: rescanned, %d chip(s)",
+                            len(self._chips))
+            return self._chips
 
 
 class PsutilBoardTemp(BoardTempSource):
@@ -210,13 +294,17 @@ class PsutilBoardTemp(BoardTempSource):
     supports, for no new dependency.
     """
 
-    def __init__(self, chip: str, label: str, index: int) -> None:
-        log.debug("PsutilBoardTemp: chip=%s label=%s index=%d",
-                  chip, label, index)
+    def __init__(self, chip: str, label: str, index: int,
+                 scan: _TemperatureScan | None = None) -> None:
+        log.debug("PsutilBoardTemp: chip=%s label=%s index=%d shared_scan=%s",
+                  chip, label, index, scan is not None)
         self._chip = chip
         self._label = label
         self._index = index
-        self._key = _slug(chip, label, index)
+        self._key = sensor_slug(chip, label, index)
+        # Own scan when constructed alone (tests, a single ad-hoc source);
+        # discover_board_temps hands every source the SAME one.
+        self._scan = scan if scan is not None else _TemperatureScan()
 
     @property
     def key(self) -> str:
@@ -229,11 +317,9 @@ class PsutilBoardTemp(BoardTempSource):
         return f"{self._label or f'temp{self._index}'} ({self._chip})"
 
     def temp(self) -> float | None:
-        try:
-            entries = psutil.sensors_temperatures().get(self._chip, [])
-        except (psutil.Error, AttributeError, OSError) as e:
-            log.debug("PsutilBoardTemp.temp: %s unreadable (%s)", self._chip, e)
-            return None
+        entries = self._scan.chips().get(self._chip, [])
+        frame_log.debug("PsutilBoardTemp.temp: %s has %d entry(ies)",
+                        self._chip, len(entries))
         for i, entry in enumerate(entries, start=1):
             if i == self._index:
                 return float(entry.current) if entry.current else None
@@ -257,6 +343,9 @@ def discover_board_temps() -> list[BoardTempSource]:
     asking for.
     """
     sources: list[BoardTempSource] = []
+    # Every source this builds shares ONE scan, so a poll rescans once no
+    # matter how many sensors the board exposes.
+    scan = _TemperatureScan()
     try:
         chips = psutil.sensors_temperatures()
     except (psutil.Error, AttributeError, OSError) as e:
@@ -266,11 +355,16 @@ def discover_board_temps() -> list[BoardTempSource]:
         if chip in _ROLE_OWNED_CHIPS:
             continue
         for index, entry in enumerate(entries, start=1):
+            if chip in _CPU_CHIPS and index == 1:
+                log.debug("discover_board_temps: %s/%s is cpu:temp's", chip,
+                          entry.label or index)
+                continue
             if not entry.current:
                 log.debug("discover_board_temps: %s/%s reads 0 — unconnected "
                           "header, skipped", chip, entry.label or index)
                 continue
-            sources.append(PsutilBoardTemp(chip, entry.label or "", index))
-    log.info("discover_board_temps: %d board sensor(s) across %d chip(s)",
-             len(sources), len(chips))
+            sources.append(
+                PsutilBoardTemp(chip, entry.label or "", index, scan))
+    log.info("discover_board_temps: %d board sensor(s) across %d chip(s), "
+             "one shared scan", len(sources), len(chips))
     return sources

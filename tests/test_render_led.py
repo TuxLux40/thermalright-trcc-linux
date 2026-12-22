@@ -13,6 +13,8 @@ handshake. The Command must:
 """
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 
 from trcc.adapters.device.led import (
@@ -26,7 +28,7 @@ from trcc.core.commands import RenderLed, SetLedColor
 from trcc.core.errors import DeviceNotConnectedError
 from trcc.core.led_protocol import LED_REMAP_TABLES
 from trcc.core.models import HardwareMetrics, LedStyle
-from trcc.services.led_segment import compute_mask
+from trcc.services.led_segment import SegmentDisplay, compute_mask
 
 from .conftest import FakePlatform
 
@@ -55,12 +57,12 @@ def _decode_body(writes: list[tuple[int, bytes]],
 def _attach_and_connect(app: App, platform: FakePlatform, pm: int) -> None:
     """Inject a handshake reply, attach the LED, connect it."""
     platform.bulk.read_script.append(_scripted_handshake(pm))
-    app.attach(_LED_VID, _LED_PID)
-    app.get(_LED_KEY).connect()
+    app.connections.attach(_LED_VID, _LED_PID)
+    app.connections.get(_LED_KEY).connect()
     # Production connects via ConnectDevice, which starts the send worker;
     # this helper shortcuts the handshake, so start the worker explicitly so
-    # ``app.send`` (the rerouted write path) has a sender to submit to.
-    app.start_sender(_LED_KEY)
+    # ``app.senders.send`` (the rerouted write path) has a sender to submit to.
+    app.senders.start(_LED_KEY)
     # Drop the handshake writes so post-render assertions see only send().
     platform.bulk.writes.clear()
 
@@ -124,7 +126,7 @@ def test_selected_metric_page_reaches_the_wire(
 
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)      # AX120: 4 metric pages
     metrics = fake_platform.sensors().snapshot()
     table = LED_REMAP_TABLES.get(LedStyle.AX120)
@@ -153,7 +155,7 @@ def test_render_led_converts_temp_to_device_unit(
     °C number with the °F label lit.
 
     Regression for the bug where the segment path rendered straight off the raw
-    ``last_raw_snapshot`` (Celsius) while ``temp_unit='F'`` only lit the °F
+    ``metrics_loop.raw_snapshot`` (Celsius) while ``temp_unit='F'`` only lit the °F
     label — so a 26 °C GPU read showed "26" with °F instead of "78".  The fix
     routes the raw snapshot through the single ``personalize_metrics`` relay
     using the per-device unit before ``compute_mask``.
@@ -164,7 +166,7 @@ def test_render_led_converts_temp_to_device_unit(
 
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)      # AX120: 4 metric pages
     app.settings.set_temp_unit(_LED_KEY, "F")
     table = LED_REMAP_TABLES.get(LedStyle.AX120)
@@ -172,8 +174,7 @@ def test_render_led_converts_temp_to_device_unit(
     # A controlled raw (°C) snapshot so the converted digits are deterministic:
     # 26 °C → 78 °F, 45 °C → 113 °F.
     raw = HardwareMetrics(readings={}, cpu_temp=45.0, gpu_temp=26.0)
-    app.last_raw_readings = {}
-    app.last_raw_snapshot = raw
+    app.metrics_loop.remember({}, raw)
     converted = personalize_metrics(raw, temp_unit="F")
 
     def _wire_lit() -> set[int]:
@@ -220,7 +221,7 @@ def test_carousel_rotates_only_through_toggled_pages(
 
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)      # AX120: 4 metric pages
     metrics = fake_platform.sensors().snapshot()
     table = LED_REMAP_TABLES.get(LedStyle.AX120)
@@ -279,7 +280,7 @@ def test_reactive_render_holds_carousel_only_loop_advances(
 
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)      # AX120: 4 metric pages
     app.dispatch(SetLedZoneSyncZones(
         key=_LED_KEY, zones=(True, True, True, True)))
@@ -314,7 +315,7 @@ def test_render_led_brightness_dims_preview_and_wire(
 
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)      # AX120, STATIC (255,0,0)
 
     captured: dict[str, list] = {}
@@ -353,7 +354,7 @@ def test_render_led_uses_cached_sample_not_per_tick_repoll(
     reads it (zero sensor polls); only an empty cache falls back to one read."""
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=1)      # AX120
     enum = app.platform.sensors()
 
@@ -368,8 +369,7 @@ def test_render_led_uses_cached_sample_not_per_tick_repoll(
                                          real_snapshot(*a, **k))[1])
 
     # Prime the cache exactly as MetricsLoop's broadcast does, then reset counts.
-    app.last_raw_readings = enum.read_all()
-    app.last_raw_snapshot = enum.snapshot()
+    app.metrics_loop.remember(enum.read_all(), enum.snapshot())
     polls["read_all"] = polls["snapshot"] = 0
 
     for _ in range(5):
@@ -379,8 +379,7 @@ def test_render_led_uses_cached_sample_not_per_tick_repoll(
     )
 
     # Empty cache (no broadcast yet) → RenderLed falls back to a live read.
-    app.last_raw_readings = None
-    app.last_raw_snapshot = None
+    app.metrics_loop.remember(None, None)
     app.dispatch(RenderLed(key=_LED_KEY))
     assert polls["read_all"] >= 1 and polls["snapshot"] >= 1, (
         f"RenderLed must read live when the cache is empty: {polls}"
@@ -397,7 +396,7 @@ def test_led_settings_changed_re_renders_immediately(
 
     from .conftest import _CliRenderer
 
-    app = App(fake_platform, renderer=_CliRenderer())  # type: ignore[arg-type]
+    app = App(fake_platform, renderer=_CliRenderer())
     _attach_and_connect(app, fake_platform, pm=16)     # PA120
     fake_platform.bulk.writes.clear()
 
@@ -434,7 +433,7 @@ def test_render_led_rejects_disconnected_device(
 ) -> None:
     """Pre-connect dispatch must raise DeviceNotConnectedError."""
     app = App(fake_platform)
-    app.attach(_LED_VID, _LED_PID)   # attach but don't connect
+    app.connections.attach(_LED_VID, _LED_PID)   # attach but don't connect
 
     with pytest.raises(DeviceNotConnectedError):
         app.dispatch(RenderLed(key=_LED_KEY, color=(255, 0, 0)))
@@ -459,7 +458,7 @@ def test_render_led_color_only_style_fills_rgb(
     ``no segment display`` rejection broke its breathe/rainbow effects."""
     app = App(fake_platform)
     _attach_and_connect(app, fake_platform, pm=160)   # PM 160 → LF13
-    led = app.get(_LED_KEY)
+    led = app.connections.get(_LED_KEY)
     assert isinstance(led, Led)
     assert led.led_handshake is not None
     assert led.led_handshake.style is LedStyle.LF13
@@ -496,7 +495,7 @@ def test_render_led_rejects_lcd_device_key(
     """Pointing RenderLed at an LCD key returns ok=False, doesn't dispatch."""
     app = App(fake_platform)
     # Attach an LCD (SCSI). FakePlatform supports it.
-    app.attach(0x0402, 0x3922)
+    app.connections.attach(0x0402, 0x3922)
     result = app.dispatch(RenderLed(key="0402:3922", color=(255, 0, 0)))
     assert not result.ok
     assert "not an LED device" in result.message
@@ -618,7 +617,9 @@ def test_set_led_mode_targets_selected_zones_pa120(
 
     app = App(fake_platform)
     _attach_and_connect(app, fake_platform, pm=16)   # PA120
-    n = len(get_display(LedStyle.PA120).zone_led_map)  # type: ignore[arg-type]
+    display = get_display(LedStyle.PA120)
+    assert display is not None and display.zone_led_map is not None
+    n = len(display.zone_led_map)
 
     # circulate off, select zones 0 & 2, set BREATHING
     app.settings.set_led_zone_count(_LED_KEY, n)
@@ -675,9 +676,15 @@ def test_render_led_forwards_week_sunday_to_the_renderer(
 # ── The page selector, now callable on its own ─────────────────────────────
 
 
-class _FakeDisplay:
-    def __init__(self, phase_count: int) -> None:
-        self.phase_count = phase_count
+def _display(phase_count: int) -> SegmentDisplay:
+    """A bare display with *phase_count* pages -- all ``_metric_page`` reads.
+
+    An instance, not a subclass: every SegmentDisplay subclass is walked as a
+    real style by test_led_effects.
+    """
+    display = SegmentDisplay()
+    display.phase_count = phase_count
+    return display
 
 
 class _FakeEffects:
@@ -704,9 +711,12 @@ def _page(*, phase_count, zone_sync, advance, ticks, interval, current,
     settings = LedDeviceSettings()
     settings.zone_sync = zone_sync
     settings.zone_sync_interval_ticks = interval
-    settings.selected_zone = selected
+    settings.zone_sync_zones = [i == selected for i in range(selected + 1)]
     got = RenderLed(key="0416:8001", phase=phase, advance=advance)._metric_page(
-        _FakeApp(), _FakeDisplay(phase_count), style, settings, runtime)
+        # _metric_page reads only app.led_effects; a real App would replace
+        # the stepping fake the test arithmetic relies on.
+        cast(App, _FakeApp()), _display(phase_count), style, settings,
+        runtime)
     return got, runtime
 
 
@@ -719,7 +729,7 @@ def test_single_page_display_keeps_the_commands_own_phase() -> None:
 
 
 def test_carousel_off_uses_the_button_the_user_pressed() -> None:
-    """`selected_zone` is what the selector buttons persist."""
+    """The page picked on the panel is the one in the mask."""
     page, _ = _page(phase_count=4, zone_sync=False, advance=True,
                     ticks=0, interval=1, current=5, selected=2)
     assert page == 2

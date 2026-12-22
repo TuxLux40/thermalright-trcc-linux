@@ -1,13 +1,13 @@
 # TRCC Linux — UI Methods of Operation
 
 The companion to `METHOD.md`. That one is about matching the **device's**
-return; this one is about keeping the **four UIs** — CLI, API, GUI, qtgui — a
-single application wearing four faces, never four applications that happen to
+return; this one is about keeping the **five UIs** — CLI, API, gui, hudgui, qtgui — a
+single application wearing five faces, never five applications that happen to
 share a repo.
 
 ## The premise
 
-There is **one** app. The GUI, the CLI, the REST API, and the qtgui skin are
+There is **one** app. The gui, hudgui, qtgui, the CLI and the REST API are
 *views* onto it. A user who does something in one UI must get the identical
 result they'd get doing it in any other, because underneath they are the same
 behaviour, the same state, and the same lifecycle. A capability that works in
@@ -25,25 +25,29 @@ them; it only *invokes* them.
    dispatched on the one bus: `app.dispatch(SomeCommand(...))`. The UI
    translates its native input (a click, an argv, a JSON body) into that
    Command and renders the `Result`. It holds **zero** domain logic. Same
-   action → same Command in all four UIs.
+   action → same Command in all five UIs.
 2. **State → one `Settings`, persisted to `trcc.json`.** All mutable app +
    per-device state (resolution, orientation, current theme, background,
-   format prefs) lives in `services/settings.py` → `Settings`, persisted to
-   `paths.config_dir()/trcc.json` (`_CONFIG_FILE`). Every UI reads and writes
-   `app.settings`; **no UI keeps its own copy.** This is why a theme picked in
+   temperature unit — clock formats belong to each overlay element) lives in `services/settings.py` → `Settings`, persisted to
+   `paths.config_dir()/trcc.json` (`CONFIG_FILE`). Every UI reaches it through
+   the App — as `app.settings` in-process, and through Commands and Queries in
+   daemon mode (the default), where the `AppProxy` exposes only the bus and
+   refuses `.settings`; **no UI keeps its own copy.** This is why a theme picked in
    the GUI is already selected when you open the CLI — the state was never in
    the GUI, it was in `trcc.json`.
 3. **Lifecycle → one entry sequence.** From launch to a displaying device the
-   steps are identical everywhere: **detect → ensure data → connect → restore
-   → stream** (below). A UI decides *when* to run a step (GUI on window-ready,
+   steps are identical everywhere: **detect → connect (+ data install) →
+   restore → stream** (below). A UI decides *when* to run a step (GUI on window-ready,
    CLI on command, API on request), never *what* the step does.
-4. **Launch → one contract: `run(platform) -> int`.** Every leaf UI is injected
+4. **Launch → one contract: `UserInterface.start(platform) -> int`** (`ui/_base.py`). Every leaf UI is injected
    the `Platform` *port* — the abstraction the mock replaces (`MockPlatform`) —
-   and composes its own App from it (via `_boot.trcc(platform, renderer)`,
-   the one App factory). **Inject the Platform, not a pre-built App:** the GUI's
+   and asks for its App with it (`UserInterface.compose` →
+   `_boot.trcc(platform=…, renderer=…)`, the one App factory). That returns
+   the shared App's `AppProxy` unless `_boot._local_reason` names a reason to
+   build in-process — a stand-in platform such as `MockPlatform` is one. **Inject the Platform, not a pre-built App:** the GUI's
    Qt-before-renderer and single-instance-before-build ordering can't receive an
    injected App, so the platform is the only *uniform* seam (DIP — depend on the
-   port; each UI owns its own renderer lifecycle). The GUI + qtgui share
+   port; each UI owns its own renderer lifecycle). gui, hudgui and qtgui share
    `qapp.build_qt_app(platform)`; the API composes a headless `QtRenderer`. This
    is what lets one `dev/mock.py --ui {cli,api,gui,qtgui}` drive any UI against
    the same `MockPlatform` (real dev-box sensors, faked device).
@@ -65,41 +69,40 @@ These are the invariants every UI must honour at its entry points. They are the
 exact things that drift silently, because each UI reaches them by a different
 path:
 
-- **Before any wire command → `ensure_connected` (idempotent).** A stateless
-  process (a CLI invocation, an API request) holds no attached device; a wire
-  command dispatched cold fails "not attached". Every CLI wire command attaches
-  first via `cli/_ctx.ensure_connected`. (#150: `theme cloud-load` /
-  `display load-image` had skipped it.)
-
-  **The API does NOT — measured 2026-09-03, and this line used to claim it
-  did.** `api.main.run()` builds its App and serves immediately: no
-  `discover_and_connect`, no `start_hotplug`, so the server starts with zero
-  attached devices and a wire route answers `400 Not attached: <key>` until the
-  client POSTs `/devices/{key}/connect` itself. gui and qtgui attach at launch
-  through `discover_and_connect`, so the API is the ONE surface where a wire
-  command fails on a device that is plugged in — and the only long-lived UI
-  that never listens for hotplug either.
-
-  **Under `TRCC_DAEMON=1` this reverses**, which is what the old wording was
-  really describing: the daemon runs `start_hotplug()`, whose Linux coldplug
-  pass replays already-present devices as `DeviceAttached` and connects them,
-  so an API client of a daemon does find its devices attached. That coldplug
-  is **Linux-only** (`_hotplug.py` marks macOS/Windows/BSD an explicit TODO),
-  and `TRCC_DAEMON` is unset by default — so the gap is the default path on
-  every OS, and every path on the three without coldplug. `EnsureConnected` is idempotent
-  and already exists; whether the API should call it is an open product
-  decision, not an oversight to fix silently.
-- **At any display-start → `RestoreDeviceState` (idempotent).** Beginning to
-  *stream* (GUI connect, CLI `display play` / `keepalive`, API `restore-theme`)
-  must rehydrate the device's persisted display state — the theme, or the first
-  available theme, then the persisted background — because a fresh process's
-  in-memory `active_themes` is empty. One shared Command does it for all four.
-  (#150: the GUI did this on connect; the CLI streaming loops did not.)
+- **A Command that uses a device connects it — in `App.dispatch`, for every
+  UI.** A one-shot Command declares `USES_DEVICE`, and dispatch attempts
+  `EnsureConnected` first. It is an attempt, never a gate: the Command says what
+  a missing device means to it (`SendColor` fails, `LoadTheme` still saves the
+  choice), and a failed connect's recorded reason ("permission denied on
+  /dev/sg1") reaches its message. Per-tick Commands never connect — a panel
+  that is unplugged would be retried at frame rate. So a UI needs no connect
+  step of its own. The CLI still dispatches `ConnectDevice` itself in
+  `device connect`, `resume`, `quickstart`, `hid-debug` / `led-debug` and its reconnect loop
+  (`ui/cli/{device,display,main,system,_ctx}.py`). (#150, and
+  before 2026-09-28 the CLI connected before 21 verbs, the API before 9 routes
+  and 6 not at all.)
+- **A session shows each panel's saved display — `PanelPrime.prime`, once, in core.**
+  Every long-lived UI (daemon, gui, hudgui, qtgui, API) runs `start_session`. From
+  then on a panel that connects, or whose themes finish installing, is
+  restored with `RestoreDeviceState` — unless it already shows a theme or is
+  held by a pushed frame. With nothing saved it shows **Theme1**. The handlers
+  are subscribed in `App.__init__`, so they run before any UI hears
+  `DeviceConnected`: a UI READS what is shown and never loads it. A one-shot
+  CLI has no session, so `trcc color` does not load a theme first.
+  (#148: each UI primed its own way and the API not at all, so `/tick`
+  restored on every poll.)
+- **`RestoreDeviceState` is the one restore, and it always restores.** Every
+  UI's "restore" verb dispatches it (CLI `restore-theme` / `resume`, API
+  `restore-theme`, qtgui's button), even over a push; so does the CLI `play`
+  loop, whose fresh process is blank. `keepalive` dispatches `KeepAliveLoop`,
+  which restores only when the panel has nothing to resend (#267). It needs a connected device
+  and fails with the connect reason otherwise. "Only if blank" is the session
+  prime's rule, not the Command's.
 - **Per-tick handlers log at DEBUG; one-shot actions at INFO.** (See CLAUDE.md
   logging section — the same rule binds every UI.)
 
 The test of a good entry contract: you can state it as "at *entry X*, dispatch
-*Command Y*," and it reads the same for all four UIs.
+*Command Y*," and it reads the same for all five UIs.
 
 ## The first-run / lifecycle sequence
 
@@ -107,9 +110,9 @@ The whole path, launch → glass, as shared Commands:
 
 | Step | Command(s) | What it does |
 |---|---|---|
-| detect | `DiscoverDevices` | scan the bus, resolve `DeviceInfo` |
-| ensure data | `EnsureDataDownload(w, h)` | download + extract the themes/masks for this canvas |
-| connect | `ConnectDevice` / `EnsureConnected` | attach + handshake |
+| detect | `DiscoverDevices` | scan the bus, resolve `DeviceInfo` — installs no data |
+| connect | `ConnectDevice` / `EnsureConnected` | attach + handshake; queues the themes/masks for the handshake's resolution on `app.data_install_runner` (background) |
+| ensure data | `EnsureDataDownload(width, height)` | the explicit, synchronous pre-fetch of the same archives |
 | restore | `RestoreDeviceState` | persisted theme → else first theme → replay background |
 | stream | `RenderAndSend` / `KeepAliveLoop` | render live metrics + keep a volatile panel lit |
 
@@ -122,32 +125,34 @@ and qtgui must reach the same sequence, not a bespoke onboarding each.
 The backbones exist; the *lifecycle* is not yet unified — first-run is
 reimplemented per surface, and that is the standing debt this doc names:
 
-- **CLI:** `RunQuickstart` + implicit `EnsureDataDownload` via `DiscoverDevices`
+- **CLI:** `trcc quickstart` (`RunQuickstart`, then its own `ConnectDevice`)
   + `system.py`.
 - **API:** an explicit `POST /theme/init` (`EnsureDataDownload`) + `/devices`
-  scan — no single onboarding call.
-- **GUI:** `splash.py` + `trcc_app` download orchestration on launch.
+  scan — no single onboarding call. It reaches `RunQuickstart` too.
+- **GUI:** `splash.py` on launch; the install runs in the App, and the grids
+  refill on `DataInstalled` (`TRCCApp._on_bus_data_installed`).
 - **qtgui:** `device_picker` + `device_panel` — least verified.
 
-The target is a single shared "ensure-ready" path (detect → ensure data →
-connect → restore) each UI invokes, the way `RestoreDeviceState` unified the
+The target is a single shared "ensure-ready" path (detect → connect + data
+install → restore) each UI invokes, the way `RestoreDeviceState` unified the
 restore step. Until then, adding onboarding to one UI without the others is the
 drift to resist.
 
 ## The parity gate
 
-`tests/test_ui_parity.py` pins the CLI ↔ API Command surface: the two complete
-programmatic UIs must dispatch the same Commands (today ~95 shared), and every
-intentional asymmetry lives in an annotated ledger — `_CLI_ONLY` / `_API_ONLY` —
-where each reason is tagged **`scoped:`** (legitimately one-UI) or **`gap:`**
-(should reach parity — a tracked TODO, e.g. `RunQuickstart`, the first-run
-lifecycle drift). A new Command wired into one surface but not the other **fails
-the test**, forcing the author to either reach parity or ledger it with a reason;
-a stale ledger entry (no longer diverging) also fails, so the ledger can't rot.
-A shared-surface floor guards against the collector silently returning empty and
-passing vacuously. That test is the enforceable half of this doc; the prose is
-the why. (GUI/qtgui dispatch via handlers, not top-level imports, so their
-reachability needs a dynamic collector — a future gate.)
+`tests/test_ui_parity.py` pins which UIs reach each Command, across all five
+trees, using the collector in `dev/tools/ui_contract.py`: the CLI and API must
+dispatch the same Commands, no Command may be reached by neither GUI, and a
+Command reachable from at most one UI must be recorded. Every intentional
+asymmetry lives in one annotated record — `KNOWN_UI_ASYMMETRY` — where each
+reason is tagged **`scoped:`** (legitimately limited to some UIs) or **`gap:`**
+(should reach parity — a tracked TODO, e.g. `SleepDevice`, which neither window
+offers). A new Command wired into one surface but not the other **fails the
+test**, forcing the author to either reach parity or record it with a reason;
+an entry whose recorded reach no longer matches reality also fails, so the
+record can't rot. A shared-surface floor guards against the collector silently
+returning empty and passing vacuously. That test is the enforceable half of
+this doc; the prose is the why.
 
 ## Anti-patterns — the ways UI unity breaks
 

@@ -1,4 +1,4 @@
-.TH "TRCC\-THEME" "1" "" "trcc\-linux 9.10.0" "TRCC Manual"
+.TH "TRCC\-THEME" "1" "" "trcc\-linux 9.12.9" "TRCC Manual"
 .SH NAME
 trcc\-theme \- Save / export / import themes
 .SH SYNOPSIS
@@ -91,7 +91,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc theme create\fR \fIKEY\fR \fINAME\fR [\fIOPTIONS\fR]
 .PP
-One\-shot theme builder: bg + optional mask + overlay metrics \-> save. Mirrors legacy trcc theme \-\-save. Dispatches a chain of existing Commands: LoadImage for the background, UploadCustomMask if \-\-mask given, AddOverlayElement per \-\-metric arg, then SaveTheme to persist the result. Stops on the first failure and leaves the device in whatever state was reached.
+One\-shot theme builder: background + optional mask + overlay \-> save. Mirrors legacy trcc theme \-\-save. Dispatches CreateTheme, the Command the API's create\-theme dispatches too. The name and the overlay are checked before the panel changes, so a bad one changes nothing; a background or mask that will not open is found as it is shown.
 .PP
 Arguments:
 .RS 4
@@ -107,13 +107,19 @@ Options:
 .RS 4
 .TP
 \fB\-\-bg, \-b \fIBACKGROUND\fR\fR
-Background image (PNG/JPG/BMP/WEBP)
+Background picture (.bmp, .jpeg, .jpg, .png, .webp) or video (.avi, .gif, .mkv, .mov, .mp4, .webm, .zt)
 .TP
 \fB\-\-mask \fIMASK\fR\fR
-Optional mask PNG to overlay (custom_<name>/01.png)
+Optional mask picture; also kept in the mask library as custom_<file name>
+.TP
+\fB\-\-overlay \fIOVERLAY\fR\fR
+Optional overlay file, {"elements": [...]} \-\- before any \-\-metric
 .TP
 \fB\-\-metric, \-m \fIMETRIC\fR\fR
 Overlay metric spec: 'metric_key:x,y[:color[:size]]'  \-  e.g. 'cpu:temp:160,90:#ff8800:24'. color defaults to '#ffffff', size defaults to 16. Repeatable.
+.TP
+\fB\-\-overwrite\fR
+Replace an existing theme of that name.
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -150,7 +156,7 @@ Arguments:
 Device key (e.g. 0402:3922) whose resolution scopes the lookup
 .TP
 \fBTHEME_NAME\fR
-Theme name (directory under user_theme_dir(w, h))
+A saved theme of the device's size, by name (a module's while it is on)
 .TP
 \fBARCHIVE_PATH\fR
 Destination archive path (e.g. theme.tr)
@@ -162,20 +168,20 @@ Options:
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
-.SS export\-config
+.SS export\-current
 .PP
-\fBtrcc theme export\-config\fR \fIKEY\fR \fIOUTPUT_PATH\fR
+\fBtrcc theme export\-current\fR \fIKEY\fR \fIARCHIVE_PATH\fR
 .PP
-Snapshot one device's settings to a JSON file. Captures everything in DeviceSettings: active theme path, brightness, orientation, overlay edits, mask choice, format prefs. Pair with trcc theme import\-config to restore on another host or after a wipe.
+Export what the panel shows, saved or not \-\- the Windows app's export.
 .PP
 Arguments:
 .RS 4
 .TP
 \fBKEY\fR
-Device key, e.g. 0402:3922
+Device key (e.g. 0402:3922)
 .TP
-\fBOUTPUT_PATH\fR
-Destination JSON path (e.g. mydevice.json)
+\fBARCHIVE_PATH\fR
+Destination: .tr (the Windows app's format) or .zip
 .RE
 .PP
 Options:
@@ -197,7 +203,7 @@ Arguments:
 Device key (e.g. 0402:3922)  \-  its resolution scopes the lookup and layers the user's overlay elements into the export
 .TP
 \fBTHEME_NAME\fR
-Theme name (directory under user_theme_dir(w, h))
+A saved theme of the device's size, by name (a module's while it is on)
 .TP
 \fBOUTPUT_PATH\fR
 Where to write the config1.dc file
@@ -222,7 +228,7 @@ Arguments:
 Device key (e.g. 0402:3922)  \-  its resolution scopes the lookup
 .TP
 \fBTHEME_NAME\fR
-Theme name (directory under user_theme_dir(w, h))
+A saved theme of the device's size, by name (a module's while it is on)
 .TP
 \fBOUTPUT_PATH\fR
 Where to write the overlay layout file
@@ -259,28 +265,6 @@ Options:
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
-.SS import\-config
-.PP
-\fBtrcc theme import\-config\fR \fIKEY\fR \fIINPUT_PATH\fR
-.PP
-Restore one device's settings from an export\-config JSON file.
-.PP
-Arguments:
-.RS 4
-.TP
-\fBKEY\fR
-Device key, e.g. 0402:3922
-.TP
-\fBINPUT_PATH\fR
-Source JSON written by trcc theme export\-config
-.RE
-.PP
-Options:
-.RS 4
-.TP
-\fB\-\-help\fR
-Show this command's help and exit.
-.RE
 .SS list
 .PP
 \fBtrcc theme list\fR [\fIKEY\fR] [\fIOPTIONS\fR]
@@ -305,7 +289,7 @@ Show this command's help and exit.
 .RE
 .SS save
 .PP
-\fBtrcc theme save\fR \fIKEY\fR \fINAME\fR
+\fBtrcc theme save\fR \fIKEY\fR \fINAME\fR [\fIOPTIONS\fR]
 .PP
 Duplicate the device's active theme directory under a new name.
 .PP
@@ -321,6 +305,9 @@ New theme name (directory under user_content_dir)
 .PP
 Options:
 .RS 4
+.TP
+\fB\-\-overwrite\fR
+Replace an existing theme of that name. The save stages and swaps, so a failed overwrite leaves the previous theme intact.
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.

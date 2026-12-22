@@ -1,34 +1,24 @@
 """LibreHardwareMonitor sensor sources — read live values from LHM's WMI.
 
-When ``LibreHardwareMonitor.exe`` is running (user-installed or
-TRCC-bundled), it publishes the full sensor tree to the
-``root\\LibreHardwareMonitor`` WMI namespace.  This module reads from
-that namespace and exposes the data through next/'s ``CpuSource`` /
-``GpuSource`` ABCs.
+When a ``LibreHardwareMonitor.exe`` the user runs publishes the sensor tree
+to the ``root\\LibreHardwareMonitor`` WMI namespace, this module reads it
+through the ``CpuSource`` / ``GpuSource`` / ``DiskSource`` ports.
 
-Subprocess auto-spawn (:class:`LhmSubprocess`) launches the bundled
-``LibreHardwareMonitor.exe`` when the WMI namespace is missing — the
-PyInstaller dist drops the binary at ``<exe-dir>/lhm/`` and the
-spawned process registers the namespace within a few seconds.  Already-
-running LHM (manually installed, autostart, sibling process) is
-reused; ``stop()`` only terminates processes WE spawned.
+TRCC no longer ships or launches LHM (#319): LHM 0.9.5 removed its WMI
+provider, so only an LHM 0.9.4 or older still publishes here.  CPU
+temperature and power come from PawnIO (``_pawnio_cpu``) instead.
 
 Wire format ported from legacy ``src/trcc/adapters/system/windows/
 sources/lhm.py``.
 """
 from __future__ import annotations
 
-import atexit
 import logging
-import subprocess
-import sys
 import threading
-import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
-from ...core.logs import per_frame
+from ...core.logs import per_frame, recurring_failure
 from ...core.ports import CpuSource, DiskSource, GpuSource
 
 log = logging.getLogger(__name__)
@@ -38,20 +28,14 @@ frame_log = per_frame(__name__)
 
 
 _LHM_NAMESPACE = "root\\LibreHardwareMonitor"
-_LHM_PROCESS_NAME = "LibreHardwareMonitor.exe"
-
-# Window between spawn and the WMI namespace becoming queryable.  On a
-# warm system LHM registers in ~2 s; first-run JIT can push it past
-# that, hence the 10 s ceiling.
-_WMI_READY_TIMEOUT_SEC = 10.0
-_WMI_READY_INTERVAL_SEC = 0.5
 
 # Sensor.SensorType strings emitted by LHM.  Stable across LHM versions.
 _TYPE_TEMP = "Temperature"
 _TYPE_LOAD = "Load"
 _TYPE_CLOCK = "Clock"
 _TYPE_POWER = "Power"
-_TYPE_FAN = "Fan"
+_TYPE_FAN = "Fan"                 # RPM
+_TYPE_CONTROL = "Control"         # fan duty, %
 _TYPE_SMALL_DATA = "SmallData"   # used for vram_used / vram_total in MB
 _TYPE_DATA = "Data"              # MemUsed/MemAvailable in GB
 
@@ -78,230 +62,57 @@ def _probe_wmi_namespace() -> Any:
         ns = wmi.WMI(namespace=_LHM_NAMESPACE)
         list(ns.Hardware())
     except Exception:
-        log.debug("LHM namespace unavailable", exc_info=True)
+        # Probed on EVERY LHM read while the namespace is missing (start()
+        # re-probes so it picks the namespace up the moment it registers), so
+        # a host without it logged a traceback a dozen times per sweep,
+        # forever -- seen on a VM, 0x8004100E WBEM_E_INVALID_NAMESPACE.
+        recurring_failure(log, "LHM namespace %s unavailable", _LHM_NAMESPACE)
         return None
     return ns
 
 
-def _lhm_exe_path() -> Path | None:
-    """Locate the bundled ``LibreHardwareMonitor.exe``.
+class _UserLhm:
+    """Whether the user's own LibreHardwareMonitor publishes WMI -- asked
+    once per process.
 
-    Searches ``<exe-dir>/lhm/`` (PyInstaller dist layout) then the
-    current working directory (dev mode).  Returns ``None`` when no
-    bundled exe is present — graceful degradation rather than crash.
-    """
-    log.debug("_lhm_exe_path")
-    candidates = [
-        Path(sys.executable).parent / "lhm" / _LHM_PROCESS_NAME,
-        Path.cwd() / "lhm" / _LHM_PROCESS_NAME,
-    ]
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
-
-
-def _spawn_lhm() -> subprocess.Popen[bytes] | None:
-    """Launch the bundled LHM with a hidden window.
-
-    Detached + no-console so it survives parent shutdown cleanly and
-    doesn't flash a window.  Returns ``None`` when the bundled exe
-    isn't shipped or ``Popen`` raises.
-    """
-    exe = _lhm_exe_path()
-    if exe is None:
-        log.debug("LHM exe not found in expected locations")
-        return None
-
-    creationflags = 0
-    startupinfo = None
-    if sys.platform == "win32":
-        # CREATE_NO_WINDOW (0x08000000) — no console window
-        # DETACHED_PROCESS (0x00000008) — independent of TRCC's console
-        creationflags = 0x08000000
-        # SW_HIDE — belt-and-suspenders for the WinForms main window.
-        startupinfo = subprocess.STARTUPINFO()  # pyright: ignore[reportAttributeAccessIssue]
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW  # pyright: ignore[reportAttributeAccessIssue]
-        startupinfo.wShowWindow = 0  # SW_HIDE
-
-    try:
-        return subprocess.Popen(
-            [str(exe)],
-            cwd=str(exe.parent),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-            startupinfo=startupinfo,
-            close_fds=True,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        log.warning("Failed to spawn LibreHardwareMonitor: %s", e)
-        return None
-
-
-def _wait_for_wmi_namespace(
-    *,
-    probe: Callable[[], Any] = _probe_wmi_namespace,
-    timeout_s: float = _WMI_READY_TIMEOUT_SEC,
-    interval_s: float = _WMI_READY_INTERVAL_SEC,
-    clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
-) -> Any:
-    """Poll for the LHM namespace until it registers or we time out.
-
-    Used after spawning the bundled exe: the WinForms process takes a
-    couple of seconds to wire up its WMI publisher.  DI seams on every
-    blocking call keep the polling loop testable.
-    """
-    log.debug("_wait_for_wmi_namespace")
-    deadline = clock() + timeout_s
-    while clock() < deadline:
-        handle = probe()
-        if handle is not None:
-            return handle
-        sleep(interval_s)
-    return None
-
-
-class LhmSubprocess:
-    """Owns the bundled LHM lifecycle: probe → spawn → wait → handle.
-
-    Detection is namespace-first: if ``root\\LibreHardwareMonitor`` is
-    already populated (manual install, autostart, sibling TRCC), we
-    reuse it and never spawn.  Falls back to spawning the bundled exe
-    only when the namespace is missing.  ``stop()`` terminates only
-    what we ourselves spawned — reused processes are left running for
-    whoever owns them.
-
-    DI seams (``probe`` / ``spawn`` / ``wait``) keep the lifecycle
-    fully testable from the Linux dev box.
+    TRCC no longer ships or launches LHM: 0.9.5 removed its WMI provider
+    (".NET 10 doesn't support it", LHM #2143), so a bundled copy gave TRCC
+    nothing while costing a background process.  An LHM 0.9.4 or older the
+    user runs still publishes, and is read.  Asked once, as the old launch
+    was settled once: probing a namespace that is not there costs a WMI
+    round-trip a tick on every machine without one.
     """
 
-    __slots__ = (
-        "_namespace_handle",
-        "_owned_process",
-        "_probe",
-        "_spawn",
-        "_unavailable",
-        "_wait",
-    )
-
-    def __init__(
-        self,
-        *,
-        probe: Callable[[], Any] = _probe_wmi_namespace,
-        spawn: Callable[[], subprocess.Popen[bytes] | None] = _spawn_lhm,
-        wait: Callable[[], Any] = _wait_for_wmi_namespace,
-    ) -> None:
-        log.debug("__init__")
+    def __init__(self, probe: Callable[[], Any] = _probe_wmi_namespace) -> None:
+        log.debug("_UserLhm.__init__")
         self._probe = probe
-        self._spawn = spawn
-        self._wait = wait
-        self._owned_process: subprocess.Popen[bytes] | None = None
-        self._namespace_handle: Any = None
-        # True once a spawn attempt found no bundled exe — stops us
-        # re-attempting (and re-warning) on every poll.
-        self._unavailable = False
+        self._lock = threading.Lock()
+        self._available: bool | None = None
 
-    @property
-    def namespace(self) -> Any:
-        log.debug("namespace")
-        return self._namespace_handle
-
-    def start(self) -> Any:
-        """Return the WMI namespace handle, spawning LHM if needed.
-
-        Idempotent AND spawn-safe — once a handle is cached, subsequent
-        ``start()`` calls just return it; and we NEVER spawn a second LHM
-        while one we already launched is still pending (the bug behind the
-        "multiple LibreHardwareMonitor windows", #191).  Returns ``None``
-        when LHM isn't running AND the bundled exe isn't available AND the
-        namespace doesn't register after spawning.
-        """
-        if self._namespace_handle is not None:
-            return self._namespace_handle
-
-        existing = self._probe()
-        if existing is not None:
-            log.info("LibreHardwareMonitor already running; reusing WMI namespace")
-            self._namespace_handle = existing
-            return existing
-
-        # We already launched LHM — its WMI namespace just hasn't registered
-        # yet (or never will).  Wait on THAT process; never spawn a second
-        # copy.  This is the #191 fix: without it, a slow/failed namespace
-        # registration made every poll spawn another LibreHardwareMonitor.
-        if self._owned_process is not None:
-            self._namespace_handle = self._wait()
-            return self._namespace_handle
-
-        # A previous spawn found no bundled exe — don't retry it (or re-warn)
-        # on every poll.  Cleared by stop() so a fresh session can try again.
-        if self._unavailable:
-            return None
-
-        self._owned_process = self._spawn()
-        if self._owned_process is None:
-            log.warning(
-                "LibreHardwareMonitor not running and bundled exe not "
-                "found; LHM sensor source unavailable",
-            )
-            self._unavailable = True
-            return None
-        log.info("Spawned LibreHardwareMonitor (pid=%d)",
-                 self._owned_process.pid)
-
-        self._namespace_handle = self._wait()
-        if self._namespace_handle is None:
-            log.warning(
-                "LibreHardwareMonitor WMI namespace did not register "
-                "within %.0fs; LHM sensor source unavailable",
-                _WMI_READY_TIMEOUT_SEC,
-            )
-        return self._namespace_handle
-
-    def stop(self) -> None:
-        """Terminate the LHM subprocess if WE spawned it; else no-op."""
-        self._namespace_handle = None
-        self._unavailable = False
-        if self._owned_process is None:
-            return
-        try:
-            self._owned_process.terminate()
-            self._owned_process.wait(timeout=3)
-        except (subprocess.TimeoutExpired, OSError) as e:
-            log.debug("LHM terminate failed (%s); killing", e)
-            try:
-                self._owned_process.kill()
-            except OSError:
-                pass
-        self._owned_process = None
+    def available(self) -> bool:
+        """True when an LHM's namespace answered the one probe."""
+        with self._lock:
+            if self._available is None:
+                self._available = self._probe() is not None
+                log.info("_UserLhm: %s", "a running LHM publishes WMI"
+                         if self._available else
+                         "no LHM WMI namespace -- LHM sources stay empty")
+            return self._available
 
 
-# Module-level singleton.  Lazy-started by ``_default_handle_factory``
-# below so importing this module costs nothing on platforms without LHM.
-# ``atexit`` cleanup terminates only spawned processes — reused
-# user-installed LHM stays alive.
-_SHARED_LHM = LhmSubprocess()
-atexit.register(_SHARED_LHM.stop)
-
-
+_USER_LHM = _UserLhm()
 _handle_local = threading.local()
 
 
 def _default_handle_factory() -> Any:
-    """Return a per-thread LHM WMI namespace handle, spawning LHM once.
+    """A per-thread handle on the user's LHM namespace, or None without one.
 
-    The spawn (launching ``LibreHardwareMonitor.exe``) stays process-global
-    via the shared :class:`LhmSubprocess`.  The WMI handle, however, is
-    COM-apartment-bound — a handle created on the main thread can't be read
-    from the poll thread (issue #131) — so each thread gets its OWN
-    ``wmi.WMI(namespace=...)``, cached thread-local for cheap repeat reads.
-
-    Tests inject a custom ``handle_factory`` per source, or replace the
-    entire ``_SHARED_LHM`` for end-to-end coverage.
+    The WMI handle is COM-apartment-bound -- one made on the main thread
+    cannot be read from the poll thread (#131) -- so each thread gets its
+    OWN ``wmi.WMI(namespace=...)``, cached thread-local for cheap repeats.
+    Tests inject a custom ``handle_factory`` per source.
     """
-    if _SHARED_LHM.start() is None:
+    if not _USER_LHM.available():
         return None
     handle = getattr(_handle_local, "lhm_ns", None)
     if handle is not None:
@@ -310,7 +121,7 @@ def _default_handle_factory() -> Any:
         import wmi  # pyright: ignore[reportMissingImports]
         handle = wmi.WMI(namespace=_LHM_NAMESPACE)
     except Exception:
-        log.debug("LHM per-thread WMI handle failed", exc_info=True)
+        recurring_failure(log, "LHM per-thread WMI handle failed")
         handle = None
     _handle_local.lhm_ns = handle
     return handle
@@ -331,8 +142,8 @@ def _sensors_for(ns: Any, hw_row: Any, sensor_type: str) -> list[Any]:
         return [s for s in ns.Sensor(Parent=hw_row.Identifier)
                 if str(s.SensorType) == sensor_type]
     except Exception:
-        log.debug("LHM sensor query failed for %s/%s",
-                  hw_row.Identifier, sensor_type, exc_info=True)
+        recurring_failure(log, "LHM sensor query failed for %s/%s",
+                  hw_row.Identifier, sensor_type)
         return []
 
 
@@ -408,7 +219,7 @@ class LhmCpu(CpuSource):
         return self._name
 
     def _cpu_row(self, ns: Any) -> Any | None:
-        log.debug("_cpu_row: ns=%s", ns)
+        frame_log.debug("_cpu_row: ns=%s", ns)
         self._ensure_cpu_row(ns)
         if ns is None or self._cpu_id is None:
             return None
@@ -551,6 +362,13 @@ class LhmGpu(GpuSource):
 
     def fan(self) -> float | None:
         frame_log.debug("fan")
+        ns = self._handle_factory()
+        if (row := self._row(ns)) is None:
+            return None
+        return _max_value(_sensors_for(ns, row, _TYPE_CONTROL))
+
+    def fan_rpm(self) -> float | None:
+        frame_log.debug("fan_rpm")
         ns = self._handle_factory()
         if (row := self._row(ns)) is None:
             return None

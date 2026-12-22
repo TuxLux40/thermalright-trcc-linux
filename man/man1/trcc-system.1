@@ -1,4 +1,4 @@
-.TH "TRCC\-SYSTEM" "1" "" "trcc\-linux 9.10.0" "TRCC Manual"
+.TH "TRCC\-SYSTEM" "1" "" "trcc\-linux 9.12.9" "TRCC Manual"
 .SH NAME
 trcc\-system \- System\-level operations (setup, sensors, info)
 .SH SYNOPSIS
@@ -6,6 +6,84 @@ trcc\-system \- System\-level operations (setup, sensors, info)
 .SH DESCRIPTION
 System\-level operations (setup, sensors, info).
 .SH SUBCOMMANDS
+.SS aura\-blink
+.PP
+\fBtrcc system aura\-blink\fR \fIHEADER\fR
+.PP
+Blink an ASUS Aura ARGB header for two seconds, to see which it is. Nothing is saved: the header goes back to its own effect after.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBHEADER\fR
+The ARGB header, from 1 (see trcc system rgb).
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS aura\-effect
+.PP
+\fBtrcc system aura\-effect\fR \fIEFFECT\fR [\fIOPTIONS\fR]
+.PP
+Run a built\-in effect on the motherboard's lights \-\- an ARGB header's fan or strip, or the board's own LEDs. TRCC draws it while TRCC runs; nothing is saved on the board, which shows its own effect before TRCC starts. A header needs its LED count first (trcc system aura\-leds).
+.PP
+Arguments:
+.RS 4
+.TP
+\fBEFFECT\fR
+The effect to run.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-light \fILIGHT\fR\fR
+A motherboard light by ref \-\- aura/argb1, aura/onboard (see trcc system rgb); repeat for more. Default: every one.
+.TP
+\fB\-\-speed \fISPEED\fR\fR
+(no description)
+.TP
+\fB\-\-direction \fIDIRECTION\fR\fR
+(no description)
+.TP
+\fB\-\-color \fICOLOR\fR\fR
+R,G,B; repeat for a second colour.
+.TP
+\fB\-\-random\fR
+Let the effect pick the colours.
+.TP
+\fB\-\-brightness \fIBRIGHTNESS\fR\fR
+(no description)
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS aura\-leds
+.PP
+\fBtrcc system aura\-leds\fR \fIHEADER\fR \fILEDS\fR
+.PP
+Say how many LEDs an ASUS Aura ARGB header drives. The board cannot tell: the header's data line runs one way. The board is read again after, so the new count is listed.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBHEADER\fR
+The ARGB header, from 1 (see trcc system rgb).
+.TP
+\fBLEDS\fR
+How many LEDs it drives.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS autostart
 .PP
 Manage auto\-launch\-on\-login (XDG .desktop on Linux).
@@ -87,17 +165,123 @@ Persist the auto\-mapped bindings instead of only showing them.
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
+.SS dashboard\-add
+.PP
+\fBtrcc system dashboard\-add\fR [\fIOPTIONS\fR]
+.PP
+Add an empty custom panel to the sensor dashboard. Four unbound rows, ready for dashboard\-bind. What a new panel IS lives on the model, so this, the GUI and qtgui all add the same thing.
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-name \fINAME\fR\fR
+Panel name.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS dashboard\-bind
+.PP
+\fBtrcc system dashboard\-bind\fR \fIINDEX\fR \fIROW\fR \fISENSOR_ID\fR
+.PP
+Bind one dashboard row to a sensor. The sensor must exist on this machine  \-  the GUIs bind by picking from a list and cannot name one that does not, so neither can this. The unit comes from the sensor rather than the caller, for the same reason.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBINDEX\fR
+Panel index from dashboard.
+.TP
+\fBROW\fR
+Row within the panel (0\-based).
+.TP
+\fBSENSOR_ID\fR
+Sensor id from list\-sensors.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS dashboard\-delete
+.PP
+\fBtrcc system dashboard\-delete\fR \fIINDEX\fR
+.PP
+Delete a panel from the sensor dashboard. Deleting the only panel is refused  \-  an empty layout would make the next read fall back to defaults, a wipe dressed up as a write.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBINDEX\fR
+Panel index from dashboard.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS dashboard\-label
+.PP
+\fBtrcc system dashboard\-label\fR \fIINDEX\fR \fIROW\fR \fINAME\fR
+.PP
+Name one dashboard row  \-  the text beside its value (#223). The Windows app gives every row a 12\-character text box; this is that box. A blank name is allowed, as there.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBINDEX\fR
+Panel index from dashboard.
+.TP
+\fBROW\fR
+Row within the panel (0\-based).
+.TP
+\fBNAME\fR
+The row's name, at most 12 characters; "" clears it.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS dashboard\-rename
+.PP
+\fBtrcc system dashboard\-rename\fR \fIINDEX\fR \fINAME\fR
+.PP
+Rename a sensor\-dashboard panel.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBINDEX\fR
+Panel index from dashboard.
+.TP
+\fBNAME\fR
+The new panel name.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS debug\-report
 .PP
 \fBtrcc system debug\-report\fR [\fIOPTIONS\fR]
 .PP
-Generate a debug report bundle for GitHub issues.
+Generate a debug report file to attach to a GitHub issue.
 .PP
 Options:
 .RS 4
 .TP
 \fB\-\-output, \-o \fIOUTPUT\fR\fR
-Write the report to this path instead of stdout. Recommended when filing a GitHub issue  \-  attach the file.
+Where to write the report (default trcc\-report.txt in your home folder) \-\- attach that file to a GitHub issue. '\-' prints it instead.
 .TP
 \fB\-\-log\-lines \fILOG_LINES\fR\fR
 How many trailing log lines to include (default 1000).
@@ -147,6 +331,43 @@ Show whether trcc has been set up on this machine yet.
 .PP
 Options:
 .RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS follow
+.PP
+\fBtrcc system follow\fR [\fIMODE\fR] [\fIOPTIONS\fR]
+.PP
+Make other RGB follow the LED cooler's colours \-\- or an LCD's picture (#160). 'openrgb': TRCC connects to OpenRGB's SDK server \-\- start it in OpenRGB's SDK Server tab \-\- and sends the cooler's colours to every OpenRGB device, in OpenRGB's direct mode. 'ram': TRCC sends them to Corsair RGB memory itself, with no OpenRGB \-\- close OpenRGB first, so the two never drive the same sticks. 'off' stops.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBMODE\fR
+\&'off', 'openrgb', 'ram', 'board' or 'status'
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-host \fIHOST\fR\fR
+OpenRGB's SDK server (default: the saved one, 127.0.0.1 at first).
+.TP
+\fB\-\-port \fIPORT\fR\fR
+Its port (default: the saved one, 6742 at first).
+.TP
+\fB\-\-source \fISOURCE\fR\fR
+The device that leads: an LCD's key (e.g. 0402:3922) to follow its picture, or '' for the first LED cooler. Default: the saved one.
+.TP
+\fB\-\-mapping \fIMAPPING\fR\fR
+An LCD's picture on the followers: 'halves' (left to the first, right to the second) or 'single' (one colour each). Default: the saved one.
+.TP
+\fB\-\-colors \fICOLORS\fR\fR
+How a region of an LCD's picture becomes a light's colour: 'vivid' (its brightest pixels \-\- small bright details show) or 'smooth' (its average \-\- steadier). Default: the saved one, vivid at first.
+.TP
+\fB\-\-target \fITARGET\fR\fR
+A light that follows (a stick's 'i2c\-3/0x19', an OpenRGB device's name); repeat for more. '\-\-target all' for every one. Default: the saved ones.
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -250,6 +471,31 @@ After handshake, enable the 4\-color test cycle (Ctrl\-C to stop).
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
+.SS linked\-color
+.PP
+\fBtrcc system linked\-color\fR \fIMETRIC\fR [\fIOPTIONS\fR]
+.PP
+Colour RAM sticks or the motherboard's lights by the CPU's or GPU's temperature or load \-\- the LED cooler's Temperature\-linked and Load\-linked modes. Green when fine, then yellow, orange and red as it gets busy or hot; one colour per light, written only when the reading changes it. Live while TRCC runs: a stick keeps its last colour when TRCC stops.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBMETRIC\fR
+temp or load.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-light \fILIGHT\fR\fR
+A light by ref \-\- RAM sticks (i2c\-3/0x19) or motherboard lights (aura/argb1), not both (see trcc system rgb); repeat for more.
+.TP
+\fB\-\-sensor \fISENSOR\fR\fR
+cpu or gpu.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS list\-disk\-sensors
 .PP
 \fBtrcc system list\-disk\-sensors\fR
@@ -278,7 +524,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc system list\-endpoints\fR
 .PP
-Enumerate every HTTP route the REST API exposes. Builds the FastAPI app (no uvicorn) and walks its router so the output reflects what trcc api / trcc serve would serve.
+Enumerate every HTTP route the REST API exposes. Builds the FastAPI app (no uvicorn) and walks its router so the output reflects what trcc api / trcc serve would serve. Routes only, no App: build_app() bare found or STARTED the shared App \-\- USB and all \-\- to print a list.
 .PP
 Options:
 .RS 4
@@ -370,6 +616,187 @@ Options:
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
+.SS modules
+.PP
+Modules: list them, switch one on or off, get more.
+.SS modules available
+.PP
+\fBtrcc system modules available\fR
+.PP
+Every module you can install, and the ones you have.
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules developer
+.PP
+\fBtrcc system modules developer\fR \fISTATE\fR
+.PP
+Developer mode: whether a module may be installed from a folder, unsigned.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBSTATE\fR
+on or off
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules install
+.PP
+\fBtrcc system modules install\fR \fIKEY\fR [\fIOPTIONS\fR]
+.PP
+Install a module from the list, or update it \-\- after saying what it may do.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+The module's key
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-yes, \-y\fR
+Accept what it asks for without asking
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules install\-folder
+.PP
+\fBtrcc system modules install\-folder\fR \fIFOLDER\fR [\fIOPTIONS\fR]
+.PP
+Install a module from a folder, unsigned \-\- developer mode only.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBFOLDER\fR
+The module's folder
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-yes, \-y\fR
+Accept what it asks for without asking
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules list
+.PP
+\fBtrcc system modules list\fR
+.PP
+Every module: on or off, its version, where it came from (built\-in, installed, or copied in by hand), who wrote it \-\- and why one cannot run.
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules off
+.PP
+\fBtrcc system modules off\fR \fIKEY\fR
+.PP
+Switch a module off.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+The module's key
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules on
+.PP
+\fBtrcc system modules on\fR \fIKEY\fR
+.PP
+Switch a module on.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+The module's key
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules remove
+.PP
+\fBtrcc system modules remove\fR \fIKEY\fR [\fIOPTIONS\fR]
+.PP
+Remove a module you installed. Themes made with it stay.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+The module's key
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-yes, \-y\fR
+Do not ask first
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS modules unlock
+.PP
+\fBtrcc system modules unlock\fR \fIKEY\fR
+.PP
+Let a module reach its USB devices \-\- asks for your password once.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+The module's key
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS openrgb\-ports
+.PP
+\fBtrcc system openrgb\-ports\fR
+.PP
+Where OpenRGB finds each cooler: the DDP device to add in OpenRGB. With RGB Lighting on, every connected cooler has its own port on this computer; colours OpenRGB sends there show over the cooler's own mode, and its mode is back a moment after they stop. OpenRGB cannot find a cooler by itself \-\- add a DDP device with these values.
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS paths
 .PP
 \fBtrcc system paths\fR [\fIOPTIONS\fR]
@@ -400,6 +827,83 @@ Options:
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
+.SS ram\-effect
+.PP
+\fBtrcc system ram\-effect\fR \fIEFFECT\fR [\fIOPTIONS\fR]
+.PP
+Save one of the memory's own effects on the sticks. The stick keeps it after TRCC closes and through a reboot. If the RAM was following a device, following turns off first.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBEFFECT\fR
+The effect to save on the RAM.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-stick \fISTICK\fR\fR
+A stick by ref (see trcc system rgb); repeat for more. Default: every stick.
+.TP
+\fB\-\-speed \fISPEED\fR\fR
+(no description)
+.TP
+\fB\-\-direction \fIDIRECTION\fR\fR
+(no description)
+.TP
+\fB\-\-color \fICOLOR\fR\fR
+R,G,B; repeat for a second colour.
+.TP
+\fB\-\-random\fR
+Let the stick pick the colours.
+.TP
+\fB\-\-brightness \fIBRIGHTNESS\fR\fR
+(no description)
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS ram\-lighting
+.PP
+\fBtrcc system ram\-lighting\fR [\fIACTION\fR]
+.PP
+Let TRCC reach RGB memory's lighting \-\- opt\-in, asks for a password. RGB memory's lighting chips sit on the motherboard's SMBus, beside the chips that hold the memory's own settings. Linux can only open the whole bus, so enabling lets programs you run reach all of it, not just TRCC. Only the person logged in at this computer gets access, and only that bus. 'disable' removes it completely. It lasts across reboots. Your desktop asks for the password; the answer comes when you type it or close the prompt.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBACTION\fR
+\&'enable', 'disable' or 'status'
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS rgb
+.PP
+\fBtrcc system rgb\fR [\fIOPTIONS\fR]
+.PP
+The RGB lights TRCC can drive or hand colours to.
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-scan\fR
+Look for the lights first: RGB memory on the SMBus, and OpenRGB's devices.
+.TP
+\fB\-\-host \fIHOST\fR\fR
+With \-\-scan: look for OpenRGB here, and save it (default: the saved one, 127.0.0.1 at first).
+.TP
+\fB\-\-port \fIPORT\fR\fR
+With \-\-scan: OpenRGB's port (default: the saved one, 6742 at first).
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS sensors
 .PP
 \fBtrcc system sensors\fR
@@ -416,7 +920,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc system setup\fR [\fIOPTIONS\fR]
 .PP
-Run the OS\-specific setup (udev rules on Linux, WinUSB guide on Windows). Applies by default  \-  this is the documented first\-run step, so making it refuse without a flag would put a wall in front of onboarding. \-\-dry\-run is the only way to not apply. \-\-yes used to mean the opposite of what it said. It was wired to the platform's interactive flag, where False meant "change nothing", so trcc system setup \-\-yes PREVIEWED the udev rules instead of writing them and then reported success  \-  and the user hit permission errors on a device the setup had told them was configured (#285). It is kept and now simply means "apply", which is what anyone passing it intended; there is no confirmation of our own to skip, and the sudo password prompt is not something a flag here can or should suppress.
+Run the OS\-specific setup (udev rules on Linux, WinUSB guide on Windows). Applies by default  \-  this is the documented first\-run step, so making it refuse without a flag would put a wall in front of onboarding. \-\-dry\-run is the only way to not apply. \-\-yes used to mean the opposite of what it said. It was wired to the platform's interactive flag, where False meant "change nothing", so trcc system setup \-\-yes PREVIEWED the udev rules instead of writing them and then reported success  \-  and the user hit permission errors on a device the setup had told them was configured (#285). It is kept and now simply means "apply", which is what anyone passing it intended; there is no confirmation of our own to skip, and the sudo password prompt is not something a flag here can or should suppress. One question IS asked, and \-\-yes does not answer it: where this system's ffmpeg cannot play Apple (HEVC) video, setup offers to install a full one. That adds a third\-party repository, so it is asked of a person at the terminal, defaults to No, and is never asked on \-\-dry\-run or with no terminal (the install script, CI).
 .PP
 Options:
 .RS 4
@@ -449,16 +953,16 @@ Show this command's help and exit.
 .PP
 \fBtrcc system upgrade\fR [\fIOPTIONS\fR]
 .PP
-Upgrade trcc\-linux via the detected package manager.
+Print the command that upgrades this TRCC install.
 .PP
 Options:
 .RS 4
 .TP
 \fB\-\-yes, \-y\fR
-Skip confirmation and run the upgrade subprocess.
+Accepted for older scripts; nothing is run.
 .TP
 \fB\-\-dry\-run\fR
-Print the command that would run, don't execute it.
+Accepted for older scripts; nothing is run.
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.

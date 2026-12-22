@@ -29,7 +29,7 @@ _DEV_TOOLS = Path(__file__).resolve().parent.parent / "dev" / "tools"
 def parse_report():
     sys.path.insert(0, str(_DEV_TOOLS))
     try:
-        from diagnose import parse_report as fn  # type: ignore[import-not-found]
+        from diagnose import parse_report as fn
     finally:
         sys.path.remove(str(_DEV_TOOLS))
     return fn
@@ -39,7 +39,7 @@ def parse_report():
 def parse_dispatch_sequence():
     sys.path.insert(0, str(_DEV_TOOLS))
     try:
-        from diagnose import (  # type: ignore[import-not-found]
+        from diagnose import (
             parse_dispatch_sequence as fn,
         )
     finally:
@@ -201,6 +201,21 @@ def test_dispatch_sequence_reconstructs_display_actions(parse_dispatch_sequence)
     assert names == [
         "SetBrightness", "SetOrientation", "LoadTheme", "SetSplitMode",
     ]
+
+
+def test_a_tagged_report_replays_exactly_like_an_untagged_one(
+        parse_dispatch_sequence):
+    """Since 2026-09-28 the bus line names the UI: ``[gui] dispatch …``.
+
+    The tag goes BEFORE the word so this parser, which matches
+    ``dispatch Name(`` anywhere in a line, reads a new report exactly as it
+    reads an old one — ``mock_gui --replay`` would otherwise rebuild nothing.
+    This pins the PARSER against that shape; the shape the bus actually emits
+    is pinned by ``test_diagnostics::test_every_ui_names_itself_in_the_bus_line``.
+    """
+    tagged = _DISPATCH_LOG.replace(": dispatch ", ": [gui] dispatch ")
+    assert tagged != _DISPATCH_LOG
+    assert parse_dispatch_sequence(tagged) == parse_dispatch_sequence(_DISPATCH_LOG)
 
 
 def test_dispatch_sequence_preserves_kwargs_and_paths(parse_dispatch_sequence):

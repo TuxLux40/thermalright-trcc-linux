@@ -16,14 +16,14 @@ that:
 * picks up :class:`DeviceConnected` / :class:`DeviceDisconnected` events
   so the dropdown stays in sync when another UI scans for devices.
 
-Emits :sig:`key_changed(str)` whenever the user picks a different key
-(programmatic :meth:`set_key` calls don't emit, so panels can sync
-state without thrashing).
+Emits :sig:`key_changed(str)` whenever the key changes — picked here, or
+followed from the window's shared selection.  A direct :meth:`set_key` call
+does not emit.
 """
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -34,12 +34,15 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.commands import DiscoverDevices, ListDevices
+from ...core.logs import per_frame
+from ..device_selection import DeviceSelection
 
 if TYPE_CHECKING:
-    from ...app import App
+    from ...core.ports import CommandBus
     from ..bus_bridge import BusBridge
 
 log = logging.getLogger(__name__)
+frame_log = per_frame(__name__)
 
 
 class DevicePickerWidget(QWidget):
@@ -52,33 +55,80 @@ class DevicePickerWidget(QWidget):
 
     key_changed = Signal(str)
 
+    #: The form row's label beside the picker -- one wording for every panel
+    #: and every module's panel.
+    LABEL: ClassVar[str] = "Device key:"
+
     def __init__(
         self,
-        app: App,
+        app: CommandBus,
         bus: BusBridge | None = None,
         *,
         kind_filter: str | None = None,
         parent: QWidget | None = None,
+        selection: DeviceSelection | None = None,
     ) -> None:
-        log.debug("__init__: app=%s bus=%s", app, bus)
+        log.debug("__init__: app=%s bus=%s selection=%s", app, bus, selection)
         super().__init__(parent)
         self._app = app
         self._bus = bus
         self._kind_filter = kind_filter  # "lcd" / "led" / None
+        self._selection = selection
         self._build()
         self._populate_from_app()
+        if selection is not None:
+            self._bind(selection)
         if bus is not None:
             # Refresh dropdown when devices are attached/detached from
             # any UI — events arrive on the Qt thread thanks to the
             # bridge's queued connection setup.
-            bus.device_connected.connect(
-                lambda _evt: self._populate_from_app(),
-                type=Qt.ConnectionType.QueuedConnection,
-            )
-            bus.device_disconnected.connect(
-                lambda _evt: self._populate_from_app(),
-                type=Qt.ConnectionType.QueuedConnection,
-            )
+            for signal in (bus.device_connected, bus.device_disconnected):
+                signal.connect(self._on_fleet_changed,
+                               type=Qt.ConnectionType.QueuedConnection)
+
+    def _on_fleet_changed(self, event: object) -> None:
+        """A device attached or detached anywhere — rebuild the dropdown."""
+        log.debug("_on_fleet_changed: %s", type(event).__name__)
+        self._populate_from_app()
+
+    def _bind(self, selection: DeviceSelection) -> None:
+        """Make this combo a VIEW of the window's shared selection.
+
+        Both directions, which is what was missing: a user pick updates the
+        selection, and a pick made in any other panel updates this combo.
+        ``set_key`` blocks signals, so the round trip cannot loop, and
+        ``DeviceSelection.set_key`` no-ops on an unchanged key.
+
+        Seeding runs whichever way has information.  The FIRST picker built
+        finds an empty selection and seeds it with its own sensible default
+        (the first attached device); every later picker finds that key and
+        adopts it instead of defaulting to index 0 -- which is precisely the
+        divergence this replaces.
+        """
+        log.info("_bind: selection.key=%r combo=%r",
+                 selection.key, self.current_key())
+        if selection.key:
+            self.set_key(selection.key)
+        else:
+            selection.set_key(self.current_key())
+        self.key_changed.connect(selection.set_key)
+        selection.changed.connect(self._follow_selection)
+
+    def _follow_selection(self, key: str) -> None:
+        """The window's selection moved — show it, and tell THIS panel.
+
+        ``set_key`` alone is silent, so a device chosen on the rail or in
+        another panel changed what this combo showed and nothing else: 9 of
+        11 device panels kept showing the previous device's state (measured
+        2026-09-30).  The emit reaches ``selection.set_key`` too, which
+        no-ops on the key it already holds, so the round trip cannot loop.
+        """
+        if key == self.current_key():
+            log.debug("_follow_selection: already showing %r", key)
+            return
+        log.info("_follow_selection: %r -> %r", self.current_key(), key)
+        self.set_key(key)
+        self.key_changed.emit(key)
 
     # ── Public API ───────────────────────────────────────────────────
 
@@ -93,7 +143,7 @@ class DevicePickerWidget(QWidget):
         back to the typed text only when nothing is selected (the editable
         "type a raw key" path).
         """
-        log.debug("current_key")
+        frame_log.debug("current_key")     # read on every video frame
         data = self._combo.currentData()
         if data:
             return str(data).strip()

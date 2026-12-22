@@ -6,7 +6,7 @@ the normalized keys overlays use:
     cpu:temp | cpu:usage | cpu:freq | cpu:power
     gpu:primary:temp | gpu:0:temp | gpu:nvidia:0:temp | gpu:amd:0:temp
     memory:used | memory:available | memory:total | memory:percent
-    fan:cpu:rpm | fan:gpu:percent | fan:<key>:rpm
+    fan:<key>:rpm | fan:<key>:percent | fan:{cpu,gpu,ssd,sys2}
     disk:temp | disk:read | disk:write | disk:activity
     net:up | net:down | net:total_up | net:total_down
     time:{hour,minute,second} | date:{year,month,day,dow}
@@ -21,13 +21,20 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
 
 from ...core.logs import per_frame
-from ...core.models import MIN_REFRESH_INTERVAL_S, SensorReading
+from ...core.models import (
+    DEFAULT_REFRESH_INTERVAL_S,
+    FAN_PANEL_SLOTS,
+    METRICS,
+    SensorReading,
+)
 from ...core.ports import (
     BoardTempSource,
     CpuSource,
@@ -38,15 +45,18 @@ from ...core.ports import (
     MemorySource,
     QuantitySource,
     SensorEnumerator,
+    VoltageSource,
 )
 from .hwmon import (
     HwmonCpu,
-    SpdClock,
+    MemoryClock,
     discover_amd_gpus,
     discover_disk_temp,
     discover_dram_temp,
     discover_fans,
     discover_intel_gpus,
+    discover_nouveau_gpus,
+    discover_voltages,
     find_cpu_temp_device,
     scan_hwmon_devices,
 )
@@ -82,71 +92,118 @@ def _gpu_order(gpu: GpuSource) -> tuple[bool, int, str]:
 
 
 def _store(readings: dict[str, float], key: str, value: float | None) -> None:
-    log.debug("_store: readings=%s key=%s", readings, key)
+    # Log what this call DID, never the accumulator it was handed: the
+    # dict grows through a sweep, so dumping it makes one reading cost a
+    # kilobyte and climb.  MEASURED 2026-09-18 across a live log: four
+    # lines of this shape were 90% of ALL log bytes, and the 1 MB x 5 ring
+    # turned over every ~90 s -- so `trcc report` after any incident older
+    # than a minute held nothing but the last seconds of sensor polls.
+    # This one alone was 4.37 MB over 5,035 lines, 867 bytes to record one
+    # number.
+    #
+    # And on the FRAME FAMILY, because trimming the payload was only half of
+    # it.  MEASURED 2026-09-19: this line still fired 53 times per tick -- 53
+    # of that tick's 57 records -- because every reading is stored under up to
+    # three alias keys (indexed, vendor, primary).  ``_read`` already logs the
+    # same ``label = value`` once per actual read and already on the frame
+    # family, so all 53 duplicated a line that WAS gated.  The tick went
+    # 6,217 -> 174 bytes; a 1 MB ring segment, from 5.6 min to 3.3 hours.
+    frame_log.debug("_store: %s=%s", key, value)
     if value is not None:
         readings[key] = float(value)
 
 
-def _cpu_keys() -> list[tuple[str, str, str]]:
-    """(key, category, unit) triples for the 4 CPU readings."""
-    log.debug("_cpu_keys")
+#: A catalog row: (key, category, unit, what it measures).  The last is the
+#: picker's name for the quantity -- every reading used to be labelled with
+#: its DEVICE alone, so a GPU's eight rows all read "113-D7070100-101" and
+#: nothing told temperature from power (#301).  Devices prefix their name.
+_Row = tuple[str, str, str, str]
+
+
+def _numbers_in_order(source: object) -> tuple[object, ...]:
+    """Sort key: a name's numbers as numbers -- Core 2 before Core 10 (#301)."""
+    name = str(getattr(source, "name", ""))
+    key = tuple(int(part) if part.isdigit() else part.lower()
+                for part in re.split(r"(\d+)", name))
+    frame_log.debug("_numbers_in_order: %r", name)
+    return key
+
+
+def _cpu_keys(temp_label: str = "") -> list[_Row]:
+    """The 4 CPU readings.  *temp_label* names what the temperature reads
+    ("Package id 0", "Tctl"), so the picker says it is the package (#301)."""
+    log.debug("_cpu_keys: temp_label=%r", temp_label)
     return [
-        ("cpu:temp", "temperature", "°C"),
-        ("cpu:usage", "usage", "%"),
-        ("cpu:freq", "clock", "MHz"),
-        ("cpu:power", "power", "W"),
+        ("cpu:temp", "temperature", "°C",
+         f"Temperature ({temp_label})" if temp_label else "Temperature"),
+        ("cpu:usage", "usage", "%", "Usage"),
+        ("cpu:freq", "clock", "MHz", "Clock"),
+        ("cpu:power", "power", "W", "Power"),
     ]
 
 
-def _memory_keys() -> list[tuple[str, str, str]]:
+def _memory_keys() -> list[_Row]:
     log.debug("_memory_keys")
     return [
-        ("memory:used", "memory", "MB"),
-        ("memory:available", "memory", "MB"),
-        ("memory:total", "memory", "MB"),
-        ("memory:percent", "memory", "%"),
-        ("memory:temp", "temperature", "°C"),
-        ("memory:clock", "clock", "MHz"),
+        ("memory:used", "memory", "MB", "Used"),
+        ("memory:available", "memory", "MB", "Available"),
+        ("memory:total", "memory", "MB", "Total"),
+        ("memory:percent", "memory", "%", "Usage"),
+        ("memory:temp", "temperature", "°C", "Temperature"),
+        ("memory:clock", "clock", "MHz", "Clock"),
     ]
 
 
-def _gpu_reading_keys(prefix: str) -> list[tuple[str, str, str]]:
+#: One GPU's readings: (key suffix, GpuSource method, category, unit, name).
+#: The ONE list the poll, discover and the unsupported check walk -- the poll
+#: used to spell each quantity three times by hand.  The method is explicit
+#: because a suffix is not one: every temperature id must END in ``:temp``,
+#: which is what the °F conversion and the overlay key on.
+_GPU_QUANTITIES: tuple[tuple[str, str, str, str, str], ...] = (
+    ("temp", "temp", "temperature", "°C", "Temperature"),
+    ("hotspot:temp", "hotspot", "temperature", "°C", "Hot Spot"),
+    ("mem:temp", "mem_temp", "temperature", "°C", "Memory Temperature"),
+    ("usage", "usage", "usage", "%", "Usage"),
+    ("clock", "clock", "clock", "MHz", "Clock"),
+    ("power", "power", "power", "W", "Power"),
+    ("fan", "fan", "fan", "%", "Fan"),
+    ("fan_rpm", "fan_rpm", "fan", "RPM", "Fan Speed"),
+    ("vram_used", "vram_used", "gpu_memory", "MB", "VRAM Used"),
+    ("vram_total", "vram_total", "gpu_memory", "MB", "VRAM Total"),
+)
+
+
+def _gpu_reading_keys(prefix: str) -> list[_Row]:
     log.debug("_gpu_reading_keys: prefix=%s", prefix)
-    return [
-        (f"{prefix}:temp", "temperature", "°C"),
-        (f"{prefix}:usage", "usage", "%"),
-        (f"{prefix}:clock", "clock", "MHz"),
-        (f"{prefix}:power", "power", "W"),
-        (f"{prefix}:fan", "fan", "%"),
-        (f"{prefix}:vram_used", "gpu_memory", "MB"),
-        (f"{prefix}:vram_total", "gpu_memory", "MB"),
-    ]
+    return [(f"{prefix}:{suffix}", cat, unit, name)
+            for suffix, _, cat, unit, name in _GPU_QUANTITIES]
 
 
-def _io_keys() -> list[tuple[str, str, str]]:
+def _io_keys() -> list[_Row]:
+    """Disk and network -- no device name, so the quantity names both."""
     log.debug("_io_keys")
     return [
-        ("disk:temp", "temperature", "°C"),
-        ("disk:read", "disk_io", "MB/s"),
-        ("disk:write", "disk_io", "MB/s"),
-        ("disk:activity", "disk_io", "%"),
-        ("net:up", "network_io", "KB/s"),
-        ("net:down", "network_io", "KB/s"),
-        ("net:total_up", "network_io", "MB"),
-        ("net:total_down", "network_io", "MB"),
+        ("disk:temp", "temperature", "°C", "Disk Temperature"),
+        ("disk:read", "disk_io", "MB/s", "Disk Read"),
+        ("disk:write", "disk_io", "MB/s", "Disk Write"),
+        ("disk:activity", "disk_io", "%", "Disk Activity"),
+        ("net:up", "network_io", "KB/s", "Upload"),
+        ("net:down", "network_io", "KB/s", "Download"),
+        ("net:total_up", "network_io", "MB", "Total Uploaded"),
+        ("net:total_down", "network_io", "MB", "Total Downloaded"),
     ]
 
 
-def _time_keys() -> list[tuple[str, str, str]]:
+def _time_keys() -> list[_Row]:
     log.debug("_time_keys")
     return [
-        ("time:hour", "datetime", ""),
-        ("time:minute", "datetime", ""),
-        ("time:second", "datetime", ""),
-        ("date:year", "datetime", ""),
-        ("date:month", "datetime", ""),
-        ("date:day", "datetime", ""),
-        ("date:dow", "datetime", ""),
+        ("time:hour", "datetime", "", "Hour"),
+        ("time:minute", "datetime", "", "Minute"),
+        ("time:second", "datetime", "", "Second"),
+        ("date:year", "datetime", "", "Year"),
+        ("date:month", "datetime", "", "Month"),
+        ("date:day", "datetime", "", "Day"),
+        ("date:dow", "datetime", "", "Day of Week"),
     ]
 
 
@@ -168,17 +225,23 @@ class BaselineSensors(SensorEnumerator):
                  disks: list[DiskSource] | None = None,
                  dram: list[DramSource] | None = None,
                  board_temps: list[BoardTempSource] | None = None,
-                 spd_clock: SpdClock | None = None,
+                 voltages: list[VoltageSource] | None = None,
+                 memory_clock: MemoryClock | None = None,
                  thread_context: Callable[[], AbstractContextManager[None]]
-                     = nullcontext) -> None:
+                     = nullcontext,
+                 cpu_name: str = "") -> None:
         self._cpu = cpu or PsutilCpu()
+        #: The processor's own model, as the OS names it -- what the sensor
+        #: list calls the CPU.  Empty: the source's name, as before.
+        self._cpu_name = cpu_name
         self._memory = memory or PsutilMemory()
         self._gpus: list[GpuSource] = gpus if gpus is not None else discover_nvidia_gpus()
         self._fans: list[FanSource] = fans or []
         self._disks: list[DiskSource] = disks or []
         self._dram: list[DramSource] = dram or []
         self._board: list[BoardTempSource] = board_temps or []
-        self._spd_clock = spd_clock
+        self._voltages: list[VoltageSource] = voltages or []
+        self._memory_clock = memory_clock
         # Per-thread OS setup the poll thread enters before touching OS
         # sensor APIs (Windows → COM apartment for WMI; others → no-op).
         # Injected as a narrow callable so this OS-neutral aggregator never
@@ -191,8 +254,14 @@ class BaselineSensors(SensorEnumerator):
         # reads as infinitely stale — see ``_refresh_if_stale``.
         self._last_poll: float = 0.0
         self._poll_thread: threading.Thread | None = None
+        # Set by ``start_polling``; called after each completed sweep.
+        self._on_sweep: Callable[[], None] | None = None
         self._stop = threading.Event()
-        self._interval_s: float = 2.0
+        # Set by ``_interval_changed`` to cut a sleeping poll loop's wait
+        # short.  ``_stop`` is the authoritative shutdown flag and is checked
+        # separately after every wake — same discrimination ``MetricsLoop``
+        # makes between "stop" and "the cadence moved".
+        self._wake = threading.Event()
         # Labels whose read has already raised — warn once, then DEBUG, so a
         # persistently-broken sensor doesn't spam a line every poll interval.
         self._read_failures: set[str] = set()
@@ -272,17 +341,23 @@ class BaselineSensors(SensorEnumerator):
         """
         log.debug("_optional_reads: gpus=%d fans=%d",
                   len(self._gpus), len(self._fans))
-        for key, _, _ in _cpu_keys():
+        for key, *_ in _cpu_keys():
             yield key, self._cpu, key.rsplit(":", 1)[1]
+        primary = self.primary_gpu()
         for idx, gpu in enumerate(self._gpus):
-            for prefix in (f"gpu:{idx}", f"gpu:{gpu.key}"):
-                for key, _, _ in _gpu_reading_keys(prefix):
-                    yield key, gpu, key.rsplit(":", 1)[1]
-        if (primary := self.primary_gpu()) is not None:
-            for key, _, _ in _gpu_reading_keys("gpu:primary"):
-                yield key, primary, key.rsplit(":", 1)[1]
+            for prefix in self._gpu_prefixes(idx, gpu, primary):
+                for suffix, method, *_ in _GPU_QUANTITIES:
+                    yield f"{prefix}:{suffix}", gpu, method
         for fan in self._fans:
             yield f"fan:{fan.key}:percent", fan, "percent"
+
+    @staticmethod
+    def _gpu_prefixes(idx: int, gpu: GpuSource,
+                      primary: GpuSource | None) -> list[str]:
+        """Every id spelling one GPU's readings are served under."""
+        frame_log.debug("_gpu_prefixes: %d %s", idx, gpu.key)
+        return [f"gpu:{idx}", f"gpu:{gpu.key}",
+                *(["gpu:primary"] if gpu is primary else [])]
 
     def unsupported(self) -> frozenset[str]:
         """Normalized keys no backend here can read.  Computed once, kept.
@@ -309,7 +384,7 @@ class BaselineSensors(SensorEnumerator):
                          "that reads it")
         return self._unsupported
 
-    def discover(self) -> list[SensorReading]:
+    def _discover(self) -> list[SensorReading]:
         """One SensorReading per normalized key this host CAN read.
 
         The catalog is static — the same 25 CPU / memory / IO / time keys are
@@ -340,67 +415,56 @@ class BaselineSensors(SensorEnumerator):
         current = self.read_all()
         readings: list[SensorReading] = []
 
-        for key, cat, unit in _cpu_keys():
-            readings.append(SensorReading(
-                sensor_id=key, category=cat,
-                value=current.get(key, 0.0), unit=unit, label=self._cpu.name,
-            ))
-
-        for key, cat, unit in _memory_keys():
-            readings.append(SensorReading(
-                sensor_id=key, category=cat,
-                value=current.get(key, 0.0), unit=unit, label="Memory",
-            ))
-
-        for idx, gpu in enumerate(self._gpus):
-            label = gpu.name
-            # indexed keys
-            for key, cat, unit in _gpu_reading_keys(f"gpu:{idx}"):
+        def add(rows: list[_Row], device: str = "") -> None:
+            frame_log.debug("discover.add: %d row(s) for %r", len(rows), device)
+            for key, cat, unit, quantity in rows:
                 readings.append(SensorReading(
-                    sensor_id=key, category=cat,
-                    value=current.get(key, 0.0), unit=unit, label=label,
-                ))
-            # vendor keys
-            for key, cat, unit in _gpu_reading_keys(f"gpu:{gpu.key}"):
-                readings.append(SensorReading(
-                    sensor_id=key, category=cat,
-                    value=current.get(key, 0.0), unit=unit, label=label,
+                    sensor_id=key, category=cat, value=current.get(key, 0.0),
+                    unit=unit, label=f"{device} {quantity}".strip(),
                 ))
 
-        # primary GPU alias
-        primary = self.primary_gpu()
-        if primary is not None:
-            for key, cat, unit in _gpu_reading_keys("gpu:primary"):
-                readings.append(SensorReading(
-                    sensor_id=key, category=cat,
-                    value=current.get(key, 0.0), unit=unit, label=primary.name,
-                ))
-
+        # The CPU by its model, not by the backend that answered: with PawnIO
+        # reading the temperature every CPU row read "PawnIO (CPU) ...",
+        # Usage and Clock included, which come from elsewhere (2026-10-21).
+        add(_cpu_keys(self._cpu.temp_label()), self._cpu_name or self._cpu.name)
+        add(_memory_keys(), "Memory")
+        for dimm in self._dram:
+            add([(f"memory:{dimm.key}:temp", "temperature", "°C",
+                  "Temperature")], dimm.name)
+        # Each GPU was offered THREE times -- ``gpu:N``, ``gpu:<vendor>:N`` and
+        # ``gpu:primary`` -- so one card filled a picker with 24 rows (#301).
+        # The primary alias is the one a single-GPU box needs; the vendor key
+        # is the canonical per-card id (what SetGpuDevice pins; ``gpu:N``
+        # renumbers when a card is added), offered only when there is a
+        # choice.  ``read_all`` still serves all three, so a saved binding or
+        # theme on any spelling keeps its value.
+        if (primary := self.primary_gpu()) is not None:
+            add(_gpu_reading_keys("gpu:primary"), primary.name)
+        if len(self._gpus) > 1:
+            for gpu in self._gpus:
+                add(_gpu_reading_keys(f"gpu:{gpu.key}"), gpu.name)
         for fan in self._fans:
-            for metric, cat, unit in (("rpm", "fan", "RPM"),
-                                      ("percent", "fan", "%")):
-                key = f"fan:{fan.key}:{metric}"
-                readings.append(SensorReading(
-                    sensor_id=key, category=cat,
-                    value=current.get(key, 0.0), unit=unit, label=fan.name,
-                ))
+            add([(f"fan:{fan.key}:rpm", "fan", "RPM", "Speed"),
+                 (f"fan:{fan.key}:percent", "fan", "%", "Duty")], fan.name)
+        # The panel's fan slots, so a dashboard row shows what the LCD shows.
+        add([(slot, "fan", "RPM", f"{METRICS[slot].label} (auto)")
+             for slot in FAN_PANEL_SLOTS if slot in current])
 
         # Board / super-I/O temperatures.  Plural and user-chosen, exactly
         # like fans -- and read off the SAME chip, which is the part that made
         # the gap invisible: we already opened an nct6xxx for its fans and
         # walked past its dozen temperature inputs (#259, #282).
-        for board in self._board:
+        for board in sorted(self._board, key=_numbers_in_order):
             key = f"board:{board.key}:temp"
             readings.append(SensorReading(
                 sensor_id=key, category="temperature",
                 value=current.get(key, 0.0), unit="°C", label=board.name,
             ))
+        # Raw, as the chip reports them -- see VoltageSource (#259).
+        for volt in self._voltages:
+            add([(f"volt:{volt.key}", "voltage", "V", "")], volt.name)
 
-        for key, cat, unit in _io_keys() + _time_keys():
-            readings.append(SensorReading(
-                sensor_id=key, category=cat,
-                value=current.get(key, 0.0), unit=unit,
-            ))
+        add(_io_keys() + _time_keys())
 
         withheld = self.unsupported()
         advertised = [r for r in readings if r.sensor_id not in withheld]
@@ -408,14 +472,14 @@ class BaselineSensors(SensorEnumerator):
                         len(advertised), len(readings) - len(advertised))
         return advertised
 
-    def read_all(self) -> dict[str, float]:
+    def _read_all(self) -> dict[str, float]:
         """Every current reading, refreshing the cache first if it is stale."""
         frame_log.debug("read_all: cached=%d", len(self._readings))
         self._refresh_if_stale()
         with self._lock:
             return dict(self._readings)
 
-    def read_one(self, sensor_id: str) -> float | None:
+    def _read_one(self, sensor_id: str) -> float | None:
         """One current reading, refreshing the cache first if it is stale."""
         log.debug("read_one: sensor_id=%s", sensor_id)
         self._refresh_if_stale()
@@ -453,20 +517,44 @@ class BaselineSensors(SensorEnumerator):
         frame_log.debug("_refresh_if_stale: cache %.2fs old >= %.2fs interval "
                         "and no poll thread — polling inline",
                         age, self._interval_s)
-        self._poll_once()
+        # The sources keep thread-local WMI handles that need a COM apartment
+        # on THIS thread -- the one _poll_loop opens for itself.  An inline
+        # sweep runs on whoever asked (the gui's splash worker, a CLI command,
+        # a daemon request), so it opens one too.
+        with self._thread_context():
+            self._poll_once()
 
     # ── Polling ────────────────────────────────────────────────────
 
-    def start_polling(self, interval_s: float = 2.0) -> None:
+    def start_polling(
+        self, interval_s: float = DEFAULT_REFRESH_INTERVAL_S,
+        on_sweep: Callable[[], None] | None = None,
+    ) -> None:
         if self._poll_thread and self._poll_thread.is_alive():
             log.debug("sensor polling already running — start_polling ignored")
             return
-        self._interval_s = max(MIN_REFRESH_INTERVAL_S, interval_s)
+        log.info("start_polling: on_sweep listener=%s",
+                 "yes" if on_sweep is not None else "none")
+        self._on_sweep = on_sweep
+        # Delegate rather than assign: ``set_interval`` owns the clamp, so a
+        # second writer here is how the floor gets skipped on one path only.
+        self.set_interval(interval_s)
         self._stop.clear()
+        self._wake.clear()
         self._poll_thread = threading.Thread(
             target=self._poll_loop, daemon=True, name="sensor-poll")
         self._poll_thread.start()
         log.info("sensor polling started (interval=%.1fs)", self._interval_s)
+
+    def _interval_changed(self) -> None:
+        """Cut a sleeping poll loop's wait short so the new cadence starts now.
+
+        Without this the thread honours the change only after sleeping out the
+        OLD interval — up to 100 s of the sweep running at the wrong rate
+        while the broadcast it feeds already runs at the new one.
+        """
+        log.debug("_interval_changed: waking the poll loop")
+        self._wake.set()
 
     def stop_polling(self) -> None:
         if not (self._poll_thread and self._poll_thread.is_alive()):
@@ -474,9 +562,29 @@ class BaselineSensors(SensorEnumerator):
             return
         log.info("sensor polling: stopping")
         self._stop.set()
+        self._wake.set()
         if self._poll_thread is not None:
             self._poll_thread.join(timeout=3)
             self._poll_thread = None
+
+    def _notify_swept(self) -> None:
+        """Tell the listener a sweep just produced fresh readings.
+
+        In the ``else`` of the poll's ``try`` deliberately: a sweep that
+        RAISED produced nothing, so waking a consumer would hand it the
+        previous pass's data while implying it is new.
+
+        Guarded because this runs on the poll thread and a listener fault
+        must not kill the cadence every other consumer depends on — the
+        thread dying silently is how ``read_all`` went back to returning
+        boot-time values (#270).
+        """
+        if self._on_sweep is None:
+            return
+        try:
+            self._on_sweep()
+        except Exception:
+            log.exception("sensor sweep listener raised — cadence continues")
 
     def _poll_loop(self) -> None:
         log.debug("_poll_loop: starting interval=%.1fs", self._interval_s)
@@ -489,7 +597,12 @@ class BaselineSensors(SensorEnumerator):
                     self._poll_once()
                 except Exception:
                     log.exception("sensor poll iteration failed")
-                self._stop.wait(self._interval_s)
+                else:
+                    self._notify_swept()
+                # Re-read the interval every pass: ``set_interval`` may have
+                # moved it while this iteration was polling.
+                self._wake.wait(self._interval_s)
+                self._wake.clear()
 
     def _poll_once(self) -> None:
         frame_log.debug("_poll_once: called")
@@ -514,29 +627,11 @@ class BaselineSensors(SensorEnumerator):
         # plus primary alias pointing at the same underlying readings.
         primary = self.primary_gpu()
         for idx, gpu in enumerate(self._gpus):
-            temp = self._read(gpu.temp, f"gpu:{idx}:temp")
-            usage = self._read(gpu.usage, f"gpu:{idx}:usage")
-            clock = self._read(gpu.clock, f"gpu:{idx}:clock")
-            power = self._read(gpu.power, f"gpu:{idx}:power")
-            fan = self._read(gpu.fan, f"gpu:{idx}:fan")
-            vram_used = self._read(gpu.vram_used, f"gpu:{idx}:vram_used")
-            vram_total = self._read(gpu.vram_total, f"gpu:{idx}:vram_total")
-            for prefix in (f"gpu:{idx}", f"gpu:{gpu.key}"):
-                _store(r, f"{prefix}:temp", temp)
-                _store(r, f"{prefix}:usage", usage)
-                _store(r, f"{prefix}:clock", clock)
-                _store(r, f"{prefix}:power", power)
-                _store(r, f"{prefix}:fan", fan)
-                _store(r, f"{prefix}:vram_used", vram_used)
-                _store(r, f"{prefix}:vram_total", vram_total)
-            if gpu is primary:
-                _store(r, "gpu:primary:temp", temp)
-                _store(r, "gpu:primary:usage", usage)
-                _store(r, "gpu:primary:clock", clock)
-                _store(r, "gpu:primary:power", power)
-                _store(r, "gpu:primary:fan", fan)
-                _store(r, "gpu:primary:vram_used", vram_used)
-                _store(r, "gpu:primary:vram_total", vram_total)
+            values = {suffix: self._read(getattr(gpu, method), f"gpu:{idx}:{suffix}")
+                      for suffix, method, *_ in _GPU_QUANTITIES}
+            for prefix in self._gpu_prefixes(idx, gpu, primary):
+                for suffix, value in values.items():
+                    _store(r, f"{prefix}:{suffix}", value)
 
         # Fans
         for fan in self._fans:
@@ -544,6 +639,7 @@ class BaselineSensors(SensorEnumerator):
                    self._read(fan.rpm, f"fan:{fan.key}:rpm"))
             _store(r, f"fan:{fan.key}:percent",
                    self._read(fan.percent, f"fan:{fan.key}:percent"))
+        r.update(self.fan_slots(r))
 
         # Disk temperature — one DiskSource per drive; the model carries a
         # single ``disk_temp`` slot, so collapse to the HOTTEST drive (the one
@@ -572,18 +668,22 @@ class BaselineSensors(SensorEnumerator):
         for board in self._board:
             _store(r, f"board:{board.key}:temp",
                    self._read(board.temp, f"board:{board.key}:temp"))
+        for volt in self._voltages:
+            _store(r, f"volt:{volt.key}", self._read(volt.volts, f"volt:{volt.key}"))
 
-        dram_temps = [
-            t for d in self._dram
-            if (t := self._read(d.temp, f"memory:{d.key}:temp")) is not None
-        ]
+        # Each DIMM under its own id too (#310); ``memory:temp`` stays the max.
+        dram_temps: list[float] = []
+        for d in self._dram:
+            if (t := self._read(d.temp, f"memory:{d.key}:temp")) is not None:
+                _store(r, f"memory:{d.key}:temp", t)
+                dram_temps.append(t)
         if dram_temps:
             _store(r, "memory:temp", max(dram_temps))
 
         # Memory channel clock — static SPD nameplate (cached at construction).
-        if self._spd_clock is not None:
+        if self._memory_clock is not None:
             _store(r, "memory:clock",
-                   self._read(self._spd_clock.clock, "memory:clock"))
+                   self._read(self._memory_clock.clock, "memory:clock"))
 
         # IO + time
         try:
@@ -618,6 +718,27 @@ class BaselineSensors(SensorEnumerator):
 # ── LinuxSensors — baseline + hwmon-discovered Linux sources ─────────
 
 
+#: The /proc/cpuinfo fields that name the processor: x86 first, then ARM boards.
+_CPUINFO_NAMES = ("model name", "Model", "Hardware")
+
+
+def linux_cpu_model(cpuinfo: Path = Path("/proc/cpuinfo")) -> str:
+    """The processor's model from /proc/cpuinfo, or '' when it names none."""
+    try:
+        text = cpuinfo.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        log.info("linux_cpu_model: %s unreadable (%s)", cpuinfo, e)
+        return ""
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and (key := key.strip()) in _CPUINFO_NAMES:
+            fields.setdefault(key, " ".join(value.split()))
+    model = next((fields[k] for k in _CPUINFO_NAMES if fields.get(k)), "")
+    log.info("linux_cpu_model: %r", model)
+    return model
+
+
 def build_linux_sensors() -> BaselineSensors:
     """Factory: scan hwmon + DRM + NVIDIA, compose a full Linux enumerator.
 
@@ -632,15 +753,18 @@ def build_linux_sensors() -> BaselineSensors:
     gpus.extend(discover_nvidia_gpus())
     gpus.extend(discover_amd_gpus(hwmon_devices))
     gpus.extend(discover_intel_gpus(hwmon_devices))
+    gpus.extend(discover_nouveau_gpus(hwmon_devices))
     fans = discover_fans(hwmon_devices)
     disks = discover_disk_temp(hwmon_devices)
     dram = discover_dram_temp(hwmon_devices)
     board_temps = discover_board_temps()
-    spd_clock = SpdClock()
-    log.info("Linux sensors: cpu_temp=%s, gpus=%d, fans=%d, disks=%d, dram=%d, "
-             "mem_clock=%s",
+    voltages = discover_voltages(hwmon_devices)
+    memory_clock = MemoryClock()
+    log.info("Linux sensors: cpu_temp=%s, gpus=%d, fans=%d, disks=%d, dram=%d "
+             "(mem_clock read on first poll)",
              "yes" if cpu.temp() is not None else "no",
-             len(gpus), len(fans), len(disks), len(dram), spd_clock.clock())
+             len(gpus), len(fans), len(disks), len(dram))
     return BaselineSensors(cpu=cpu, memory=PsutilMemory(),
                            gpus=gpus, fans=fans, disks=disks, dram=dram,
-                           board_temps=board_temps, spd_clock=spd_clock)
+                           board_temps=board_temps, voltages=voltages,
+                           memory_clock=memory_clock, cpu_name=linux_cpu_model())

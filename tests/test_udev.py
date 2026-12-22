@@ -13,7 +13,7 @@ from trcc.core.models import Wire
 from trcc.core.registry import ALL_DEVICES
 
 _PACKAGED_RULE = (
-    Path(__file__).resolve().parents[1] / "packaging" / "udev" / "99-trcc-lcd.rules"
+    Path(__file__).resolve().parents[1] / "packaging" / "udev" / "70-trcc-lcd.rules"
 )
 
 
@@ -111,7 +111,7 @@ def test_scsi_devices_get_scsi_generic_subsystem_rule() -> None:
             f'SUBSYSTEM=="scsi_generic", '
             f'ATTRS{{idVendor}}=="{vid:04x}", '
             f'ATTRS{{idProduct}}=="{pid:04x}", '
-            f'MODE="0666"'
+            f'MODE="0660", GROUP="trcc", TAG+="uaccess"'
         )
         assert expected in rules, f"missing scsi_generic rule for SCSI device {vid:04x}:{pid:04x}"
 
@@ -126,7 +126,7 @@ def test_hid_devices_get_hidraw_subsystem_rule() -> None:
             f'SUBSYSTEM=="hidraw", '
             f'ATTRS{{idVendor}}=="{vid:04x}", '
             f'ATTRS{{idProduct}}=="{pid:04x}", '
-            f'MODE="0666"'
+            f'MODE="0660", GROUP="trcc", TAG+="uaccess"'
         )
         assert expected in rules, (
             f"missing hidraw rule for HID/LED device {vid:04x}:{pid:04x}"
@@ -172,3 +172,131 @@ def test_wire_subsystems_table_covers_every_wire() -> None:
     """Defensive: new Wire enum values require a subsystems entry."""
     for wire in Wire:
         assert wire in _WIRE_SUBSYSTEMS, f"Wire.{wire.name} missing from udev table"
+
+
+def test_packaged_setup_files_are_what_setup_writes() -> None:
+    """The deb/rpm/Arch/Nix packages ship packaging/'s copies of the host setup
+    files.  Kept "in step" by hand, they drifted: after 0416:5406 became HID the
+    packaged rules still granted it scsi_generic and no hidraw.  The tests above
+    check chosen lines; this checks the whole of every file."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dev"))
+    import gen_packaging_setup
+
+    stale = [str(path) for path, content in gen_packaging_setup.generate().items()
+             if not path.exists() or path.read_text(encoding="utf-8") != content]
+    assert not stale, (
+        f"stale packaged setup files {stale} — run: "
+        "PYTHONPATH=src python3 dev/gen_packaging_setup.py")
+    # And nothing packaged that setup no longer writes: an orphan would keep
+    # being installed by every package after the code stopped producing it.
+    packaging = Path(__file__).resolve().parents[1] / "packaging"
+    shipped = {*packaging.glob("udev/*"), *packaging.glob("modprobe/*"),
+               *packaging.glob("sysusers/*")}
+    assert shipped == set(gen_packaging_setup.generate()), (
+        f"packaged files setup does not write: "
+        f"{sorted(map(str, shipped - set(gen_packaging_setup.generate())))}")
+
+
+def test_core_setup_writes_no_modules_rule() -> None:
+    """A module's devices are its own: the RGB module asks for them when it
+    is switched on (``70-trcc-module-rgb.rules``).  Setup writes TRCC's one
+    rule file and retires its old RGB one."""
+    from trcc.adapters.system._udev import RETIRED_RULES, rule_files
+
+    assert [path.name for path in rule_files()] == ["70-trcc-lcd.rules"]
+    assert "70-trcc-rgb.rules" in RETIRED_RULES
+
+
+def test_every_uaccess_rule_file_runs_before_seat_late() -> None:
+    """uaccess is a tag that 73-seat-late.rules turns into an ACL; a file
+    sorting after it tags too late and grants nothing.  The first draft of
+    the RGB rule sat in 99-trcc-lcd.rules and would have shipped dead.
+
+    MUTATION CHECK: point RULES_PATH at a 99- name."""
+    from trcc.adapters.system._udev import rule_files
+
+    uaccess = [path.name for path, build in rule_files().items()
+               if 'TAG+="uaccess"' in build()]
+    assert uaccess, "no rule file grants uaccess"
+    late = [name for name in uaccess if name >= "73-seat-late.rules"]
+    assert not late, f"{late} tag uaccess after 73-seat-late.rules applies it"
+
+
+def test_steamos_keeps_every_file_setup_writes(tmp_path: Path, monkeypatch, capsys) -> None:
+    """SteamOS resets /etc on every update except the paths a keep list names,
+    so without one the first update threw the rules away.  The drop-in names
+    every file setup writes, and setup -- dry run included -- carries it.
+
+    MUTATION CHECK: drop ``files |= keep_list(files)`` from install -- the dry
+    run no longer shows the drop-in."""
+    from trcc.adapters.system import _udev
+
+    keep_dir = tmp_path / "atomic-update.conf.d"
+    keep_dir.mkdir()
+    monkeypatch.setattr(_udev, "KEEP_LIST_DIR", keep_dir)
+
+    drop_in = keep_dir / "trcc-linux.conf"
+    written = _udev.host_files()
+    listed = [line for line in _udev.keep_list(written)[drop_in].splitlines()
+              if not line.startswith("#")]
+    assert listed == [str(path) for path in written]
+
+    assert _udev.install(dry_run=True) == 0
+    assert f"--- would write {drop_in} ---" in capsys.readouterr().out.splitlines()
+
+
+def test_no_keep_list_off_steamos(tmp_path: Path, monkeypatch) -> None:
+    """Every other distro has no keep-list folder; nothing is added there."""
+    from trcc.adapters.system import _udev
+
+    monkeypatch.setattr(_udev, "KEEP_LIST_DIR", tmp_path / "absent")
+    assert _udev.keep_list(_udev.host_files()) == {}
+
+
+# ── who reaches the coolers: the seat and the trcc group (2026-10-22) ──
+
+_REPO = Path(__file__).resolve().parents[1]
+
+
+def test_install_sh_spells_the_rule_files_as_setup_does() -> None:
+    """install.sh imports nothing from trcc: its paths are spelled twice."""
+    from trcc.adapters.system import _udev
+
+    text = (_REPO / "install.sh").read_text(encoding="utf-8")
+    assert f'UDEV_RULES="{_udev.RULES_PATH}"' in text
+    assert (f'LEGACY_UDEV_RULES="'
+            f'{_udev.RULES_PATH.with_name(_udev.LEGACY_RULES_NAME)}"') in text
+
+
+def test_every_package_ships_the_seat_and_group_rule_and_makes_the_group() -> None:
+    """Four packages (rpm, deb, legacy deb, Arch): each installs the 70- rule
+    and the sysusers entry and creates the group in its install step -- the
+    every-user 99- file is gone from all of them.
+    MUTATION CHECK: drop one package's systemd-sysusers line."""
+    text = (_REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "99-trcc-lcd.rules" not in text
+    assert text.count("/src/packaging/udev/70-trcc-lcd.rules") == 4
+    assert text.count("/src/packaging/sysusers/trcc.conf") == 4
+    assert text.count("systemd-sysusers trcc.conf 2>/dev/null || groupadd "
+                      "--system trcc 2>/dev/null") == 4
+
+
+def test_the_packages_sysusers_entry_names_the_rules_group() -> None:
+    from trcc.adapters.system._udev import DEVICE_GROUP, build_udev_rules
+
+    entry = (_REPO / "packaging" / "sysusers" / "trcc.conf").read_text(encoding="utf-8")
+    assert f"g {DEVICE_GROUP} -" in entry.splitlines()
+    assert f'GROUP="{DEVICE_GROUP}"' in build_udev_rules()
+
+
+def test_the_frozen_warframe_360_pro_is_kept_awake() -> None:
+    """#330: 0416:5406 re-enumerated 15 s after every release under
+    autosuspend; the reporter's rule pinning "on" stopped it.  The loop above
+    checks every entry -- this pins that the entry is there.
+    MUTATION CHECK: take (0x0416, 0x5406) out of _NO_AUTOSUSPEND."""
+    assert (0x0416, 0x5406) in _NO_AUTOSUSPEND
+    assert ('ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0416", '
+            'ATTR{idProduct}=="5406", ATTR{power/control}="on", '
+            'ATTR{power/autosuspend_delay_ms}="10000"') in build_udev_rules().splitlines()

@@ -28,9 +28,25 @@ accumulate dead weight.  When both lists are empty, the core ring is sealed.
 from __future__ import annotations
 
 import ast
+import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TypeGuard
+
+import pytest
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
+
+# The UI->UI collectors live with the other instruments, so the tool a human
+# runs and the gate CI runs are the same code.  ``tests/test_ui_parity.py``
+# reaches for ``ui_contract`` the same way.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dev" / "tools"))
+
+import layers  # noqa: E402
+import ui_contract  # noqa: E402
+
+from trcc.core.ports import CommandBus  # noqa: E402
+
 _GUARDED_TREES = ("trcc/core", "trcc/services")
 
 # The Presentation Model layer (``ui/presentation``) is the Qt-free precursor to
@@ -41,7 +57,8 @@ _GUARDED_TREES = ("trcc/core", "trcc/services")
 # rather than convention.  (PM refactor increment 5.)
 _PRESENTATION_TREE = "trcc/ui/presentation"
 _PRESENTATION_FORBIDDEN_PREFIXES = (
-    "trcc.adapters", "trcc.app", "trcc._boot",
+    "trcc.adapters", "trcc.app", "trcc.module_catalog",
+    "trcc.orientation_reload", "trcc._boot",
     "trcc.ui.gui", "trcc.ui.qtgui", "trcc.ui.cli", "trcc.ui.api",
 )
 
@@ -99,16 +116,11 @@ def _module_name(path: Path) -> str:
     return ".".join(path.relative_to(_SRC).with_suffix("").parts)
 
 
-def _resolve_import(node: ast.ImportFrom, module_name: str) -> str:
-    """Resolve a (possibly relative) ``from ... import`` to an absolute module."""
-    if node.level == 0:
-        return node.module or ""
-    parts = module_name.split(".")
-    base = parts[: len(parts) - node.level]
-    return ".".join(base + ([node.module] if node.module else []))
+_resolve_import = layers.resolve_import
 
 
 def _is_forbidden_target(target: str) -> bool:
+    target = layers.logical(target)
     if target.startswith(("trcc.adapters", "trcc.ui")):
         return True
     top = target.split(".", 1)[0]
@@ -122,6 +134,7 @@ def _is_forbidden_in_presentation(target: str) -> bool:
     forbids GUI toolkits / OS bindings (``_BANNED_TOPLEVEL``), adapters, the App
     composition root, and the other UI views.
     """
+    target = layers.logical(target)
     if target.startswith(_PRESENTATION_FORBIDDEN_PREFIXES):
         return True
     top = target.split(".", 1)[0]
@@ -180,11 +193,16 @@ class _OsSniffCollector(ast.NodeVisitor):
 
 
 def _files_under(*trees: str) -> list[Path]:
+    """Every file of each tree: ``"trcc"`` for the whole package, modules and
+    all; ``"trcc/<layer>"`` for one layer -- the main app's AND every module's
+    copy of it, so a module is held to the same rules (``dev/tools/layers.py``)."""
     files: list[Path] = []
     for tree in trees:
-        for path in sorted((_SRC / tree).rglob("*.py")):
-            if "__pycache__" not in path.parts:
-                files.append(path)
+        if tree == "trcc":
+            files += [path for path in sorted((_SRC / tree).rglob("*.py"))
+                      if "__pycache__" not in path.parts]
+        else:
+            files += layers.files(tree.removeprefix("trcc/"))
     return files
 
 
@@ -323,6 +341,74 @@ def test_no_shell_true_subprocess_anywhere() -> None:
     )
 
 
+def _static_font_dialog_calls(source: str) -> list[int]:
+    """Lines calling ``QFontDialog.getFont`` -- the static form."""
+    return [node.lineno for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "getFont"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "QFontDialog"]
+
+
+def test_no_static_font_dialog() -> None:
+    """PySide6's static ``QFontDialog.getFont`` holds the GIL while it is open.
+
+    Measured: a background thread ran 2 ticks in 1.6 s under it, ~150 under
+    every other static dialog TRCC uses.  It froze the daemon event reader, the
+    App evicted the stalled window, and the gui preview stopped for good while
+    the panel played on (#301).  Open a ``QFontDialog`` instance and ``exec()``.
+    """
+    offenders = [f"  {path.relative_to(_SRC)}:{line}"
+                 for path in _files_under("trcc")
+                 for line in _static_font_dialog_calls(
+                     path.read_text(encoding="utf-8"))]
+    assert not offenders, (
+        "QFontDialog.getFont freezes every other Python thread -- use "
+        "QFontDialog(font, parent).exec():\n" + "\n".join(offenders))
+
+
+def test_selftest_static_font_dialog_detector_sees_one() -> None:
+    assert _static_font_dialog_calls(
+        "ok, f = QFontDialog.getFont(QFont(), None)\n"
+        "d = QFontDialog(QFont()); d.exec()\n") == [1]
+
+
+def _transport_constructions(source: str) -> list[int]:
+    """Lines constructing a concrete ``*Transport`` class."""
+    return [node.lineno for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+            and (name := node.func.id if isinstance(node.func, ast.Name)
+                 else node.func.attr if isinstance(node.func, ast.Attribute)
+                 else "").endswith("Transport") and name != "Transport"]
+
+
+def test_only_the_platform_builds_a_transport() -> None:
+    """Every transport comes from ``Platform.open_transport``.
+
+    A stand-in platform (``MockPlatform``, the dev mock) scripts the USB seam by
+    overriding the platform's openers, so a transport built anywhere else
+    reaches REAL hardware from a mock run.  ``Connections.attach`` built the HID
+    output-report transport itself: a dev mock whose ordinary handshake failed
+    on a firmware-4.07 panel retried on a real hidapi handle.
+    """
+    offenders = [f"  {path.relative_to(_SRC)}:{line}"
+                 for path in _files_under("trcc")
+                 if "adapters/system" not in path.as_posix()
+                 for line in _transport_constructions(
+                     path.read_text(encoding="utf-8"))]
+    assert not offenders, (
+        "build transports through Platform.open_transport, never directly:\n"
+        + "\n".join(offenders))
+
+
+def test_selftest_transport_detector_sees_one() -> None:
+    assert _transport_constructions(
+        "t = HidApiTransport(vid, pid)\n"
+        "u = platform.open_transport(wire, vid, pid)\n"
+        "x: Transport = t\n") == [1]
+
+
 def test_core_and_services_never_call_print() -> None:
     """CLAUDE.md Code Style: never ``print()`` — use the logger.
 
@@ -362,6 +448,55 @@ def test_configure_logging_has_one_call_site() -> None:
     )
 
 
+def test_commands_invalidate_the_scene_only_through_the_seam() -> None:
+    """``app.display`` RAISES on an App with no Renderer, so a Command that
+    busts the scene cache does it through ``_invalidate_scene``, which checks.
+
+    Eight Commands called ``app.display.invalidate`` directly and so saved an
+    edit and then raised; the seek, overlay-element, background-mode and
+    clock-format edits among them (found 2026-10-01).
+    """
+    offenders: list[str] = []
+    for path in _files_under("trcc/core/commands"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        seam = {n for f in ast.walk(tree)
+                if isinstance(f, ast.FunctionDef) and f.name == "_invalidate_scene"
+                for n in ast.walk(f)}
+        offenders += [
+            f"  {path.relative_to(_SRC)}:{node.lineno}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and node not in seam
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "invalidate"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "display"
+        ]
+    assert not offenders, (
+        "app.display.invalidate outside _invalidate_scene -- raises with no "
+        "Renderer:\n" + "\n".join(offenders)
+    )
+
+
+def test_every_program_the_video_tool_runs_hides_its_console() -> None:
+    """Each ``subprocess.run`` / ``Popen`` in ``adapters/media`` -- the
+    ``VideoTool``'s ffmpeg -- passes ``creationflags``
+    (``SUBPROCESS_NO_WINDOW``).  Before the port, three of its programs did
+    not, and each flashed a console on Windows: a video load, a web stream,
+    and every cloud tile.
+
+    MUTATION CHECK: drop ``creationflags`` from any one call and this names it.
+    """
+    offenders = []
+    for path in sorted((_SRC / "trcc" / "adapters" / "media").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("run", "Popen")
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "subprocess"
+                    and not any(k.arg == "creationflags" for k in node.keywords)):
+                offenders.append(f"{path.relative_to(_SRC)}:{node.lineno}")
+    assert offenders == []
+
 def test_os_path_confined_to_zip_slip_normalisation() -> None:
     """CLAUDE.md Code Style: prefer pathlib; ``os.path`` only where a lexical
     path-string operation is required (zip-slip member sanitisation).
@@ -382,6 +517,169 @@ def test_os_path_confined_to_zip_slip_normalisation() -> None:
         "os.path outside the allowed zip-slip site — use pathlib.Path:\n"
         + "\n".join(offenders)
     )
+
+
+def test_no_lambdas_in_src() -> None:
+    """``feedback_no_lambdas`` (2026-05-14): every callable gets a real symbol.
+
+    A traceback, a debugger and a grep should all name the handler.  Forty
+    ``<lambda>`` frames name nothing, and the ones that close over a loop
+    variable hide *which* widget fired.
+
+    Zero, not a ratchet.  The count was 45 on 2026-09-20 and went to 0 in one
+    pass, so there is no ground to give back — and the rule had existed for
+    four months while nothing enforced it, which is how two fresh ones shipped
+    in ``a081f037``.
+
+    The replacement shapes, for whoever trips this:
+
+    * plain delegation -> a named method that takes the signal's argument;
+    * a value captured per widget -> put it ON the widget with
+      ``setProperty`` and read it from ``sender()`` in ONE named slot;
+    * an injected callback -> hold it as an attribute and call it from a slot.
+    """
+    offenders: list[str] = []
+    for path in _files_under("trcc"):
+        rel = str(path.relative_to(_SRC))
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        offenders += [
+            f"  {rel}:{node.lineno}"
+            for node in ast.walk(tree) if isinstance(node, ast.Lambda)
+        ]
+    assert not offenders, (
+        "lambda in src/ — give the callable a name so a traceback can print "
+        "it (see feedback_no_lambdas):\n" + "\n".join(offenders)
+    )
+
+
+def test_selftest_lambda_detector_sees_one() -> None:
+    """The detector must find a lambda it is shown.
+
+    A ban that has only ever returned zero has not been proven to look —
+    ``dup_bodies`` records shipping a confident zero from a broken probe, and
+    a scratch probe did exactly that again on 2026-09-20.
+    """
+    tree = ast.parse("handler = lambda v: v + 1\n")
+    assert [n for n in ast.walk(tree) if isinstance(n, ast.Lambda)]
+
+
+# =========================================================================
+# The UI -> UI axis.  Collectors live in ``dev/tools/ui_contract.py`` and are
+# IMPORTED, never re-derived: a measurement written twice drifts, and this one
+# already did — a scratch copy resolved relative imports one package level too
+# low and lost a cross-skin reach without saying so.
+# =========================================================================
+
+#: All four are the CLI acting as the **router** — ``trcc gui`` is this process
+#: starting a DIFFERENT face, which ``ui/_uis.py`` states outright.  Ratcheted
+#: rather than exempted, because two of them are not purely routing:
+#: ``configure_auth`` / ``set_pairing_code`` are the CLI reaching into the API's
+#: auth internals, which is a contract hole wearing a router's coat.
+#:
+#:   ui/cli/main.py:158    -> qtgui.launch
+#:   ui/cli/main.py:217    -> gui.launch
+#:   ui/cli/main.py:267    -> api.main.configure_auth, serve, set_pairing_code
+#:   ui/cli/system.py:597  -> api.main.build_app
+MAX_CROSS_SKIN = 4
+
+#: Modules under ``ui/`` but outside every skin whose only production consumer
+#: is ONE skin — they claim to be shared and are not.  Measured 2026-09-20: all
+#: nine are in ``ui/presentation`` and all nine serve gui, 1361 of that
+#: package's 1756 lines.  Deleting ``ui/gui`` takes this to zero; until then it
+#: may not grow.
+#:
+#: 9 again (2026-10-10), not ground given back: the count now follows use
+#: THROUGH shared modules.  Direct-only, a module reached solely via another
+#: shared module had zero consumers and was never listed -- preview_geometry
+#: (gui, via lcd_presentation_model) was always gui-only and always hidden.
+#: The same blind spot misread the new qt_background as qtgui's alone, when
+#: both skins reach it through qt_rgb_page and qt_ram_access.
+MAX_SINGLE_SKIN_SHARED = 7     # 8 → 7 (2026-11-10): theme_settings and the Settings
+#   panel serve gui AND hudgui; 9 → 8 (2026-10-02): qtgui picks LED pages via led_display
+
+
+def test_no_skin_reaches_into_another_skin() -> None:
+    """A UI may drive the core; it may not drive another UI.
+
+    ``ui_contract``'s original checks see only ``services`` / ``adapters``
+    imports, so a UI reaching SIDEWAYS was invisible to every gate in the tree.
+    """
+    flagged = [e for e in ui_contract.cross_edges() if e.kind == "cross-skin"]
+    assert len(flagged) <= MAX_CROSS_SKIN, (
+        f"{len(flagged)} skin-to-skin reach(es), over the ceiling of "
+        f"{MAX_CROSS_SKIN} — a skin is importing another skin's modules "
+        f"instead of dispatching a Command:\n"
+        + "\n".join(f"  {e.src} -> {e.dst}  {', '.join(e.names)}  {e.where}"
+                    for e in flagged)
+    )
+    assert len(flagged) >= MAX_CROSS_SKIN, (
+        f"only {len(flagged)} skin-to-skin reach(es) left — lower "
+        f"MAX_CROSS_SKIN to {len(flagged)} so the ground is not given back"
+    )
+
+
+def test_shared_ui_infrastructure_is_not_named_by_a_skin() -> None:
+    """Only the composition root may know which faces exist.
+
+    ``ui/_uis.py`` names every skin's entry point in order to build them, the
+    same way ``adapters/device/_base.py`` names its device classes to register
+    them.  Any OTHER shared module naming a skin is an inversion: infrastructure
+    that has learned who its consumers are cannot be reused by a new one.
+
+    Zero, not a ratchet — measured 2026-09-20, all nine shared-to-skin imports
+    in the tree are the composition root, so there is no ground to give back.
+    """
+    inversions = [e for e in ui_contract.cross_edges() if e.kind == "inversion"]
+    assert not inversions, (
+        "shared ui/ infrastructure names a skin (only ui/_uis.py may):\n"
+        + "\n".join(f"  {e.src} -> {e.dst}  {', '.join(e.names)}  {e.where}"
+                    for e in inversions)
+    )
+
+
+def test_shared_ui_modules_really_are_shared() -> None:
+    """A module outside every skin, used by exactly one, is mislocated.
+
+    Not a style point: ``ui/presentation`` is the layer plan §4.1 calls homeless
+    in the hexagon, and this is the measurement of that drift — 81% of its lines
+    serve gui alone while its location advertises otherwise.  Whoever deletes
+    ``ui/gui`` needs to know which of these go with it.
+    """
+    stranded = ui_contract.mislocated()
+    assert len(stranded) <= MAX_SINGLE_SKIN_SHARED, (
+        f"{len(stranded)} shared-location module(s) serve exactly one skin, "
+        f"over the ceiling of {MAX_SINGLE_SKIN_SHARED} — move it into that "
+        f"skin, or give it a second consumer:\n"
+        + "\n".join(f"  {skin:<6} {lines:>5} lines  {module}"
+                    for module, lines, skin in stranded)
+    )
+    assert len(stranded) >= MAX_SINGLE_SKIN_SHARED, (
+        f"only {len(stranded)} stranded module(s) left — lower "
+        f"MAX_SINGLE_SKIN_SHARED to {len(stranded)} so the ground is not "
+        f"given back"
+    )
+
+
+def test_a_module_reached_through_a_shared_module_serves_its_skins(
+        tmp_path: Path) -> None:
+    """``mislocated`` follows use through shared modules: a helper only a
+    shared module imports serves every skin that module serves.  Counted
+    direct-only it read as one skin's (or as nobody's, and went unlisted)."""
+    ui = tmp_path / "trcc" / "ui"
+    for d in ("gui", "qtgui"):
+        (ui / d).mkdir(parents=True)
+        (ui / d / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "trcc" / "__init__.py").write_text("", encoding="utf-8")
+    (ui / "__init__.py").write_text("", encoding="utf-8")
+    (ui / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    (ui / "page.py").write_text("from .helper import X\n", encoding="utf-8")
+    (ui / "gui" / "a.py").write_text("from ..page import X\n", encoding="utf-8")
+    (ui / "qtgui" / "b.py").write_text("from ..page import X\n", encoding="utf-8")
+    assert ui_contract.mislocated(ui, frozenset({"gui", "qtgui"})) == []
+    (ui / "qtgui" / "b.py").write_text("", encoding="utf-8")       # gui only now
+    assert [(m, s) for m, _lines, s in ui_contract.mislocated(
+        ui, frozenset({"gui", "qtgui"}))] == [
+        ("trcc.ui.helper", "gui"), ("trcc.ui.page", "gui")]
 
 
 def test_presentation_layer_is_qt_app_and_adapter_free() -> None:
@@ -408,6 +706,83 @@ def test_presentation_layer_is_qt_app_and_adapter_free() -> None:
     )
 
 
+# ── Modules: mini hexagons ───────────────────────────────────────────────────
+# The check itself is ``layers.module_boundary_breaches`` -- shared with the
+# module review (``dev/tools/review_module.py``), which holds a submitted
+# module to the very same rule.
+_module_boundary_breaches = layers.module_boundary_breaches
+
+
+def test_modules_meet_the_main_app_only_through_the_host() -> None:
+    """The main app never imports a module; a module imports nothing of the
+    main app but its core, its UI and the module SDK -- never a service, an
+    adapter, the App or another module.  MUTATION CHECK: the self-test below
+    plants each breach."""
+    breaches = _module_boundary_breaches(_SRC)
+    assert not breaches, (
+        "a module is a mini hexagon -- the main app finds it by its manifest "
+        "and it reaches the app through its host:\n" + "\n".join(breaches))
+
+
+
+def test_the_module_template_meets_the_app_only_through_its_host(
+        tmp_path: Path) -> None:
+    """Every module starts as a copy of ``dev/module_template/hello``, so it
+    is held to the same imports -- checked where a module lives.  MUTATION
+    CHECK: import ``trcc.services.display`` in the template's ``app.py``."""
+    import shutil
+
+    template = _SRC.parent / "dev" / "module_template" / "hello"
+    shutil.copytree(template, tmp_path / "trcc" / "modules" / "hello")
+    assert _module_boundary_breaches(tmp_path) == []
+
+
+def test_selftest_module_boundary_sees_each_breach(tmp_path: Path) -> None:
+    """Each wrong crossing is named, and the right ones are not."""
+    pkg = tmp_path / "trcc"
+    for rel, text in {
+        "core/a.py": "from ..modules.viz.core import x\n",                # main -> module
+        "modules/viz/core/b.py": "from ...other.core import y\n",         # module -> module
+        "modules/viz/app.py": "if TYPE_CHECKING:\n    from trcc.app import App\n"
+                              "from trcc.adapters.modules import BaseModule\n",  # SDK: fine
+        "modules/viz/services/d.py": "from trcc.services.display import D\n",
+        "modules/viz/adapters/e.py": "import trcc.adapters.visual._gl\n",
+        "modules/viz/ui/gui/c.py": "from trcc.core.models import Wire\n"  # inward: fine
+                                   "from trcc.ui.gui.base import paint_page\n"  # its UI: fine
+                                   "from ...core import z\n",             # its own: fine
+    }.items():
+        (pkg / rel).parent.mkdir(parents=True, exist_ok=True)
+        (pkg / rel).write_text(text, encoding="utf-8")
+    found = _module_boundary_breaches(tmp_path)
+    assert found == [
+        "  trcc/core/a.py:1 -> trcc.modules.viz.core (the main app names a module)",
+        "  trcc/modules/viz/adapters/e.py:1 -> trcc.adapters.visual._gl "
+        "(a module reaches past its host)",
+        "  trcc/modules/viz/app.py:2 -> trcc.app (a module reaches past its host)",
+        "  trcc/modules/viz/core/b.py:1 -> trcc.modules.other.core "
+        "(one module reaches into another)",
+        "  trcc/modules/viz/services/d.py:1 -> trcc.services.display "
+        "(a module reaches past its host)",
+    ]
+
+
+def test_selftest_layer_files_reach_inside_modules(tmp_path: Path) -> None:
+    """``layers`` hands every gate a module's copy of a layer too -- as a
+    folder, or as one file -- and names it by the layer it sits in."""
+    pkg = tmp_path / "trcc"
+    for rel in ("ui/gui/a.py", "modules/viz/ui/gui/b.py", "modules/viz/core/commands.py",
+                "core/commands/c.py"):
+        (pkg / rel).parent.mkdir(parents=True, exist_ok=True)
+        (pkg / rel).write_text("", encoding="utf-8")
+    assert [p.relative_to(pkg).as_posix() for p in layers.files("ui/gui", pkg)] == [
+        "ui/gui/a.py", "modules/viz/ui/gui/b.py"]
+    assert [p.relative_to(pkg).as_posix() for p in layers.files("core/commands", pkg)] == [
+        "core/commands/c.py", "modules/viz/core/commands.py"]
+    assert layers.logical("trcc.modules.viz.adapters.gl") == "trcc.adapters.gl"
+    assert _is_forbidden_target("trcc.modules.viz.ui.gui.page")
+    assert not _is_forbidden_target("trcc.modules.viz.core.models")
+
+
 # ── Query purity ─────────────────────────────────────────────────────────────
 # A Query answers and changes nothing.  Stated in its docstring, enforced here,
 # because a docstring is not a contract.  Detection is AST-based, on the CALLED
@@ -421,9 +796,6 @@ _MUTATING_CALLS = frozenset({
     "write_text", "write_bytes", "mkdir", "unlink", "rmtree", "touch",
 })
 _MUTATING_PREFIXES = ("set_", "save", "store_", "delete_", "clear_")
-
-_COMMANDS_TREE = _SRC / "trcc" / "core" / "commands"
-
 
 def _query_mutations(source: str) -> list[str]:
     """Mutating calls inside every ``Query`` subclass's ``execute`` in *source*."""
@@ -452,7 +824,7 @@ def test_a_query_never_mutates() -> None:
     ``publish`` to one gets a silent event on a call a UI polls once a second.
     """
     breaches: list[str] = []
-    for path in sorted(_COMMANDS_TREE.glob("*.py")):
+    for path in _files_under("trcc/core/commands"):
         for hit in _query_mutations(path.read_text(encoding="utf-8")):
             breaches.append(f"  {path.name}: {hit}")
     assert not breaches, (
@@ -621,7 +993,7 @@ def test_ok_false_results_carry_a_message() -> None:
 
 
 def test_gui_on_handlers_log_or_are_exempt() -> None:
-    """Every GUI ``_on_*`` user-interaction handler must LOG — a click /
+    """Every ``_on_*`` handler in EITHER Qt skin must LOG — a click /
     selection / value change is a user action and must be visible.
 
     EXEMPT: per-tick handlers (timer-wired via ``timeout.connect`` /
@@ -633,7 +1005,11 @@ def test_gui_on_handlers_log_or_are_exempt() -> None:
     import re
 
     log_methods = {"info", "debug", "warning", "error", "exception", "critical"}
-    gui_files = _files_under("trcc/ui/gui")
+    # BOTH Qt skins.  This read ``trcc/ui/gui`` alone until 2026-09-18, so
+    # every ``_on_*`` handler in the newer skin was ungated — and qtgui is
+    # where new panels land.  Measured when widened: 0 offenders, so it cost
+    # nothing to close and would have cost a silent handler to leave open.
+    gui_files = _files_under("trcc/ui/gui") + _files_under("trcc/ui/qtgui")
     alltext = "\n".join(p.read_text(encoding="utf-8") for p in gui_files)
     timer_wired = set(re.findall(
         r"(?:timeout\.connect|make_timer)\(\s*self\.(\w+)", alltext))
@@ -809,7 +1185,11 @@ _FS_MODULES = frozenset({"shutil", "zipfile", "tarfile", "tempfile"})
 KNOWN_FS_IO: dict[str, int] = {
     "trcc/core/_safe.py": 3,
     "trcc/core/commands/_helpers.py": 7,
-    "trcc/core/commands/device.py": 12,
+    # device.py's 12, split with it on 2026-11-17: the same calls, by concern.
+    "trcc/core/commands/background.py": 3,
+    "trcc/core/commands/frames.py": 3,
+    "trcc/core/commands/overlay.py": 4,
+    "trcc/core/commands/video.py": 2,
     # 32 -> 23.  The file was half-migrated in place: 23 calls already went
     # through ``app.themes`` while 32 went around it.  What moved answered a
     # STORAGE question — writing a theme's manifest and grid tile
@@ -841,18 +1221,24 @@ KNOWN_FS_IO: dict[str, int] = {
     # existence check ``LoadVideo`` two definitions above already makes, and
     # the alternative is a worker thread failing on it after the caller has
     # returned.
-    "trcc/core/commands/theme.py": 25,
+    # 25 -> 23 on 2026-10-06: ExportConfig / ImportConfig DELETED (their
+    # json.dump write and json.load read went with them) -- the import was a
+    # local file-read hole through the theme download.
+    # 23 -> 22 on 2026-11-13: LoadTheme resolves the theme's path once
+    # (03d30f62) -- the old body called ``theme.path.resolve()`` twice for the
+    # same string, once to persist it and once to report it.
+    "trcc/core/commands/theme.py": 22,
     "trcc/core/libraries.py": 1,
     "trcc/core/toolchain.py": 2,
     "trcc/services/_dc.py": 3,
     "trcc/services/cloud_theme.py": 5,
     "trcc/services/display.py": 4,
     "trcc/services/first_run.py": 5,
-    "trcc/services/media.py": 5,
+    "trcc/services/media.py": 2,  # the ffmpeg decode moved to its adapter (2026-11-05)
     "trcc/services/migration.py": 13,
     "trcc/services/overlay.py": 2,
     "trcc/services/settings.py": 4,
-    "trcc/services/theme_directories.py": 2,
+    "trcc/services/theme_directories.py": 1,
     # +2 on 2026-08-27, and NOT a regression: ``theme_directories`` moved INTO
     # services from ``ui/presentation`` so a core Query could call it, bringing
     # its two ``.exists()`` probes (the #136 portrait fallback, and the
@@ -860,6 +1246,13 @@ KNOWN_FS_IO: dict[str, int] = {
     # the ``services/theme.py`` row that LEFT this table when it was re-homed
     # to an adapter: this ratchet counts the inner rings, so what it measures
     # moves when a file does.
+    # -1 on 2026-09-23: the same-name variant lookup was
+    # ``oriented_theme_reload_target``, a SECOND answer to the question
+    # ``oriented_theme_path`` already answers on ``OrientationChanged`` -- and
+    # a worse one (user-tree-first, and its callers reloaded with the default
+    # ``reset_overrides=True``, persist-clearing the user's overlay edits).
+    # Deleted with both its skin callers; the #136 portrait fallback is the
+    # one probe left.
     "trcc/services/video_export.py": 7,
 }
 
@@ -894,7 +1287,7 @@ def _fs_io_counts() -> dict[str, int]:
     """Per-file count of unambiguous filesystem calls in core/ + services/."""
     counts: dict[str, int] = {}
     for area in ("core", "services"):
-        for path in sorted((_SRC / "trcc" / area).rglob("*.py")):
+        for path in _files_under(f"trcc/{area}"):
             rel = str(path.relative_to(_SRC))
             n = sum(
                 1 for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
@@ -969,9 +1362,22 @@ def test_filesystem_io_baseline_has_no_slack() -> None:
 # ``dispatch`` is the whole point and is never counted.
 _APP_ATTRS = frozenset({"_app", "app", "_trcc"})
 
-#: Functions whose return annotation is ``App`` — the only way a local name gets
-#: bound to one.  Gated by ``test_app_factories_still_return_app`` below, so this
-#: cannot rot into folklore.
+#: Annotations that bind a name to the bus: the ``App`` itself, or the
+#: ``CommandBus`` port UI code now holds instead (a ``UserInterface`` or an App).
+#: Tracking only ``App`` went blind the day the UIs were retyped to the port.
+_BUS_TYPES = frozenset({"App", "CommandBus"})
+
+#: What a UI may touch on the bus — DERIVED from the port, not listed here:
+#: ``dispatch``, ``events`` (observing is the other half of the bus),
+#: ``remote`` and ``on_app_gone``.  Every public member, abstract or not: a
+#: concrete one is still the contract every implementer answers, ``AppProxy``
+#: included.  Anything else is App internals, absent on an ``AppProxy``.
+_PORT_MEMBERS = frozenset(name for name in vars(CommandBus)
+                          if not name.startswith("_"))
+
+#: Functions whose return annotation is a bus type — the only way a local name
+#: gets bound to one.  Gated by ``test_app_factories_still_return_app`` below,
+#: so this cannot rot into folklore.
 _APP_FACTORIES = frozenset({"trcc", "_build_local_app", "get_app", "build_qt_app",
                             "compose"})
 
@@ -992,7 +1398,12 @@ KNOWN_APP_REACHES: dict[str, int] = {
     # holds one dispatches AND observes — so ``display export-video`` follows
     # a daemon-side encode from a terminal that is not doing the encoding.
     # Subscribing is half the bus, not a reach around it.
-    "ui/cli/display.py": 2,          # .events x2 — follow an export's progress
+    # 2026-09-28: cli 2 -> 0, and ui/gui/trcc_app.py + ui/qtgui/app.py 1 -> 0,
+    # ui/_base.py 2 -> 1 — all five were ``.events``.  Observing is now DECLARED
+    # on the ``CommandBus`` port the UIs hold, and the collector derives what a
+    # UI may touch from that port, so a subscription stops being a "reach".
+    # Measured before and after: 7 reaches -> 2, and the 5 that left were
+    # exactly the ``events`` reads, none hidden.
     # gui/qtgui lifecycle — deliberately OUT of burn-down.  A GUI running as a
     # daemon *client* must not own app lifecycle, and an event stream over a
     # socket is a different problem from a data read.
@@ -1028,7 +1439,7 @@ KNOWN_APP_REACHES: dict[str, int] = {
     # only ``events`` (an event subscription, not a state read).  This is the
     # trade the row below buys: 2 reaches in ONE reviewable file instead of 5
     # scattered across two.
-    "ui/_base.py": 2,                # start_session / close, for every face
+    "ui/_base.py": 1,                # start_session, for every face
     "ui/gui/splash.py": 1,           # discover_and_connect — lifecycle
     # 2026-09-05: 5 -> 4.  The tray's ``minimize_on_close`` comes off
     # ``GetPlatformInfo``, the Query this file already dispatches ten lines
@@ -1036,7 +1447,6 @@ KNOWN_APP_REACHES: dict[str, int] = {
     # 4 -> 3 the same day: ``app.first_run.is_first_run()`` picking the opening
     # panel was a STALE bypass, not a gap — ``GetFirstRunStatus`` exists and
     # this very file already dispatched it in ``_show_platform_info``.
-    "ui/qtgui/app.py": 1,            # events (subscription, not a state read)
     # 11 -> 9 on 2026-08-30: UCThemeMask stopped being handed a Paths port and
     # a ContentStore.  It composed "which masks does this device have" out of
     # both; ``ListMasks`` had answered that all along for cli/api/qtgui.  What
@@ -1087,11 +1497,10 @@ KNOWN_APP_REACHES: dict[str, int] = {
     # picked yet.  cli and api could not pre-download at all until now.
     # What is left is ``services.AudioCapture`` (screencast), which belongs
     # with the RawFrame signature question, not here.
-    "ui/gui/trcc_app.py": 1,
     # led/_base.py and led_panel.py reached ZERO on 2026-08-31: the six LED
     # tabs take a ``LedSnapshotResult`` instead of a live ``LedDeviceSettings``.
     # Same rule as UCThemeMask before them — the Result was short four fields
-    # (segment_on, clock_24h, week_sunday, memory_ratio), and a
+    # (a segment mask since deleted, clock_24h, week_sunday, memory_ratio), and a
     # panel holds a domain object exactly as long as the Result does not
     # answer it.
 }
@@ -1107,13 +1516,9 @@ KNOWN_APP_REACHES: dict[str, int] = {
 #: COUNTS live in ``KNOWN_APP_REACHES`` above, so the ratchet and its no-slack
 #: twin force any future one down; this dict holds the reasons.
 CLI_API_REACH_EXCEPTIONS: dict[str, str] = {
-    "ui/cli/display.py": (
-        "scoped: ``app.events`` is IMPLEMENTED on AppProxy (0729d7db), so "
-        "unlike every other row here this one does not raise in daemon mode "
-        "— it is how a terminal watches an encode happening inside the "
-        "daemon.  Observing is the other half of the bus; the invariant is "
-        "'do not read App STATE', and an event subscription is not state"
-    ),
+    # Empty since 2026-09-28: the one row was ``ui/cli/display.py``'s
+    # ``app.events`` — a subscription, which the ``CommandBus`` port now
+    # declares, so it is no longer a reach at all.
 }
 
 
@@ -1150,7 +1555,7 @@ def _is_app_factory_call(node: ast.expr) -> bool:
     return isinstance(func, ast.Attribute) and func.attr in _APP_FACTORIES
 
 
-def _is_self_app(node: ast.expr) -> bool:
+def _is_self_app(node: ast.expr) -> TypeGuard[ast.Attribute]:
     """``self._app`` / ``self.app`` / ``self._trcc``."""
     return (
         isinstance(node, ast.Attribute) and node.attr in _APP_ATTRS
@@ -1159,7 +1564,7 @@ def _is_self_app(node: ast.expr) -> bool:
 
 
 class _AppReachVisitor(ast.NodeVisitor):
-    """Collect reads of an App attribute other than ``dispatch``.
+    """Collect reads of a bus attribute the ``CommandBus`` port does not declare.
 
     Tracks, per scope, which local NAMES are bound to the App — by parameter
     annotation, by assignment from an ``-> App`` factory, from the FastAPI
@@ -1177,7 +1582,7 @@ class _AppReachVisitor(ast.NodeVisitor):
         bound = {
             a.arg
             for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)
-            if _annotation_name(a.annotation) == "App"
+            if _annotation_name(a.annotation) in _BUS_TYPES
         }
         self._scopes.append(self._scopes[-1] | bound)
         self.generic_visit(node)
@@ -1200,7 +1605,7 @@ class _AppReachVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr != "dispatch":
+        if node.attr not in _PORT_MEMBERS:
             value = node.value
             if isinstance(value, ast.Name) and value.id in self._scopes[-1]:
                 self.hits.append((node.lineno, f"{value.id}.{node.attr}"))
@@ -1214,9 +1619,7 @@ class _AppReachVisitor(ast.NodeVisitor):
 def _app_reaches() -> dict[str, list[tuple[int, str]]]:
     """Every App reach in ``ui/``, by file, as ``(lineno, text)``."""
     found: dict[str, list[tuple[int, str]]] = {}
-    for path in (_SRC / "trcc" / "ui").rglob("*.py"):
-        if "__pycache__" in path.parts:
-            continue
+    for path in _files_under("trcc/ui"):
         visitor = _AppReachVisitor()
         visitor.visit(ast.parse(path.read_text(encoding="utf-8")))
         if visitor.hits:
@@ -1241,7 +1644,7 @@ def test_app_factories_still_return_app() -> None:
         if "__pycache__" not in path.parts
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and _annotation_name(node.returns) == "App"
+        and _annotation_name(node.returns) in _BUS_TYPES
     }
     missing = _APP_FACTORIES - actual
     assert not missing, (
@@ -1446,7 +1849,17 @@ _UI_ADAPTER_COMPOSITION_ROOTS: frozenset[tuple[str, str]] = frozenset({
     ("trcc/ui/_uis.py", "trcc.adapters.render.qt"),
     ("trcc/ui/qapp.py", "trcc.adapters.render.qt"),
     ("trcc/ui/gui/__init__.py", "trcc.adapters.system"),
+    # qtgui's launcher, the twin of the gui's above: it turns "this host" into a
+    # Platform, which ``run`` needs to end the process (``hard_exit``).
+    ("trcc/ui/qtgui/__init__.py", "trcc.adapters.system"),
+    # hudgui's launcher, the third twin -- on its face in the composition root
+    # (``HudUI.launch``), so ``trcc hud`` reaches no skin to start one.
+    ("trcc/ui/_uis.py", "trcc.adapters.system"),
     ("trcc/ui/cli/main.py", "trcc.adapters.infra.logging"),
+    # 2026-10-16: ``trcc service`` is the entry point of ANOTHER process --
+    # Windows' SYSTEM service (SCSI + PawnIO for a non-elevated App).  It
+    # builds no App and dispatches no Command; there is no bus to go through.
+    ("trcc/ui/cli/main.py", "trcc.adapters.system.win_service"),
 })
 
 #: Real breaches, to burn down.  Delete an entry when its call site moves to the
@@ -1461,52 +1874,31 @@ KNOWN_UI_ADAPTER_IMPORTS: frozenset[tuple[str, str]] = frozenset({
     # a launch site, but it is still system information the ``Platform`` port
     # could answer, so it stays visible rather than being called a root.
     ("trcc/ui/cli/main.py", "trcc.adapters.infra.network"),
-    # 2026-09-08: ``qimage_to_raw_rgb24`` — the gui's screencast tick holds a
-    # QImage and ``SendScreencastFrame`` wants a RawFrame.  ``ui/gui`` IS the
-    # Qt adapter family, so reusing the Qt adapter's conversion is not a layer
-    # jump; reaching ``app.renderer`` for it WAS, and raised under
-    # TRCC_DAEMON=1 (39 AttributeErrors in ~7 s of driven screencast).
-    # Deliberately an import rather than a copy: duplicating the scanline
-    # stride handling would have scored BETTER here — this audit counts
-    # imports, not duplication — and been worse code.
-    ("trcc/ui/gui/lcd_handler.py", "trcc.adapters.render.qt"),
-    # 2026-09-14: the screencast CAPTURE source.  Same family and the same
-    # reason as the entry above — ``ui/gui`` IS the Qt adapter family — but
-    # the ownership argument is stronger: the screen being captured belongs
-    # to the session the WINDOW is displayed in, and under TRCC_DAEMON=1 the
-    # daemon that owns USB may be a different session with no display at all.
-    # So this is not the gui borrowing the App's capture source; it is the gui
-    # owning its own, which is the only correct answer.
-    #
-    # ``build_screen_capture`` rather than ``QtScreenCapture`` on purpose:
-    # ONE place picks the backend, shared with
-    # ``BaseOS._build_screen_capture``, so a PipeWire backend lands for every
-    # face at once.  Reaching ``app.platform.screen_capture()`` was the
-    # alternative and it is an AttributeError under TRCC_DAEMON=1.
-    #
-    # 2026-09-15: that PipeWire backend landed, and this row stayed ONE row.
-    # The gui briefly imported ``adapters.screencast.pipewire`` directly to
-    # drive the portal session itself -- this gate refused it, correctly, and
-    # the fix was to stop driving it: the window now takes whatever
-    # ``build_screen_capture`` composed, like every other face.  The
-    # no-slack check then made the point again by rejecting the second entry
-    # as unnecessary.
-    ("trcc/ui/gui/trcc_app.py", "trcc.adapters.screencast"),
+    # 2026-09-14 → 2026-09-18: ``trcc_app.py → trcc.adapters.screencast`` sat
+    # here for the screencast CAPTURE source, with the right reason -- the
+    # screen being captured belongs to the session the WINDOW is in, which
+    # under TRCC_DAEMON=1 is not the one that owns USB -- and the wrong
+    # mechanism: the window imported the adapter composer itself.  The port
+    # for that reason already existed: the gui launcher builds the host
+    # Platform, the UI bus holds it, and ``Platform.screen_capture()`` on THAT
+    # object is the window's own session.  The window now takes it there, and
+    # this row is gone.  (2026-09-29: the window captures nothing at all now --
+    # ``StartScreencast`` drives the App's capture loop for every face -- so the
+    # ``lcd_handler.py -> adapters.render.qt`` row for its frame conversion
+    # went too.)
 })
 
 
 def _ui_adapter_imports() -> set[tuple[str, str]]:
     """Every ``trcc.adapters`` import made from a UI, as (path, target)."""
     found: set[tuple[str, str]] = set()
-    for path in (_SRC / "trcc" / "ui").rglob("*.py"):
-        if "__pycache__" in path.parts:
-            continue
+    for path in _files_under("trcc/ui"):
         rel = path.relative_to(_SRC).as_posix()
         module = _module_name(path)
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ImportFrom):
                 target = _resolve_import(node, module)
-                if target.startswith("trcc.adapters"):
+                if layers.logical(target).startswith("trcc.adapters"):
                     found.add((rel, target))
     return found
 
@@ -1572,9 +1964,7 @@ def _ui_network_imports() -> set[tuple[str, str]]:
     adapter audit above does — would have missed half of it.
     """
     found: set[tuple[str, str]] = set()
-    for path in (_SRC / "trcc" / "ui").rglob("*.py"):
-        if "__pycache__" in path.parts:
-            continue
+    for path in _files_under("trcc/ui"):
         rel = path.relative_to(_SRC).as_posix()
         module = _module_name(path)
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -1917,13 +2307,20 @@ def test_path_home_baseline_has_no_slack() -> None:
 # calls `Other(...).execute(app)` directly skips all three, so an inner command
 # that fails leaves NOTHING in the log.  22 sites did that; they now dispatch.
 #
-# The 13 survivors are the ones whose caller already logs the inner outcome
+# The 12 survivors are the ones whose caller already logs the inner outcome
 # itself (`SleepDevice` failing is a benign "blank skipped" at DEBUG, and
 # routing it through the bus would turn that into a WARNING in every report).
-# Listed at their real count so a fourteenth fails.
+# Listed at their real count so a thirteenth fails.
+#
+# -1 on 2026-09-23: the thirteenth was `OrientedThemeTarget`, which called
+# `ResolveThemeDirectories(...).execute(app)` to answer a question the core
+# already answers on `OrientationChanged`.  Both its callers were Qt skins
+# re-deciding a rotation the App had just decided, so the Query went with them.
 KNOWN_DIRECT_EXECUTE: dict[str, int] = {
-    "trcc/core/commands/device.py": 6,
-    "trcc/core/commands/theme.py": 7,
+    # device.py's 5, split with it on 2026-11-17: the same sites, by concern.
+    "trcc/core/commands/background.py": 1,
+    "trcc/core/commands/connection.py": 4,
+    "trcc/core/commands/theme.py": 6,
 }
 
 
@@ -1998,3 +2395,375 @@ def test_linux_platform_module_has_no_linux_only_toplevel_imports() -> None:
         f"linux.py imports {offenders} at module scope; the registry imports "
         "this module on Windows too, so it must import there (#166).  Move it "
         "inside the function that needs it.")
+
+
+# =========================================================================
+# The OBSERVE half — the driving port nobody was counting
+# =========================================================================
+#
+# Everything above, and every parity number this project has quoted, measures
+# ``dispatch(cmd) -> Result``: 144 Commands and Queries.  That is HALF the
+# driving surface.  The other half is the EventBus — 39 Event types, push — and
+# it is equally universal, crossing the daemon boundary through
+# ``AppProxy.events``.  Nothing counted it, so a UI that dispatched everything
+# and observed nothing scored as complete.
+
+#: Events ``ui/gui`` observes and ``ui/qtgui`` does not.  **A real parity gap**,
+#: and invisible to the Command count: measured 2026-09-20 both skins observe
+#: exactly 15 of 39, which reads as parity and is not — they share only 11.
+#:
+#: Ratcheted as a SET, not a count, because the count is the thing that lied.
+MISSING_IN_QTGUI: set[str] = set()
+# Emptied 2026-09-30.  12 left when qtgui's settings pages began following the
+# App; ScreencastStarted/Stopped when its screencast page did; SystemSuspending
+# because gui stopped observing it -- it stopped the active device's cast on
+# suspend, which the C# never does (Form1.cs:636 pauses and resumes) and which
+# threw the cast away, since StopScreencast clears its saved region.
+
+#: Event types ``BusBridge`` never forwards, so no Qt widget can observe them
+#: however much it wants to.  A missing WIRE, distinct from a capability that is
+#: offered and declined.  May not grow.
+MAX_UNBRIDGED_EVENTS = 3     # 5 → 3 (2026-10-02): ThemeSaved, ThemeImported bridged
+
+#: Events a FACE reads and no widget should: the App's last line on a stream,
+#: which ``CommandBus.on_app_gone`` turns into "close" for the whole UI.
+#: Classified by name, not absorbed into the ceiling above.
+FACE_EVENTS = frozenset({"AppStopping"})
+
+
+def test_qtgui_observes_what_gui_observes() -> None:
+    """Retiring ``ui/gui`` means qtgui must hear everything gui hears.
+
+    An Event is reached two ways and BOTH count: named outright (qtgui's
+    shape — imported, or a typed handler) or via its ``BusBridge`` Qt signal
+    (gui's shape, where the type name appears nowhere). Counting names alone
+    scores gui 3 of 39 instead of 15.
+    """
+    reach = ui_contract.event_reach()
+    gui = {n for n, uis in reach.items() if "gui" in uis}
+    qtgui = {n for n, uis in reach.items() if "qtgui" in uis}
+    gap = gui - qtgui
+    assert gap <= MISSING_IN_QTGUI, (
+        f"qtgui stopped observing {sorted(gap - MISSING_IN_QTGUI)} that gui "
+        f"still does — a new parity gap on the half the Command count cannot "
+        f"see"
+    )
+    assert gap == MISSING_IN_QTGUI, (
+        f"qtgui now observes {sorted(MISSING_IN_QTGUI - gap)} — remove it from "
+        f"MISSING_IN_QTGUI so the ground is not given back"
+    )
+
+
+def test_unbridged_events_do_not_grow() -> None:
+    """An Event no ``BusBridge`` signal carries is unreachable from any widget.
+
+    Not the same finding as "bridged and nobody connects": the first is a
+    missing wire, the second is a choice. The tool splits them for that reason.
+    """
+    unbridged, _declined = ui_contract.unheard_split(ui_contract.event_reach())
+    assert set(ui_contract.event_types()) >= FACE_EVENTS, "a face event was renamed"
+    unbridged = [name for name in unbridged if name not in FACE_EVENTS]
+    assert len(unbridged) <= MAX_UNBRIDGED_EVENTS, (
+        f"{len(unbridged)} Event type(s) reach no Qt skin, over the ceiling of "
+        f"{MAX_UNBRIDGED_EVENTS} — a new event was published with no bridge "
+        f"signal, so no widget can ever see it:\n  " + "\n  ".join(unbridged)
+    )
+    assert len(unbridged) >= MAX_UNBRIDGED_EVENTS, (
+        f"only {len(unbridged)} unbridged — lower MAX_UNBRIDGED_EVENTS to "
+        f"{len(unbridged)}"
+    )
+
+
+#: Where a UI uses its OWN App instead of handing itself on.  The daemon's
+#: socket server dispatches for its clients (their names ride the envelope);
+#: gui's splash runs the coldplug before any window exists.
+_UI_OWN_APP_USES = frozenset({("DaemonUI", "bring_up"), ("GuiUI", "bring_up")})
+
+
+def test_every_ui_hands_itself_on_not_its_app() -> None:
+    """A UI hands its code ITSELF — the bus that names it — never ``self._app``.
+
+    ``UserInterface.dispatch`` is what writes ``[api] dispatch …``; a route or
+    window handed the raw App dispatched around it, and the log could not tell
+    a CLI command from an API poll.  Every one of the five did, until
+    2026-09-28.  Derived from the registry, so a new UI is gated the day it
+    registers.  Exact both ways: a use that goes away must leave the set.
+    """
+    import inspect
+    import textwrap
+
+    import trcc.ui._uis  # noqa: F401 — importing registers the UIs
+    from trcc.ui._base import UIS, UserInterface
+
+    def class_def(cls: type) -> ast.ClassDef:
+        node = ast.parse(textwrap.dedent(inspect.getsource(cls))).body[0]
+        assert isinstance(node, ast.ClassDef)
+        return node
+
+    classes = {
+        base for key in UIS for base in UIS[key].__mro__
+        if issubclass(base, UserInterface) and base is not UserInterface
+    }
+    found = {
+        (cls.__name__, fn.name)
+        for cls in classes
+        for fn in class_def(cls).body
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Attribute) and node.attr == "_app"
+        and isinstance(node.value, ast.Name) and node.value.id == "self"
+    }
+    assert found == _UI_OWN_APP_USES, (
+        f"hand the UI itself on (``self``), not ``self._app``: "
+        f"unexpected {sorted(found - _UI_OWN_APP_USES)}, "
+        f"gone {sorted(_UI_OWN_APP_USES - found)}"
+    )
+
+
+def _threads_holding_self(tree: ast.AST) -> list[int]:
+    """Lines of every ``Thread(target=self.<x>)`` / ``threading.Thread(...)``."""
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = (func.id if isinstance(func, ast.Name)
+                else func.attr if isinstance(func, ast.Attribute) else "")
+        if name != "Thread":
+            continue
+        for kw in node.keywords:
+            target = kw.value
+            if (kw.arg == "target" and isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"):
+                found.append(node.lineno)
+    return found
+
+
+def test_no_ui_thread_holds_its_widget() -> None:
+    """A UI never hands a worker thread its own bound method.
+
+    ``Thread(target=self._work)`` keeps the widget alive on the worker; a
+    window dropped mid-wait then loses its LAST reference on that thread and
+    PySide tears Qt objects down off the GUI thread -- a SIGSEGV (2026-10-08)
+    and a GIL vs Qt-mutex deadlock that hung the suite, locally and three
+    times on CI (2026-10-09/10).  Three windows did it.  Work that waits goes
+    through ``ui/qt_background.dispatch_in_background``, whose worker holds
+    the App connection and the Command, never a widget.
+
+    MUTATION CHECK: put ``threading.Thread(target=self._x).start()`` back in
+    any ui/ module -- this names the file and line.
+    """
+    offenders = [
+        f"{path.relative_to(_SRC)}:{line}"
+        for path in _files_under("trcc/ui")
+        for line in _threads_holding_self(ast.parse(path.read_text(encoding="utf-8")))
+    ]
+    assert offenders == [], (
+        "a UI thread holds its widget -- use qt_background.dispatch_in_background:\n  "
+        + "\n  ".join(offenders))
+
+
+def _is_monotonic_call(node: ast.expr) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "monotonic"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "time")
+
+
+def test_no_milliseconds_from_the_monotonic_clock() -> None:
+    """A duration in ms is timed with ``time.perf_counter()``, never
+    ``time.monotonic()``.
+
+    On Windows below Python 3.13, ``monotonic`` is ``GetTickCount64`` --
+    measured in the win11 VM 2026-10-20: ``resolution=0.015625``.  Every
+    millisecond figure it gives is a whole number of 15.6 ms ticks, so the SCSI
+    handshake witness logged "poll answered in 0 ms" and an init in "15 ms",
+    and an LY ACK of 95 ms could read 109 and cross the C#'s 100 ms line.
+    ``perf_counter`` is ``QueryPerformanceCounter`` there (0.28 us) and is
+    monotonic too, so it also serves a deadline that shares the start.
+
+    Scope: ``(time.monotonic() - x) * 1000`` written out.  A monotonic
+    difference stored in a variable and scaled later is not traceable without
+    data flow; a deadline in seconds is fine at 15.6 ms and stays monotonic.
+    """
+    offenders: list[str] = []
+    for path in _files_under("trcc"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
+                continue
+            sides = (node.left, node.right)
+            scaled = any(isinstance(s, ast.Constant) and s.value == 1000
+                         for s in sides)
+            timed = any(isinstance(s, ast.BinOp) and isinstance(s.op, ast.Sub)
+                        and _is_monotonic_call(s.left) for s in sides)
+            if scaled and timed:
+                offenders.append(f"  {path.relative_to(_SRC)}:{node.lineno}")
+    assert not offenders, (
+        "milliseconds timed with time.monotonic() -- 15.6 ms ticks on Windows; "
+        "use time.perf_counter():\n" + "\n".join(offenders))
+
+
+def test_nothing_waits_with_signal_pause() -> None:
+    """``signal.pause`` does not exist on Windows.
+
+    ``trcc display screencast`` waited for Ctrl-C with it: on the win11 VM
+    (2026-10-20) the CLI started a cast and died a second later with
+    AttributeError, leaving the cast running with nothing to stop it.  Wait
+    with ``ui.cli._ctx.wait_until_interrupted`` instead.
+    """
+    offenders = [
+        f"  {path.relative_to(_SRC)}:{node.lineno}"
+        for path in _files_under("trcc")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path)))
+        if isinstance(node, ast.Attribute) and node.attr == "pause"
+        and isinstance(node.value, ast.Name) and node.value.id == "signal"
+    ]
+    assert not offenders, "signal.pause() -- missing on Windows:\n" + "\n".join(offenders)
+
+
+# ── Suppression comments: what may hide an error from the gate ──────────────
+#
+# 2026-10-20: tests/ was outside pyright's include and carried 397 errors;
+# with it gated, blanket `# type: ignore` comments still hid 246 more (42 in
+# src/, three of them bugs: a psutil call that does not exist, a clock source
+# nothing can draw, one Literal spelled four times), and 400 suppressions hid
+# nothing at all.  pyright's own reportUnnecessaryTypeIgnoreComment cannot gate
+# this: an import of an optional package resolves here and not on CI, so the
+# same ignore is "unnecessary" on one machine and needed on the other.  This
+# reads the comments instead -- the same answer everywhere.
+
+#: Blanket `# type: ignore` still allowed, per file -- every one in code only
+#: Windows runs, which pyright (pythonPlatform = Linux) skips as unreachable.
+#: Exact both ways: a new one needs its reason here; a removed one leaves.
+KNOWN_BLANKET_IGNORES: dict[str, int] = {
+    "src/trcc/__main__.py": 1,                    # Windows console stream patch
+    "src/trcc/adapters/sensors/_hwinfo.py": 2,    # ctypes.get_last_error
+    "src/trcc/adapters/sensors/_pawnio.py": 1,    # ctypes.get_last_error
+    "src/trcc/adapters/system/_hotplug.py": 1,    # pythoncom (pywin32)
+    "src/trcc/adapters/system/windows.py": 1,     # pythoncom (pywin32)
+}
+
+#: Top-level modules whose import may carry `reportMissingImports`: optional,
+#: per-platform packages that CI's Linux runner does not install.
+OPTIONAL_IMPORTS = frozenset({
+    "gi", "dbus",                                  # the `wayland` extra
+    "wmi", "pythoncom", "pywintypes", "servicemanager", "win32api", "win32event",
+    "win32file", "win32pdh", "win32pipe", "win32security", "win32service", "win32serviceutil",
+    "win32timezone", "soundcard", "libusb_package",          # Windows only
+    "catap",                                                 # macOS only
+})
+
+
+def _suppressions() -> Iterator[tuple[str, int, str, str]]:
+    """(repo path, line, comment, the import statement's first line or "")."""
+    import io
+    import re
+    import tokenize
+
+    repo = _SRC.parent
+    for root in ("src", "tests", "dev"):                 # all that pyright checks
+        for path in sorted((repo / root).rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            lines = text.split("\n")
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type != tokenize.COMMENT or "ignore" not in tok.string:
+                    continue
+                row = tok.start[0]
+                start = next((lines[i] for i in range(row - 1, max(row - 12, -1), -1)
+                              if re.match(r"\s*(from|import)\s", lines[i])), "")
+                yield str(path.relative_to(repo)), row, tok.string, start
+
+
+def test_suppressions_hide_only_what_the_platform_hides() -> None:
+    """MUTATION CHECK: add `# type: ignore` anywhere, a bare `# pyright:
+    ignore`, or `# pyright: ignore[reportMissingImports]` on a non-optional
+    import -> this fails, naming the line."""
+    import re
+
+    blanket: dict[str, int] = {}
+    problems: list[str] = []
+    for path, row, comment, statement in _suppressions():
+        # A suppression starts a comment segment; prose quotes one in backticks.
+        if re.search(r"(?<!`)#\s*type:\s*ignore", comment):
+            blanket[path] = blanket.get(path, 0) + 1
+        for m in re.finditer(r"(?<!`)#\s*pyright:\s*ignore(\[([^\]]*)\])?", comment):
+            if not m.group(1):
+                problems.append(f"{path}:{row}: bare `# pyright: ignore` hides "
+                                "every error on the line -- name the rule")
+            elif "reportMissingImports" in m.group(2):
+                module = re.match(r"\s*(?:from|import)\s+(\w+)", statement)
+                if module is None or module.group(1) not in OPTIONAL_IMPORTS:
+                    problems.append(f"{path}:{row}: reportMissingImports on "
+                                    f"{statement.strip()[:60]!r} -- not an optional "
+                                    "platform package")
+    assert blanket == KNOWN_BLANKET_IGNORES, (
+        "blanket `# type: ignore` hides any error on its line; fix the type or "
+        f"name a pyright rule.  Found {blanket}")
+    assert problems == []
+
+
+# ── One wording, written once ────────────────────────────────────────────────
+#: Strings every command, panel and module repeats, and the one place each is
+#: written.  ``Device key, e.g. 0402:3922`` was typed out 46 times and the
+#: theme font defined five times before they got a home; a module copying a
+#: main-app panel copies the literal with it.
+_WRITTEN_ONCE = {
+    '"Device key, e.g. 0402:3922"': "trcc/ui/cli/_ctx.py",        # DeviceKey
+    '"Device key:"': "trcc/ui/qtgui/device_picker.py",             # .LABEL
+    '"Microsoft YaHei"': "trcc/core/models.py",                    # THEME_FONT
+}
+
+#: Where the theme font's NAME is also the window skin's font -- the C#'s
+#: 微软雅黑 for its own labels, a separate fact from a theme's default.
+_SKIN_FONT_FILES = {"trcc/ui/qapp.py"}
+
+
+def _literal_sites(literal: str, src: Path) -> set[str]:
+    """Every .py file under *src*``/trcc`` with *literal* as a string token."""
+    found = {path.relative_to(src).as_posix()
+             for path in (src / "trcc").rglob("*.py")
+             if literal in path.read_text(encoding="utf-8")}
+    return found
+
+
+@pytest.mark.parametrize("literal, home", sorted(_WRITTEN_ONCE.items()))
+def test_a_shared_wording_is_written_in_one_place(literal: str, home: str) -> None:
+    """Import the constant instead of typing the words again.  MUTATION CHECK:
+    type ``help="Device key, e.g. 0402:3922"`` into any command and this names
+    the file."""
+    others = _literal_sites(literal, _SRC) - {home} - _SKIN_FONT_FILES
+    assert others == set(), f"{literal} is typed out again -- import it from {home}"
+
+
+# ── The App answers everything its proxy does ────────────────────────────────
+#
+# A UI holds an App in-process and an ``AppProxy`` against the shared App, and
+# calls the members they share without knowing which it has.  ``CommandBus`` is
+# most of that surface; ``start_session``, ``discover_and_connect`` and
+# ``close`` are the rest, and nothing declared them.  The App split
+# (refactor/app-collaborators) moved ``discover_and_connect`` into
+# ``Connections`` and pointed the gui splash at ``app.connections`` -- which a
+# proxy has not got -- so ``trcc gui`` died at its splash against the shared
+# App on 2026-11-29, on his panel, while every test (each one in-process) was
+# green.
+
+
+def test_the_app_answers_everything_its_proxy_does(fake_platform) -> None:
+    """MUTATION CHECK: drop ``App.discover_and_connect`` -- this names it."""
+    import inspect
+
+    from trcc.app import App
+    from trcc.proxy import AppProxy
+
+    shared = {name for name, _ in inspect.getmembers(AppProxy)
+              if not name.startswith("_")}
+    probe = App(fake_platform)
+    try:
+        missing = sorted(name for name in shared if not hasattr(probe, name))
+    finally:
+        probe.close()
+    assert missing == [], (
+        f"AppProxy answers {missing} and the App does not: a UI that holds an "
+        "in-process App calls these too -- keep them on the App's own surface")

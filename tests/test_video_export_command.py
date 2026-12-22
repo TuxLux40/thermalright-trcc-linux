@@ -19,11 +19,14 @@ The encode itself is exercised end-to-end when ffmpeg is present
 """
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from trcc.adapters.infra import video_export_runner as runners
 from trcc.adapters.infra.video_export_runner import (
     SyncVideoExportRunner,
     ThreadVideoExportRunner,
@@ -33,11 +36,13 @@ from trcc.core import toolchain
 from trcc.core.commands import ExportVideoClip, ProbeVideoDuration
 from trcc.core.events import VideoExportFinished, VideoExportProgress
 from trcc.core.models import (
-    ZT_FPS,
+    CUTTER_FPS_CHOICES,
     ZT_MAGIC,
     ZT_MAX_DURATION_MS,
+    FitMode,
     VideoExportRequest,
 )
+from trcc.core.ports import VideoExportRunner
 from trcc.core.registry import ALL_DEVICES
 
 # A registry row is enough to know the canvas — that is what lets a user
@@ -58,11 +63,15 @@ needs_ffmpeg = pytest.mark.skipif(
 
 
 @pytest.fixture
-def app(fake_platform) -> App:
-    """An App whose exports run inline, so a test never waits on a thread."""
-    a = App(fake_platform)
-    a.video_export_runner = SyncVideoExportRunner(a.events)
-    return a
+def app(fake_platform, monkeypatch: pytest.MonkeyPatch) -> App:
+    """An App whose exports run inline, so a test never waits on a thread.
+
+    The App builds its own runner -- on its bus, library, install hint and
+    video tool -- from the class it finds here, the way conftest makes the
+    data install synchronous.  The thread tests below hold the real class.
+    """
+    monkeypatch.setattr(runners, "ThreadVideoExportRunner", SyncVideoExportRunner)
+    return App(fake_platform)
 
 
 @pytest.fixture
@@ -104,7 +113,7 @@ def fake_clip(tmp_path: Path) -> Path:
 
 
 def test_returns_a_live_token_without_waiting_for_the_encode(
-    app: App, fake_clip: Path,
+    fake_platform, fake_clip: Path,
 ) -> None:
     """ok=True means QUEUED, not encoded — the only shape daemon mode allows.
 
@@ -113,14 +122,14 @@ def test_returns_a_live_token_without_waiting_for_the_encode(
     """
     recorded: list[tuple[str, VideoExportRequest]] = []
 
-    class RecordingRunner:
+    class RecordingRunner(VideoExportRunner):
         def submit(self, token: str, request: VideoExportRequest) -> None:
             recorded.append((token, request))
 
         def shutdown(self) -> None:
             pass
 
-    app.video_export_runner = RecordingRunner()  # type: ignore[assignment]
+    app = App(fake_platform, video_export_runner=RecordingRunner())
     result = app.dispatch(ExportVideoClip(key=KEY, path=fake_clip, end_ms=500))
 
     assert result.ok is True
@@ -237,19 +246,32 @@ def test_failure_is_published_not_raised(
     assert finished[0].message
 
 
+@pytest.fixture
+def private_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The system temp dir, private to the test, so a leftover is countable."""
+    import tempfile
+    private = tmp_path / "systmp"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))
+    return private
+
+
 @needs_ffmpeg
-def test_real_encode_round_trips(app: App, events: list, clip: Path) -> None:
+@pytest.mark.parametrize("fps", CUTTER_FPS_CHOICES)
+def test_real_encode_round_trips(app: App, events: list, clip: Path,
+                                 private_tmp: Path, fps: int) -> None:
     """Encode a real clip and read it back with the project's own decoder.
 
     Gating the round trip rather than the write half: the encoder and the
     ``ZtDecoder`` now share ``ZT_MAGIC`` and ``ZT_FRAME_INTERVAL_MS`` from
     ``core.models``, and only decoding what was encoded proves the two
-    halves still agree.
+    halves still agree -- at each of the trimmer's two frame rates, which
+    the decoder must read back from the timestamps alone.
     """
     from trcc.services.media import ZtDecoder
 
     result = app.dispatch(
-        ExportVideoClip(key=KEY, path=clip, start_ms=0, end_ms=1000),
+        ExportVideoClip(key=KEY, path=clip, start_ms=0, end_ms=1000, fps=fps),
     )
     assert result.ok is True
 
@@ -258,17 +280,39 @@ def test_real_encode_round_trips(app: App, events: list, clip: Path) -> None:
     assert finished[0].ok is True, finished[0].message
     assert finished[0].token == result.token
 
+    # Kept in the user's background library, not left in /tmp where every UI
+    # had to decide what to do with it -- and the temp directory is gone.
     out = Path(finished[0].path)
-    assert out.name == "Theme.zt"
+    assert out.parent == app.platform.paths().user_background_dir(
+        result.target_w, result.target_h)
+    assert out.suffix == ".zt"
+    assert list(private_tmp.iterdir()) == []
     assert out.read_bytes()[0] == ZT_MAGIC
 
     decoder = ZtDecoder(out, (result.target_w, result.target_h))
     frames = decoder.decode()
-    assert len(frames) > 1
-    assert decoder.fps == ZT_FPS
-    # Absolute cumulative offsets at ~41.67 ms, so the second frame is 41.
-    assert decoder.timestamps[0] == 0
-    assert decoder.timestamps[1] == 41
+    # A 1 s clip holds ~fps frames: ffmpeg's -t rounding added 2 at both
+    # rates (17 at 15, 26 at 24, measured).  The timestamps alone cannot
+    # tell, since the decoder derives fps from them: this is what pins -r.
+    assert fps <= len(frames) <= fps + 2
+    assert decoder.fps == fps
+    # Each frame's END time, as UCVideoCut writes it
+    # (``(int)(1000.0 / originalImageHz * i)`` for i = 1..n) -- not its start.
+    assert decoder.timestamps == [int(1000.0 / fps * i)
+                                  for i in range(1, len(frames) + 1)]
+
+
+def test_the_trimmer_defaults_to_the_csharps_15_fps() -> None:
+    """``UCVideoCut.cs:120``: ``originalImageHz = 15``."""
+    assert ExportVideoClip(key=KEY, path=Path("x.mp4")).fps == 15
+
+
+def test_a_frame_rate_the_trimmer_does_not_offer_is_refused(
+        app: App, clip: Path) -> None:
+    result = app.dispatch(ExportVideoClip(key=KEY, path=clip, start_ms=0,
+                                          end_ms=1000, fps=30))
+    assert result.ok is False
+    assert result.message == "Frame rate must be one of 15/24, got 30"
 
 
 @needs_ffmpeg
@@ -317,18 +361,18 @@ def test_probe_on_a_missing_file_names_it(app: App, tmp_path: Path) -> None:
 
 
 @needs_ffmpeg
-def test_end_ms_defaults_to_the_whole_clip(app: App, clip: Path) -> None:
+def test_end_ms_defaults_to_the_whole_clip(fake_platform, clip: Path) -> None:
     """``end_ms=None`` probes rather than guessing — the trimmer's default."""
     recorded: list[VideoExportRequest] = []
 
-    class RecordingRunner:
+    class RecordingRunner(VideoExportRunner):
         def submit(self, token: str, request: VideoExportRequest) -> None:
             recorded.append(request)
 
         def shutdown(self) -> None:
             pass
 
-    app.video_export_runner = RecordingRunner()  # type: ignore[assignment]
+    app = App(fake_platform, video_export_runner=RecordingRunner())
     app.dispatch(ExportVideoClip(key=KEY, path=clip))
     assert 1900 <= recorded[0].end_ms <= 2100
 
@@ -343,7 +387,7 @@ def test_thread_runner_returns_before_the_encode_finishes(
     """Submitting must not block — that is the entire point of the port."""
     import time
 
-    runner = ThreadVideoExportRunner(app.events)
+    runner = ThreadVideoExportRunner(app.events, app.themes)
     seen: list = []
     app.events.subscribe(VideoExportFinished, seen.append)
     request = VideoExportRequest(
@@ -365,7 +409,7 @@ def test_thread_runner_returns_before_the_encode_finishes(
 
 def test_thread_runner_ignores_a_submission_after_shutdown(app: App) -> None:
     """Teardown races a UI closing mid-export; dropping it beats a crash."""
-    runner = ThreadVideoExportRunner(app.events)
+    runner = ThreadVideoExportRunner(app.events, app.themes)
     runner.shutdown()
     seen: list = []
     app.events.subscribe(VideoExportFinished, seen.append)
@@ -378,7 +422,7 @@ def test_thread_runner_ignores_a_submission_after_shutdown(app: App) -> None:
 
 def test_shutdown_is_safe_when_nothing_was_ever_submitted(app: App) -> None:
     """Most runs never export; the worker must not exist until one does."""
-    runner = ThreadVideoExportRunner(app.events)
+    runner = ThreadVideoExportRunner(app.events, app.themes)
     runner.shutdown()          # no worker was ever spawned
     runner.shutdown()          # and twice is fine
 
@@ -390,3 +434,143 @@ def test_app_owns_a_runner_and_shuts_it_down(fake_platform) -> None:
     a = App(fake_platform)
     assert isinstance(a.video_export_runner, VideoExportRunner)
     a.close()   # must not raise
+
+
+# =========================================================================
+# fit_mode — the trimmer's W/H buttons (#291)
+# =========================================================================
+
+
+@pytest.mark.parametrize("mode", [None, FitMode.WIDTH, FitMode.HEIGHT,
+                                  FitMode.STRETCH])
+def test_the_fit_button_reaches_the_encoder(
+    fake_platform, fake_clip: Path, mode: FitMode | None,
+) -> None:
+    """The W/H choice must cross every hop to the ffmpeg invocation.
+
+    It crossed NONE of them.  ``ExportVideoClip`` had no ``fit_mode`` field,
+    so the trimmer's two buttons recorded a flag that nothing downstream
+    could read, and both letterboxed identically — reported by @ocarinal
+    (#291) after the ``-s WxH`` stretch was already gone.
+
+    MUTATION CHECK -- drop ``fit_mode=self.fit_mode`` from the
+    ``VideoExportRequest`` construction and this fails for all three
+    non-default arms while the ``None`` arm still passes, which is exactly
+    how the bug presented.
+    """
+    recorded: list[VideoExportRequest] = []
+
+    class RecordingRunner(VideoExportRunner):
+        def submit(self, token: str, request: VideoExportRequest) -> None:
+            recorded.append(request)
+
+        def shutdown(self) -> None:
+            pass
+
+    app = App(fake_platform, video_export_runner=RecordingRunner())
+    result = app.dispatch(
+        ExportVideoClip(key=KEY, path=fake_clip, end_ms=500, fit_mode=mode),
+    )
+
+    assert result.ok is True
+    assert len(recorded) == 1
+    assert recorded[0].fit_mode is mode
+
+
+def test_an_untouched_export_still_takes_the_auto_arm(
+    fake_platform, fake_clip: Path,
+) -> None:
+    """The default must stay auto, or every existing export silently changes.
+
+    The panel's flag was a BOOL defaulting to True ("width"), so wiring it
+    through unchanged would have switched every user's export to forced-width
+    — a crop, on footage that used to letterbox.  ``None`` is the arm that
+    means "the user never pressed a fit button".
+    """
+    recorded: list[VideoExportRequest] = []
+
+    class RecordingRunner(VideoExportRunner):
+        def submit(self, token: str, request: VideoExportRequest) -> None:
+            recorded.append(request)
+
+        def shutdown(self) -> None:
+            pass
+
+    app = App(fake_platform, video_export_runner=RecordingRunner())
+    app.dispatch(ExportVideoClip(key=KEY, path=fake_clip, end_ms=500))
+    assert recorded[0].fit_mode is None
+
+
+def test_an_unknown_fit_is_refused_before_queueing(
+    app: App, events: list, fake_clip: Path,
+) -> None:
+    """Reachable over IPC, where the union coercion passes a bad string on.
+
+    ``_coerce`` tries ``FitMode(raw)``, and on ``ValueError`` it falls back to
+    the raw value rather than raising — so a daemon client can put a string
+    here that the enum does not name.  Refuse it while the caller is still
+    listening instead of handing ffmpeg a filter it cannot mean.
+    """
+    result = app.dispatch(
+        # cast: a string the enum does not name, as IPC coercion passes it on
+        ExportVideoClip(key=KEY, path=fake_clip, end_ms=500,
+                        fit_mode=cast(FitMode, "diagonal")),
+    )
+    assert result.ok is False
+    assert "Fit mode must be" in result.message
+    assert "diagonal" in result.message
+    assert result.token == ""
+    assert events == []
+
+
+@needs_ffmpeg
+def test_the_same_clip_is_kept_once(app: App, events: list, clip: Path) -> None:
+    """Content-addressed: two identical exports are one library file."""
+    for _ in range(2):
+        assert app.dispatch(
+            ExportVideoClip(key=KEY, path=clip, start_ms=0, end_ms=1000)).ok
+    paths = [e.path for e in events if isinstance(e, VideoExportFinished)]
+    assert len(paths) == 2 and paths[0] == paths[1]
+    assert len(list(Path(paths[0]).parent.iterdir())) == 1
+
+
+def test_an_unexpected_failure_leaves_no_temp_directory(
+    app: App, events: list, fake_clip: Path, private_tmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a worded ``VideoExportError`` cleaned up; anything else -- a raise
+    from the progress callback, the frame reader -- left the directory."""
+    from trcc.adapters.media.ffmpeg import FfmpegTool
+
+    def boom(*a: object, **k: object) -> None:
+        raise RuntimeError("frame reader fell over")
+
+    monkeypatch.setattr(FfmpegTool, "extract_frames", boom)
+
+    assert app.dispatch(
+        ExportVideoClip(key=KEY, path=fake_clip, start_ms=0, end_ms=1000)).ok
+
+    finished = [e for e in events if isinstance(e, VideoExportFinished)]
+    assert [f.ok for f in finished] == [False]
+    assert list(private_tmp.iterdir()) == []
+
+
+
+@pytest.mark.parametrize("data", [b"", b"GIF89a" + b"\0" * 32])
+def test_a_file_that_is_not_a_zt_archive_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes,
+) -> None:
+    """The refusal's own f-string had an invalid format spec, so a bad .zt
+    raised ValueError -- which escaped SaveTheme -> LoadTheme -> PlayVideo
+    instead of failing the load (2026-10-07)."""
+    from trcc.core.errors import ThemeError
+    from trcc.services.media import ZtDecoder
+
+    monkeypatch.setattr(toolchain, "present", lambda _tool: True)
+    bad = tmp_path / "bad.zt"
+    bad.write_bytes(data)
+
+    with pytest.raises(ThemeError, match=re.escape(
+            f"Not a Theme.zt archive (starts {data[:4]!r}): {bad}")):
+        ZtDecoder(bad, (8, 8)).decode()
+

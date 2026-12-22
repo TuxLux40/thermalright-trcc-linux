@@ -16,8 +16,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TRCC_VERSION="$(grep '^__version__ =' "$SCRIPT_DIR/src/trcc/__version__.py" 2>/dev/null | sed 's/.*"\(.*\)"/\1/' || echo "unknown")"
 
 # Paths
-UDEV_RULES="/etc/udev/rules.d/99-trcc-lcd.rules"
+UDEV_RULES="/etc/udev/rules.d/70-trcc-lcd.rules"
+# Its name until 2026-10-22, when it let every user reach the coolers.
+LEGACY_UDEV_RULES="/etc/udev/rules.d/99-trcc-lcd.rules"
+RGB_UDEV_RULES="/etc/udev/rules.d/70-trcc-rgb.rules"
 MODPROBE_CONF="/etc/modprobe.d/trcc-lcd.conf"
+# The opt-in RAM-lighting grant: what `trcc system ram-lighting enable` writes,
+# and the helper that takes it back (both spelled as the helper spells them --
+# a test holds them equal).
+RAM_RULE="/etc/udev/rules.d/70-trcc-ram-lighting.rules"
+RAM_HELPER="/usr/bin/trcc-ram-access"
+# Each installed module's USB-device grant (the helper's own spelling, held
+# equal by the same test), and the helper that takes every one back.
+MODULE_RULES="/etc/udev/rules.d/70-trcc-module-*.rules"
+MODULE_DEVICES_HELPER="/usr/bin/trcc-module-devices"
 
 # Resolve real user when running under sudo
 REAL_USER="${SUDO_USER:-$USER}"
@@ -28,6 +40,8 @@ CONFIG_DIR="$REAL_HOME/.trcc"
 USER_CONTENT_DIR="$REAL_HOME/.trcc-user"
 LEGACY_CONFIG_DIR="$REAL_HOME/.config/trcc"
 VENV_DIR="$REAL_HOME/trcc-env"
+# Where a venv install puts trcc on PATH, as pipx does -- no activate step.
+TRCC_LINK="$REAL_HOME/.local/bin/trcc"
 
 USE_VENV=false
 
@@ -182,8 +196,27 @@ ensure_pip() {
 
 # ── Python Install ──────────────────────────────────────────────────────────
 
+# True when the system Python has PySide6 without QtWidgets: a distro that
+# splits PySide6 by Qt module (Debian, Ubuntu, Void) installed only part of it.
+# pip counts that as installed and would add no PySide6, leaving TRCC with no
+# window (measured on Debian 13 with python3-pyside6.qtcore, 2026-12-02).
+split_pyside6() {
+    sudo -u "$REAL_USER" python3 - 2>/dev/null <<'PY'
+import importlib.util, sys
+whole = importlib.util.find_spec("PySide6") is not None
+sys.exit(0 if whole and importlib.util.find_spec("PySide6.QtWidgets") is None else 1)
+PY
+}
+
 install_trcc() {
     if [ "$USE_VENV" = true ]; then
+        install_trcc_venv
+        return
+    fi
+    if split_pyside6; then
+        warn "This system's PySide6 has no QtWidgets -- the distro installed only part of it."
+        warn "pip would count it as installed, so TRCC gets a virtual environment of its own."
+        USE_VENV=true
         install_trcc_venv
         return
     fi
@@ -216,11 +249,34 @@ install_trcc_venv() {
 
     sudo -u "$REAL_USER" "$VENV_DIR/bin/pip" install -e "$SCRIPT_DIR"
     info "Installed in venv: $VENV_DIR"
+    link_venv_trcc
+}
+
+# The venv's trcc on PATH, as pipx does.  Never over another TRCC's: a pipx or
+# pip --user install keeps its own, and this one is then run by its full path.
+link_venv_trcc() {
+    if { [ -e "$TRCC_LINK" ] || [ -L "$TRCC_LINK" ]; } && ! venv_linked; then
+        warn "$TRCC_LINK belongs to another TRCC install -- left alone."
+        warn "Run this one as $VENV_DIR/bin/trcc, or remove the other first."
+        return
+    fi
+    sudo -u "$REAL_USER" mkdir -p "$(dirname "$TRCC_LINK")"
+    sudo -u "$REAL_USER" ln -sfn "$VENV_DIR/bin/trcc" "$TRCC_LINK"
+    info "Linked $TRCC_LINK -> $VENV_DIR/bin/trcc"
+}
+
+venv_linked() {
+    [ "$(readlink "$TRCC_LINK" 2>/dev/null)" = "$VENV_DIR/bin/trcc" ]
 }
 
 check_trcc_on_path() {
-    if command -v trcc &>/dev/null; then
-        info "trcc $(trcc --version 2>/dev/null || echo '') is ready."
+    # Asked of the user's own login shell: this script runs as root, and
+    # root's PATH has no ~/.local/bin, so it warned "not on your PATH" about a
+    # trcc the user's shell finds (measured in Debian 13, 2026-12-03).
+    local found
+    found="$(sudo -u "$REAL_USER" -i command -v trcc 2>/dev/null || true)"
+    if [ -n "$found" ]; then
+        info "trcc is ready: $found"
         return
     fi
 
@@ -303,9 +359,10 @@ print_success() {
     echo ""
     echo "Next steps:"
     echo "  1. Unplug and replug the USB cable (or reboot)"
-    if [ "$USE_VENV" = true ]; then
-        echo "  2. source $VENV_DIR/bin/activate"
-        echo "  3. trcc gui"
+    if [ "$USE_VENV" = true ] && ! venv_linked; then
+        echo "  2. $VENV_DIR/bin/trcc gui"
+    elif [ "$USE_VENV" = true ]; then
+        echo "  2. trcc gui   (not found? $TRCC_LINK gui works too)"
     else
         echo "  2. trcc gui"
     fi
@@ -320,6 +377,72 @@ print_success() {
 
 # ── Uninstall ──────────────────────────────────────────────────────────────
 
+# Helper $1 inside the installed package -- asked of the Python that has TRCC,
+# as the user it was installed for (a pip --user install is invisible to root).
+packaged_helper() {
+    local py
+    for py in "$VENV_DIR/bin/python" python3; do
+        if sudo -u "$REAL_USER" "$py" - "$1" 2>/dev/null <<'PY'
+import pathlib, sys, trcc
+print(pathlib.Path(trcc.__file__).parent / "assets" / sys.argv[1])
+PY
+        then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Take back the RAM-lighting grant -- its rule, its i2c-dev entry and the live
+# ACL on the memory's bus -- through TRCC's own helper, which removes only files
+# carrying TRCC's header.  Runs before pip removes the package that carries the
+# helper.  With no rule, nothing was granted: the bus's ACLs are left alone.
+revoke_ram_grant() {
+    if [ ! -f "$RAM_RULE" ]; then
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        warn "Skipped the RAM-lighting permission (run with sudo to remove it)"
+        return 0
+    fi
+    local helper="$RAM_HELPER"
+    if [ ! -f "$helper" ]; then
+        helper="$(packaged_helper trcc-ram-access)" || helper=""
+    fi
+    if [ -n "$helper" ] && [ -f "$helper" ] && python3 -I "$helper" disable; then
+        info "Took back the RAM-lighting permission"
+        removed=1
+    else
+        warn "Could not take back the RAM-lighting permission -- remove $RAM_RULE"
+        warn "and /etc/modules-load.d/trcc-i2c.conf, then restart"
+    fi
+}
+
+# Take back every installed module's USB devices -- each one's rule and the
+# live ACLs on its devices -- through TRCC's own helper, which removes only
+# files carrying TRCC's header.  Runs before pip removes the package that
+# carries the helper.  With no such rule, nothing was granted.
+revoke_module_devices() {
+    if ! compgen -G "$MODULE_RULES" > /dev/null; then
+        return 0
+    fi
+    if [ "$(id -u)" -ne 0 ]; then
+        warn "Skipped the modules' USB devices (run with sudo to take them back)"
+        return 0
+    fi
+    local helper="$MODULE_DEVICES_HELPER"
+    if [ ! -f "$helper" ]; then
+        helper="$(packaged_helper trcc-module-devices)" || helper=""
+    fi
+    if [ -n "$helper" ] && [ -f "$helper" ] && python3 -I "$helper" disable-all; then
+        info "Took back the modules' USB devices"
+        removed=1
+    else
+        warn "Could not take back the modules' USB devices -- remove $MODULE_RULES,"
+        warn "then replug them"
+    fi
+}
+
 do_uninstall() {
     echo -e "${BOLD}TRCC Linux Uninstaller${RESET}"
     echo ""
@@ -327,6 +450,10 @@ do_uninstall() {
     check_bash_version
 
     local removed=0
+
+    # 0. The RAM-lighting grant, while its helper is still installed.
+    revoke_ram_grant
+    revoke_module_devices
 
     # 1. pip uninstall
     info "Removing TRCC Python package..."
@@ -336,7 +463,11 @@ do_uninstall() {
     if sudo -u "$REAL_USER" pip uninstall -y trcc-linux 2>/dev/null; then
         removed=1
     fi
-    # Venv
+    # Venv, and the link that put it on PATH
+    if venv_linked; then
+        rm -f "$TRCC_LINK"
+        info "Removed $TRCC_LINK"
+    fi
     if [ -f "$VENV_DIR/bin/pip" ]; then
         "$VENV_DIR/bin/pip" uninstall -y trcc-linux 2>/dev/null || true
         rm -rf "$VENV_DIR"
@@ -346,7 +477,7 @@ do_uninstall() {
 
     # 2. System files (need root)
     if [ "$(id -u)" -eq 0 ]; then
-        for f in "$UDEV_RULES" "$MODPROBE_CONF"; do
+        for f in "$UDEV_RULES" "$LEGACY_UDEV_RULES" "$RGB_UDEV_RULES" "$MODPROBE_CONF"; do
             if [ -f "$f" ]; then
                 rm -f "$f"
                 info "Removed $f"
@@ -358,7 +489,7 @@ do_uninstall() {
             udevadm trigger 2>/dev/null || true
         fi
     else
-        for f in "$UDEV_RULES" "$MODPROBE_CONF"; do
+        for f in "$UDEV_RULES" "$LEGACY_UDEV_RULES" "$RGB_UDEV_RULES" "$MODPROBE_CONF"; do
             if [ -f "$f" ]; then
                 warn "Skipped $f (run with sudo to remove)"
             fi
@@ -422,7 +553,7 @@ The installer bootstraps pip, installs trcc-linux, then delegates to
 
 Supported distros:
   Fedora, Ubuntu, Debian, Arch, Manjaro, openSUSE, Void, Gentoo,
-  Alpine, Nobara, Solus, Clear Linux, Bazzite, SteamOS, and more.
+  Alpine, Nobara, Solus, Bazzite, SteamOS, and more.
 
 For NixOS or manual install, see doc/GUIDE_INSTALL.md
 EOF

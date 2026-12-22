@@ -5,7 +5,7 @@ Same source of truth, and the same reason, as ``dev/gen_cli_reference.py``:
 the hand-written table drifted. CLAUDE.md's "Other ABCs" table listed **four**
 ports when the tree has **28**, and two of those four pointed at files that no
 longer contain them — ``UsbTransport`` in ``adapters/device/hid.py`` (the class
-does not exist; it is ``BulkTransport`` / ``ScsiTransport`` in ``core/ports.py``)
+does not exist; it is ``BulkTransport`` / ``ScsiTransport`` in ``core/ports/transports.py``)
 and ``SegmentDisplay`` in ``adapters/device/led_segment.py`` (it moved to
 ``services/``).
 
@@ -67,27 +67,69 @@ _PREFERRED_BASE = {
 }
 
 
-def _import_everything() -> None:
-    """Import every trcc module so subclass registries are complete."""
+def _import_everything() -> list[str]:
+    """Import every trcc module so subclass registries are complete.
+
+    Returns the modules that REFUSED, because a swallowed import silently
+    shrinks the page: the gate would then read "stale" and tell the
+    contributor to regenerate, which commits the truncation.  0 of 263 refuse
+    on a complete install, so a non-empty return names a broken environment
+    rather than a stale page.
+    """
     warnings.filterwarnings("ignore")
     import trcc
 
+    refused: list[str] = []
     for mod in pkgutil.walk_packages(trcc.__path__, "trcc."):
         if mod.name in _SKIP_MODULES:
             continue
         try:
             importlib.import_module(mod.name)
-        except Exception:
-            continue
+        except Exception as exc:
+            refused.append(f"{mod.name}: {type(exc).__name__}: {exc}")
+    return refused
 
 
 def _all_classes() -> list[type]:
+    """Every class the tree defines, as the garbage collector sees them.
+
+    The predicate is ``type(obj)``, never ``inspect.isclass`` — that is
+    ``isinstance(obj, type)``, which honours ``__class__``, and a weakref
+    proxy forwards ``__class__`` AND ``__module__`` to its referent.
+
+    ctypes is what made one: it caches every array type behind a weakproxy,
+    and the cached type wears the ``__module__`` of whichever module FIRST
+    evaluated ``c_uint8 * 32``.  Usually that is ``pynvml``, whose name this
+    sweep ignores — but ``adapters/sensors/_smc.py`` declares the same array,
+    and when it got there first the proxy wore ``trcc.``, passed both halves
+    of the filter, and ``issubclass`` raised ``arg 1 must be a class``.  Who
+    gets there first is import order, so under ``pytest -n`` it was whichever
+    worker drew ``tests/test_sensors_macos.py``: the page this module's header
+    calls deterministic was a coin flip.
+
+    And only a class whose module is still LOADED: an unloaded module's
+    classes linger in the collector.  The test fixture that installs the
+    template module ``hello`` unloads it after, and its ``HelloGreet`` -- a
+    ``Command`` -- was counted by any worker that had run a hello test first:
+    ``Command`` read 165 implementations instead of 164, and the gate failed
+    by test order.  (Loaded, not "still named by its module": conftest swaps
+    ``ThreadDataInstallRunner`` out of its module for every test.)
+    """
     import gc
 
+    # A class nothing holds any more lingers until a collection runs, and the
+    # suite runs with automatic collection off: one worker counted a fifth
+    # BaseScsiTransport (3.15, 2026-11-12).  Collect first; dead is not built.
+    gc.collect()
     return [
         obj for obj in gc.get_objects()
-        if inspect.isclass(obj)
-        and getattr(obj, "__module__", "").startswith("trcc.")
+        if issubclass(type(obj), type)
+        # Not every class's ``__module__`` is a str: a newer dependency ships
+        # one whose is a descriptor, and ``.startswith`` on it crashed this
+        # generator -- and the pre-commit hook that runs it.
+        and isinstance(module := getattr(obj, "__module__", ""), str)
+        and module.startswith("trcc.")
+        and module in sys.modules
     ]
 
 

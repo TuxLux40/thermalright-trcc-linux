@@ -29,7 +29,7 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "dev" / "tools"))
 
-import logging_coverage  # noqa: E402  # pyright: ignore[reportMissingImports]
+import logging_coverage  # noqa: E402
 
 #: Silent functions as of 2026-08-21 (landed at 1451; -5 by deleting six dead
 #: functions, -7 by promoting eleven ``Platform`` members to ``@abstractmethod``
@@ -88,9 +88,65 @@ import logging_coverage  # noqa: E402  # pyright: ignore[reportMissingImports]
 #: 1306 -> 1305 the same day: ``ScreenCastPanel._get_aspect_ratio`` was a
 #: silent table lookup; deriving the ratio from the panel geometry gave it the
 #: branch log THE RULE asks for (it now says when there is no device yet).
+#: 342 -> 341 on 2026-09-20: ``UCAbout.eventFilter`` stopped being silent.
+#: The pass that fixed the xdist worker segfault replaced the self-installed
+#: filter with a weak-referencing ``_ToolTipFilter``, and the new body says
+#: which widget it is decorating and when its owner has already gone rather
+#: than dropping the event without a word (``71ec930b``).  Measured by
+#: diffing ``logging_coverage.py --list`` across the commit: it is the ONLY
+#: name that left the silent set.
 _SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "trcc"
 
-MAX_SILENT = 345
+#: 336 -> 335 on 2026-09-29: ``TRCCApp.is_app_visible`` was DELETED with the
+#: Windows minimise-on-close it existed to read (close now hides to the tray on
+#: every OS).  Diffing ``--list`` across the change: the only name that left.
+#: 328 -> 320 on 2026-09-30: the gui overlay editor stopped reading the theme
+#: file and re-sending the whole grid.  Five silent functions were DELETED with
+#: that keyed-dict shape (``to_overlay_config`` and ``load_from_overlay_config``
+#: on the grid and on ``UCThemeSetting``, the grid's ``to_next_elements``); the
+#: grid's ``add_element`` / ``delete_element`` and ``UCThemeSetting.load_configs``
+#: gained a line.  Diffing ``--list`` across the change: those 8 left, none joined.
+#: 320 -> 319 on 2026-09-30: the gui's ``TRCCApp._make_timer`` was DELETED --
+#: its one use was the flash timer, gone with FlashOverlayElement (it drew
+#: nothing in any UI; the C# has no panel highlight).  Diffing ``--list``
+#: across the change: the only name that left.
+#: 319 -> 318 on 2026-09-30: the gui's ``UCPreview.set_progress`` gained a
+#: per-frame line when the progress bar moved to frames.  Diffing ``--list``
+#: across the change: the only name that left, none joined.
+#: 318 -> 313 on 2026-09-30: the gui's ``ScreencastHandler`` was DELETED -- a
+#: window-wide copy of the App's cast that re-issued B's cast on A.  Its five
+#: silent members left (``active``, ``audio_enabled``, ``params``,
+#: ``set_border``, ``set_params``); the panel's new ``audio_on`` got a line.
+#: 313 -> 310 on 2026-09-30: the gui's mode switches show App state.
+#: ``MaskPanel.set_mask_visible`` gained a line; ``LCDHandler``'s
+#: ``is_background_active`` getter + setter were DELETED -- a flag written in
+#: five places and read in none.  Diffing ``--list``: those 3 left, none joined.
+#: 310 -> 306 on 2026-09-30: the screencast region became the App's.  Left:
+#: ``_emit_params`` (deleted -- it emitted per keystroke), ``set_border_visible``
+#: (became ``set_hide_border``, logged), ``UCThemeSetting.set_resolution``
+#: (deleted -- its one caller wrote the NATIVE size where the cast canvas
+#: belongs) and ``ScreenCastPanel.set_resolution`` (logged).  None joined.
+#: 302 -> 300 on 2026-10-06: two DELETED, both silent and called by nothing
+#: (AST, src + tests + dev): ``UCAbout.sync_language`` and
+#: ``MaskPanel.apply_language``.  Diffing ``--list``: those 2 left, none joined.
+#: 300 -> 297 on 2026-10-06: nine definitions with zero references (AST, src +
+#: tests + dev) DELETED; three were silent -- ``get_selected_mask`` and both
+#: ``get_selected_theme``.  Diffing ``--list``: those 3 left, none joined.
+#: 297 -> 295 on 2026-10-07: dead code DELETED (AST, src + tests + dev, zero
+#: callers): both ``stop_periodic_updates``, four ``apply_language`` hooks,
+#: ``LCDHandler.has_video_playback``, ``download_preview`` and the unreachable
+#: ``UCInfoModule`` strip with ``set_show_info_module``.  The two silent ones
+#: were gui's ``stop_periodic_updates`` and ``set_show_info_module``.
+#: 283 -> 282 on 2026-10-23: ``VisualTiles.waiting`` DELETED -- zero readers
+#: (src + tests + dev) since it was written; the module review
+#: (``dev/tools/review_module.py``) named it, holding the visualizer to a
+#: log line in every function.
+#: 259 -> 257 on 2026-11-13: ``UCLedControl._setup_ui`` became its named
+#: ``_build_*`` steps and logs; its silent ``_lc2_text`` closure became the
+#: logged ``_lc2_word``.  Every new step was written with its line.
+#: 257 -> 256 the same day: ``TRCCApp._set_panel_bg``, touched when
+#: ``_setup_ui`` became its steps and both window backgrounds went through it.
+MAX_SILENT = 256
 
 
 def test_logging_coverage_only_improves() -> None:
@@ -205,6 +261,84 @@ def test_the_record_handling_path_is_exempt_on_a_logging_handler() -> None:
         )
 
 
+def test_nothing_on_the_record_path_logs() -> None:
+    """The exemption stops the ratchet DEMANDING a log line there; this forbids one.
+
+    Without this half, the only thing between a record-path function and a log
+    line was the ratchet's silence.  ``__main__._safe_stream_emit`` is attached
+    onto ``logging.StreamHandler.emit`` rather than defined in a handler class,
+    so the class-only exemption missed it, a bulk pass gave it a log line, and
+    every Windows record re-entered the handler holding the msvcrt lock —
+    ~9 s per record measured on the VM, v9.10.0 through v9.10.4.
+    """
+    assert logging_coverage.logging_on_the_record_path() == [], (
+        "a function logging runs WHILE HANDLING a record logs itself — the "
+        "record re-enters the handler running it (recursion, or on Windows a "
+        "second msvcrt lock this process already holds: ~9 s, then EDEADLK). "
+        "Remove the log line."
+    )
+
+
+def test_a_signal_handler_is_exempt_and_only_the_handler() -> None:
+    """What ``signal.signal`` installs is exempt -- a bare name or a bound
+    method -- and nothing else is, not even a function of the same class."""
+    countable = _countable_names('''
+import signal
+
+def _on_alarm(signo, frame):
+    flag.set()
+
+class Face:
+    def install(self):
+        signal.signal(signal.SIGTERM, self._on_stop_signal)
+        signal.signal(signal.SIGALRM, _on_alarm)
+    def _on_stop_signal(self, signo, frame):
+        self._stop_requested = True
+    def stop(self):
+        self._loop.exit()
+''')
+    assert countable == {"install", "stop"}, countable
+
+
+def test_no_signal_handler_logs() -> None:
+    """The exemption stops the ratchet DEMANDING a log line in a signal
+    handler; this forbids one -- and proves the path is found at all.
+
+    MUTATION CHECK: a log line back in ``UserInterface._on_stop_signal``
+    fails this (measured 2026-11-04: its line re-entered stderr mid-write and
+    the stop it existed for never ran).  On its first run it also found the
+    CLI's ``wait_until_interrupted._stop`` logging the same way."""
+    from_tree = {fn.name for _rel, tree in logging_coverage._trees(None)
+                 for fn in logging_coverage._signal_path(tree).values()}
+    assert "_on_stop_signal" in from_tree, (
+        "the signal path finds nothing -- the exemption would be blind")
+    assert logging_coverage.logging_on_the_signal_path() == [], (
+        "a signal handler logs: its line can re-enter the log write the signal "
+        "interrupted (RuntimeError: reentrant call), and what the handler was "
+        "for never runs.  Record what happened; log it once the loop is over.")
+
+
+def test_a_function_attached_onto_a_logging_class_is_on_the_record_path() -> None:
+    """``logging.StreamHandler.emit = f`` puts *f* on the path exactly as a method.
+
+    Attached onto anything else, it is an ordinary function and still counted.
+    """
+    countable = _countable_names('''
+def _safe_stream_emit(self, record):
+    self.stream.write(self.format(record))
+logging.StreamHandler.emit = _safe_stream_emit
+
+def _send(self, frame):
+    self._device.write(frame)
+DeviceSender.emit = _send
+''')
+
+    assert countable == {"_send"}, (
+        "an attached emit must be exempt like a handler method, and the "
+        "qualifier must still be the logging class it is attached onto"
+    )
+
+
 def test_the_exemption_does_not_reach_a_non_logging_handler() -> None:
     """``LCDHandler(BaseHandler)`` is a device handler, not a logging one.
 
@@ -275,7 +409,13 @@ def test_an_arbitrary_bare_call_is_not_mistaken_for_logging() -> None:
 
 def test_log_functions_stays_a_deliberate_allowlist() -> None:
     """Pinned so nobody widens it without meaning to."""
-    assert set(logging_coverage._LOG_FUNCTIONS) == {"trace"}, (
+    # recurring_failure joined 2026-09-29 (#312): it emits on every call, so the
+    # three sensor helpers it serves were never silent — the count went back to
+    # 340, not below it.  recurring_warning joined the same day for the same
+    # reason: ``ipc._to_wire``'s one log line moved to it, and the count stayed
+    # at 336.
+    assert set(logging_coverage._LOG_FUNCTIONS) == {
+        "trace", "recurring_failure", "recurring_warning"}, (
         "adding a name here lowers the silent count without adding a log line "
         "anywhere — say why in the commit, and lower MAX_SILENT to match")
 
@@ -364,3 +504,119 @@ def test_logger_receivers_matches_what_the_tree_actually_uses() -> None:
         "_LOGGER_RECEIVERS (it logs) or to not_loggers here (it does not):\n"
         + "\n".join(f"  {r}: {n} call(s)" for r, n in sorted(unknown.items()))
     )
+
+
+# =========================================================================
+# A log line may not grow with the data it describes
+#
+# MEASURED 2026-09-18 on a live 5.5 MB log: FOUR lines were 90% of every byte
+# written, and all four logged a CONTAINER they had been handed rather than
+# what the call did.  ``aggregator._store``, whose whole job is to put one
+# number into a dict, logged the WHOLE dict -- 4.37 MB over 5,035 lines, 867
+# bytes to record one reading, climbing as the dict filled through a sweep.
+#
+# The cost is not disk.  The rotating ring is 1 MB x 5, so it turned over
+# every ~90 seconds, which means ``trcc report`` after any incident older
+# than a minute held nothing but the last seconds of sensor polls.  The log
+# was erasing the evidence it exists to keep.
+#
+# A structural gate was measured and rejected: 75 call sites format an
+# unbounded container, and most are right -- a command's argument list is
+# useful and short.  The invariant is the RENDERED SIZE, so that is what is
+# gated here, on the paths that actually run hot.
+# =========================================================================
+
+#: A one-shot line can be long; these fire per reading, per render or per
+#: poll.  Anything over this is a container being dumped.
+MAX_HOT_LINE_BYTES = 200
+
+
+def _hot_lines() -> list[str]:
+    """Drive the hot log paths with realistic data; return what they wrote."""
+    import io
+    import logging as _logging
+
+    from trcc.adapters.sensors.aggregator import _store
+    from trcc.adapters.sensors.psutil_sources import ComputedIo
+    from trcc.services.overlay import resolve_overlay_elements
+
+    buf = io.StringIO()
+    handler = _logging.StreamHandler(buf)
+    handler.setFormatter(_logging.Formatter("%(name)s: %(message)s"))
+    root = _logging.getLogger()
+    root.addHandler(handler)
+    previous = root.level
+    root.setLevel(_logging.DEBUG)
+    # The frame family is ENABLED here, and that is the point.  This gate gets
+    # its answer from the RENDERED SIZE on paths that run hot, which has
+    # nothing to do with which family carries the line -- an oversized line
+    # costs most exactly when a reporter turns the family on to diagnose
+    # something.  It was silenced until 2026-09-19, when the three hot
+    # emitters below moved onto it (they were 56 of the sensor tick's 57
+    # records); that silencing would have made this gate blind to the very
+    # lines it was written for, and its control test said so.
+    frame = _logging.getLogger("trcc.frame")
+    previous_frame = frame.level
+    frame.setLevel(_logging.DEBUG)
+    try:
+        readings: dict[str, float] = {}
+        for i, key in enumerate([
+            "cpu:temp", "cpu:usage", "cpu:freq", "cpu:power",
+            "memory:used", "memory:available", "memory:percent",
+            "gpu:primary:temp", "gpu:primary:usage", "gpu:primary:power",
+            "disk:read", "disk:write", "disk:activity",
+            "net:up", "net:down", "fan:cpu", "fan:gpu",
+        ]):
+            _store(readings, key, float(i))
+
+        io_source = ComputedIo()
+        io_source._poll_disk(readings, 1.0)
+        io_source._poll_net(readings, 1.0)
+
+        theme = {
+            "name": "Theme1", "width": 320, "height": 320,
+            "elements": [
+                {"type": "metric", "x": 74, "y": 250, "metric": "cpu:temp",
+                 "format": "{value:.0f}C", "name": "Microsoft YaHei",
+                 "size": 36.0, "bold": True, "italic": False,
+                 "color": "#808080", "show_unit": True}
+                for _ in range(7)
+            ],
+        }
+        resolve_overlay_elements(theme, None)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(previous)
+        # Restored, unlike the level this replaced: WARNING happened to be the
+        # family's default, so leaking it was harmless.  DEBUG is not — it
+        # would un-silence the frame family for every later test in this worker.
+        frame.setLevel(previous_frame)
+    return [line for line in buf.getvalue().splitlines() if line.strip()]
+
+
+def test_a_hot_log_line_does_not_carry_the_whole_collection() -> None:
+    """The per-reading, per-poll and per-render lines stay small."""
+    oversized = [(len(line), line[:160]) for line in _hot_lines()
+                 if len(line) > MAX_HOT_LINE_BYTES]
+
+    assert not oversized, (
+        f"a hot log line is over {MAX_HOT_LINE_BYTES} bytes, which means it "
+        "is formatting a collection instead of what the call did — that is "
+        "what turned the log over every 90 seconds and left `trcc report` "
+        "with no evidence:\n"
+        + "\n".join(f"  {n} B: {text}…" for n, text in oversized)
+    )
+
+
+def test_the_hot_paths_really_do_log(monkeypatch) -> None:
+    """The gate above passes trivially if nothing logs at all.
+
+    Its own control: the driver must produce the lines it is measuring, or
+    an emitter that fell silent would read as a win.
+    """
+    lines = _hot_lines()
+
+    assert sum("_store:" in line for line in lines) >= 17, lines[:5]
+    assert any("_poll_disk:" in line for line in lines), lines[:5]
+    assert any("_poll_net:" in line for line in lines), lines[:5]
+    assert any("resolve_overlay_elements:" in line for line in lines), lines[:5]

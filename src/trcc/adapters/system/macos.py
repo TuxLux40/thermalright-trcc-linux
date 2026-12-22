@@ -16,20 +16,59 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-import psutil  # pyright: ignore[reportMissingImports]
+import psutil
 
+from ...core.logs import per_frame
+from ...core.models import DeviceInfo, DisplayServer, DisplaySession
 from ...core.ports import (
     AutostartManager,
     HotplugMonitor,
+    OpenModuleDevices,
     Paths,
     ScsiTransport,
     SensorEnumerator,
 )
+from ...core.registry import ALL_DEVICES
+from ..device._pyusb_find import find as usb_find
+from ..device._pyusb_find import usb_path
 from ..device.transport import PyUsbBulkTransport
 from ..device.usb_bot_scsi import UsbBotScsiTransport
-from ._base import BaseOS, BasePaths
+from ..visual._gl import CglSurface
+from ..visual.coreaudio import TapSoundInput
+from ._base import BaseOS, BasePaths, disambiguate, read_usb_serial
 
 log = logging.getLogger(__name__)
+frame_log = per_frame(__name__)
+
+
+def _present_units() -> set[tuple[int, int, str]]:
+    """The units on the bus as ``(vid, pid, unit)``, polled each second.
+
+    It used ``scan_devices``, built for the one-shot discover: three INFO lines
+    per panel per second, and the #283 log tail eaten by 129 such scans.  Those
+    lines are gone.  The serial-string READ is back: 8035beb dropped it too, and
+    the #283 reporter's 0416:5302 (serial "USBDISPLAY", fw 4.07) then stayed
+    black after waking his Intel Mac -- reverting that commit, it left the bus
+    for 3 s after wake and reconnected through this poll (his test, 10-19).
+    Why the request matters is unproven; that it does is his measurement, so
+    it is sent to every panel on every tick, quietly.  Ports are read only
+    where twins need telling apart (#287): a single unit is keyed by its id.
+    """
+    units: set[tuple[int, int, str]] = set()
+    twins: list[DeviceInfo] = []
+    for vid, pid in ALL_DEVICES:
+        devices = list(usb_find(find_all=True, idVendor=vid, idProduct=pid) or [])
+        for dev in devices:
+            read_usb_serial(dev)
+        if len(devices) == 1:
+            units.add((vid, pid, ""))
+        else:
+            twins += [DeviceInfo(vid=vid, pid=pid, path=usb_path(dev))
+                      for dev in devices]
+    if twins:       # rare: the one-shot scan's rule names each unit
+        units |= {(d.vid, d.pid, d.unit) for d in disambiguate(twins)}
+    frame_log.debug("_present_units: %d unit(s)", len(units))
+    return units
 
 
 class MacOSPaths(BasePaths):
@@ -55,6 +94,8 @@ _MAC_INSTALL_HINTS: dict[str, str] = {
     "7z": "brew install p7zip",
     "python": "brew install python@3.12",
     "pynvml": "pip install nvidia-ml-py",
+    # The formula exists and ships no program (formulae.brew.sh, 2026-12-03).
+    "libusb": "brew install libusb",
 }
 
 
@@ -64,7 +105,18 @@ class MacOSPlatform(BaseOS, key="darwin"):
     Same OS contract as every other platform; only the internals below differ.
     """
 
+    #: Any program the user runs may open a USB HID device here: a module's
+    #: ``devices`` need no grant.
+    MODULE_DEVICES = staticmethod(OpenModuleDevices)
+
     _INSTALL_HINTS = _MAC_INSTALL_HINTS
+
+    #: Audio visuals: what is playing, by a Core Audio tap (macOS 14.2+;
+    #: ``adapters/visual/coreaudio.py``), drawn on a CGL context with
+    #: nothing on screen.
+    SOUND_INPUT = TapSoundInput
+    #: What a module draws on with the graphics card.
+    GL_SURFACE = CglSurface
 
     # ── Per-OS internals (the add-a-new-OS interface) ────────────────────
 
@@ -88,7 +140,7 @@ class MacOSPlatform(BaseOS, key="darwin"):
         return MacOSAutostart()
 
     def _build_hotplug(self) -> HotplugMonitor:
-        """Polling fallback — 1 s ``scan_devices`` diff.
+        """Polling fallback — 1 s diff of :func:`_present_units`.
 
         Native IOKit ``IOServiceAddMatchingNotification`` + CFRunLoop would
         need ~250 lines of fragile ctypes or a 50 MB pyobjc dep; polling once
@@ -96,24 +148,15 @@ class MacOSPlatform(BaseOS, key="darwin"):
         """
         log.debug("_build_hotplug")
         from ._hotplug import PollingHotplugMonitor
-        return PollingHotplugMonitor(scan=self._scan_vid_pid_set)
+        return PollingHotplugMonitor(scan=_present_units)
 
-    def _open_scsi(self, vid: int, pid: int,
-                  serial: str | None = None) -> ScsiTransport:
+    def _open_scsi(self, vid: int, pid: int, serial: str | None = None,
+                  unit: str = "") -> ScsiTransport:
         """SCSI via USB BOT over libusb — macOS has no kernel SCSI passthrough."""
-        log.info("open_scsi: %04x:%04x serial=%r", vid, pid, serial)
-        bulk = PyUsbBulkTransport(vid, pid, serial)
+        log.info("open_scsi: %04x:%04x serial=%r unit=%s",
+                 vid, pid, serial, unit or "(only)")
+        bulk = PyUsbBulkTransport(vid, pid, serial, unit)
         return UsbBotScsiTransport(bulk)
-
-    def _scan_vid_pid_set(self) -> set[tuple[int, int]]:
-        """Snapshot of currently-attached registry vid:pid combos.
-
-        Named method (not a lambda) so PollingHotplugMonitor's scan
-        callable survives across stack frames + shows up in tracebacks
-        with a real name.
-        """
-        log.debug("_scan_vid_pid_set: called")
-        return {(d.vid, d.pid) for d in self.scan_devices()}
 
     def setup(self, dry_run: bool = False) -> int:
         """Diagnose codesign / quarantine / privileges, print fix steps.
@@ -135,6 +178,11 @@ class MacOSPlatform(BaseOS, key="darwin"):
                 "kernel driver — run with sudo or install as a signed app bundle.",
             ]
         return []
+
+    def display_session(self) -> DisplaySession:
+        """Native windowing, whatever a leftover session variable says."""
+        log.info("%s.display_session: native", type(self).__name__)
+        return DisplaySession(DisplayServer.NATIVE)
 
     def distro_name(self) -> str:
         log.info("distro_name: called")

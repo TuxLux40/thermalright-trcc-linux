@@ -19,8 +19,9 @@ from typing import Any
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.theme.filesystem import FileContentStore
-from trcc.core.models import Kind, OverlayElement, ProductInfo, RawFrame, Theme, Wire
+from trcc.core.models import Kind, OverlayElement, ProductInfo, Theme, Wire
 from trcc.core.ports import Renderer
 from trcc.services.background import BackgroundSlot
 from trcc.services.display import DisplayService
@@ -80,9 +81,6 @@ class RecordingRenderer(Renderer):
             return _Surface(surface.h, surface.w)
         return _Surface(surface.w, surface.h)
 
-    def flip_horizontal(self, surface: Any) -> Any:
-        return surface
-
     def apply_brightness(self, surface: Any, percent: int) -> Any:
         return surface
 
@@ -101,12 +99,7 @@ class RecordingRenderer(Renderer):
     def from_raw_rgb24(self, frame: Any) -> Any:
         return _Surface(frame.width, frame.height)
 
-    def to_raw_rgb24(self, surface):
-        # The inverse the port now requires.  Test doubles carry no pixels,
-        # so this reports the surface's DIMENSIONS with blank bytes — enough
-        # for a caller that only needs a correctly-sized RawFrame.
-        w, h = self.surface_size(surface)
-        return RawFrame(data=bytes(w * h * 3), width=w, height=h)
+    from_raw_rgba = from_raw_rgb24
 
     def decode_image(self, data: bytes) -> Any:
         return _Surface(100, 100)
@@ -144,7 +137,7 @@ def display(
         themes=FileContentStore(),
         overlay=_StubOverlay(renderer),
         settings=settings,
-        media=MediaService(), backgrounds=BackgroundSlot(),
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(),
         paths=FakePaths(tmp_home),
     )
 
@@ -321,17 +314,20 @@ def test_mask_state_change_rebuilds_bg_layer(
     info = _info()
 
     display.build_frame(info=info, theme=theme, sensors={})
-    first_count = sum(1 for n, _ in renderer.calls if n == "open_image")
+    assert [c for c in renderer.calls
+            if c[0] == "composite" and c[1][2] == (10, 20)] == []
 
     # Mutate settings WITHOUT going through Commands (no explicit invalidate).
-    # The mask layer must still rebuild because mask state is in the cache key.
+    # The mask layer must still rebuild because mask state is in the cache key
+    # -- composited again at the new place.  (Not "the mask is re-opened": the
+    # decoded mask is kept, and only the layer is rebuilt.)
     settings.for_device(_KEY).mask_position = (10, 20)
 
     display.build_frame(info=info, theme=theme, sensors={})
-    second_count = sum(1 for n, _ in renderer.calls if n == "open_image")
-
-    assert second_count > first_count, (
-        "mask state change must invalidate bg+mask cache and re-open the mask"
+    assert [c for c in renderer.calls
+            if c[0] == "composite" and c[1][2] == (10, 20)], (
+        "mask state change must invalidate the bg+mask cache and composite "
+        "the mask again at its new place"
     )
 
 
@@ -353,7 +349,7 @@ def _display_real(
         themes=FileContentStore(),
         overlay=OverlayService(renderer),
         settings=settings,
-        media=MediaService(), backgrounds=BackgroundSlot(),
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(),
         paths=FakePaths(tmp_home),
     )
 

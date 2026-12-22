@@ -4,14 +4,15 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
+from typing import get_args
 
 import typer
 
-from ...core._colors import parse_hex
-from ...core.commands import (
+from trcc.core.commands import (
     AddOverlayElement,
     ApplyMask,
     BuildPreview,
+    ClearInset,
     ConfigureSlideshow,
     ConnectDevice,
     ControlCenterSnapshot,
@@ -19,20 +20,19 @@ from ...core.commands import (
     DiscoverDevices,
     EnableOverlay,
     ExportVideoClip,
-    FlashOverlayElement,
     KeepAliveLoop,
     LcdSnapshot,
     ListMasks,
     LoadImage,
     LoadTheme,
     LoadVideo,
-    LoopVideo,
     PauseVideo,
+    PlaceModule,
     PlayVideo,
     ProbeVideoDuration,
     RenderDcStandalone,
+    ResolveOverlay,
     RestoreDeviceState,
-    RestoreLastTheme,
     SeekVideo,
     SendColor,
     SendImage,
@@ -40,20 +40,19 @@ from ...core.commands import (
     SetBackgroundMode,
     SetBrightness,
     SetFitMode,
+    SetGameMode,
+    SetInset,
     SetMaskPosition,
     SetMaskVisible,
     SetMediaPlayer,
     SetOrientation,
     SetOverlayBackground,
+    SetScreencastRegion,
     SetSlideshow,
     SetSplitMode,
     SleepDevice,
     StartScreencast,
-    StartScreencastDriver,
-    StartSlideshowDriver,
     StopScreencast,
-    StopScreencastDriver,
-    StopSlideshowDriver,
     StopVideo,
     TickDisplay,
     ToggleVideo,
@@ -62,14 +61,32 @@ from ...core.commands import (
     UploadCustomMask,
     VideoStatus,
 )
-from ...core.models import MEDIA, MediaKind
+
+from ...core._colors import parse_hex
+from ...core.errors import TrccError
+from ...core.models import (
+    CUTTER_DEFAULT_FPS,
+    MEDIA,
+    OVERLAY_DEFAULT_CLOCK_SOURCE,
+    OVERLAY_DEFAULT_COLOR,
+    OVERLAY_DEFAULT_FORMAT,
+    OVERLAY_DEFAULT_SIZE,
+    FitMode,
+    InsetCorner,
+    InsetSize,
+    MediaKind,
+    OverlayElementType,
+)
+from ..presentation.display_source import describe_game_mode, describe_source
 from ._ctx import (
+    DeviceKey,
+    daemon_owns_the_panels,
     dispatch_echo,
     emit_json,
-    ensure_connected,
     get_app,
-    parse_on_off,
+    recover_or_exit,
     resolution_for,
+    wait_until_interrupted,
 )
 
 log = logging.getLogger(__name__)
@@ -85,7 +102,7 @@ app = typer.Typer(help="Configure device display (theme / orientation / brightne
 
 @app.command("set-orientation")
 def set_orientation(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     degrees: int = typer.Argument(..., help="Rotation: 0, 90, 180, or 270"),
 ) -> None:
     """Set per-device rotation."""
@@ -95,7 +112,7 @@ def set_orientation(
 
 @app.command("set-brightness")
 def set_brightness(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     percent: int = typer.Argument(..., help="Brightness 0–100"),
 ) -> None:
     """Set per-device display brightness."""
@@ -115,7 +132,7 @@ def _parse_hex_color(hex_str: str) -> tuple[int, int, int] | None:
 
 @app.command("color")
 def color(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     hex_color: str = typer.Argument(..., metavar="HEX",
                                     help="Hex color (e.g. ff0000 for red)"),
 ) -> None:
@@ -133,7 +150,6 @@ def color(
         raise typer.Exit(code=2)
     r, g, b = rgb
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(SendColor(key=key, r=r, g=g, b=b))
     typer.echo(result.message)
     if not result.ok:
@@ -142,7 +158,7 @@ def color(
 
 @app.command("set-fit-mode")
 def set_fit_mode(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     mode: str = typer.Argument(
         ..., help="Fit mode: 'width' (letterbox), 'height' (pillarbox), 'stretch'",
     ),
@@ -152,9 +168,37 @@ def set_fit_mode(
     dispatch_echo(SetFitMode(key=key, mode=mode.lower()))
 
 
+@app.command("set-inset")
+def set_inset(
+    key: DeviceKey,
+    module: str = typer.Argument(..., help="The module whose picture goes in the box"),
+    corner: str = typer.Option(
+        InsetCorner.BOTTOM_RIGHT.value,
+        help="Corner: " + ", ".join(c.value for c in InsetCorner)),
+    size: str = typer.Option(
+        InsetSize.MEDIUM.value,
+        help="Size: " + ", ".join(z.value for z in InsetSize)),
+    over_metrics: bool = typer.Option(
+        False, "--over-metrics/--under-metrics",
+        help="Draw the box over the metrics instead of under them"),
+) -> None:
+    """Put a module's picture in a box over the panel's theme."""
+    log.info("cli display set-inset: key=%s module=%s corner=%s size=%s "
+             "over_metrics=%s", key, module, corner, size, over_metrics)
+    dispatch_echo(SetInset(key=key, module=module, corner=corner.lower(),
+                           size=size.lower(), over_metrics=over_metrics))
+
+
+@app.command("clear-inset")
+def clear_inset(key: DeviceKey) -> None:
+    """Take the box away; the theme under it is untouched."""
+    log.info("cli display clear-inset: key=%s", key)
+    dispatch_echo(ClearInset(key=key))
+
+
 @app.command("overlay")
 def overlay(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     state: str = typer.Argument(..., help="'on' or 'off'"),
 ) -> None:
     """Toggle the metric overlay layer."""
@@ -172,7 +216,7 @@ def overlay(
 
 @app.command("apply-mask")
 def apply_mask(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Image file path (png/jpg/jpeg/bmp/webp)",
         exists=True, file_okay=True, dir_okay=False,
@@ -181,7 +225,6 @@ def apply_mask(
     """Override the active theme's mask with a user-supplied image."""
     log.info("cli display apply-mask: key=%s path=%s", key, path)
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(ApplyMask(key=key, path=path))
     typer.echo(result.message)
     if not result.ok:
@@ -190,7 +233,7 @@ def apply_mask(
 
 @app.command("mask-position")
 def mask_position(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     x: int = typer.Argument(..., help="X offset in pixels (≥ 0)"),
     y: int = typer.Argument(..., help="Y offset in pixels (≥ 0)"),
 ) -> None:
@@ -201,7 +244,7 @@ def mask_position(
 
 @app.command("mask-visible")
 def mask_visible(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     state: str = typer.Argument(..., help="'on' or 'off'"),
 ) -> None:
     """Toggle mask visibility."""
@@ -219,7 +262,7 @@ def mask_visible(
 
 @app.command("split-mode")
 def split_mode(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     mode: int = typer.Argument(..., help="0 (off), 1 (style A), 2 (B), 3 (C)"),
 ) -> None:
     """Set the Dynamic Island style (widescreen panels only)."""
@@ -227,9 +270,29 @@ def split_mode(
     dispatch_echo(SetSplitMode(key=key, mode=mode))
 
 
+@app.command("game")
+def game(
+    key: DeviceKey,
+    state: str | None = typer.Argument(
+        None, help="'on' / 'off'; omit to change only the threshold"),
+    threshold: int | None = typer.Option(
+        None, "--threshold", min=0, max=99,
+        help="CPU usage % above which game mode takes the panel (0-99)"),
+) -> None:
+    """Game mode: while CPU usage stays above the threshold for 11 seconds,
+    the panel shows only its overlay, on black, until it falls back."""
+    log.info("cli display game: key=%s state=%s threshold=%s",
+             key, state, threshold)
+    if state is not None and state.lower() not in ("on", "off"):
+        raise typer.BadParameter(f"state must be 'on' or 'off', got {state!r}")
+    dispatch_echo(SetGameMode(
+        key=key, enabled=None if state is None else state.lower() == "on",
+        threshold=threshold))
+
+
 @app.command("load-image")
 def load_image(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Image file (PNG / JPG / JPEG / BMP / WEBP)",
         exists=True, file_okay=True, dir_okay=False,
@@ -245,7 +308,6 @@ def load_image(
     # LoadImage → LoadTheme renders on the wire; attach the device first so a
     # fresh CLI process doesn't fail "not connected".  Idempotent.  (#150)
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(LoadImage(key=key, path=path))
     typer.echo(result.message)
     if not result.ok:
@@ -254,18 +316,18 @@ def load_image(
 
 @app.command("load-video")
 def load_video(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Video file (MP4 / MOV / WEBM / MKV / AVI / ZT)",
         exists=True, file_okay=True, dir_okay=False,
     ),
     start_ms: int = typer.Option(
         0, "--start", "-s", min=0,
-        help="Clip start in milliseconds (default: 0).",
+        help="Cut from here, in milliseconds (default: 0).",
     ),
     end_ms: int = typer.Option(
         None, "--end", "-e", min=1,
-        help="Clip end in milliseconds (default: probe duration, fallback 10s).",
+        help="Cut to here, in milliseconds (default: the file's end).",
     ),
     rotation: int = typer.Option(
         0, "--rotation", "-r",
@@ -274,10 +336,11 @@ def load_video(
 ) -> None:
     """Play a video on the LCD as a single-video theme.
 
-    Transcodes the source to a ``Theme.zt`` matching the device's native
-    resolution (.zt inputs are copied as-is), stages a one-file theme,
-    then dispatches LoadTheme.  Device must be attached so we know the
-    target resolution.
+    The file plays as it is, with the device's fit (``display
+    set-fit-mode``) applied live.  Any of --start / --end / --rotation cuts
+    it instead: that clip is baked into a ``Theme.zt`` at the panel's size
+    and the current fit, as the Windows trimmer does (.zt inputs always go
+    in as they are).  Device must be attached so we know the panel's size.
     """
     log.info(
         "cli display load-video: key=%s path=%s start_ms=%s end_ms=%s "
@@ -295,7 +358,7 @@ def load_video(
 
 @app.command("export-video")
 def export_video(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Video file (MP4 / MOV / WEBM / MKV / AVI)",
         exists=True, file_okay=True, dir_okay=False,
@@ -312,6 +375,17 @@ def export_video(
         0, "--rotation", "-r",
         help="Rotation in degrees: 0 / 90 / 180 / 270.",
     ),
+    fit: FitMode = typer.Option(
+        None, "--fit", "-f",
+        help="Fit the clip to the panel: 'width' / 'height' pin that axis "
+             "and crop the overflow, 'stretch' fills both.  Omit for the "
+             "auto fit -- scale inside the panel, never crop.  A .zt is "
+             "encoded AT canvas size, so this is baked in.",
+    ),
+    fps: int = typer.Option(
+        CUTTER_DEFAULT_FPS, "--fps",
+        help="Frames per second: 15 (default, as the Windows app) or 24.",
+    ),
     wait: bool = typer.Option(
         True, "--wait/--no-wait",
         help="Follow progress until the encode finishes (default), or "
@@ -326,13 +400,13 @@ def export_video(
 
     The encode runs in the background and reports on the event bus, so
     ``--wait`` follows it and ``--no-wait`` returns immediately with the
-    token.  Under ``TRCC_DAEMON=1`` the work happens in the daemon and
-    this terminal is simply watching it, which is why the progress can be
-    followed from a process that is not doing the encoding.
+    token.  The work happens in the shared App and this terminal only
+    watches it, which is why the progress can be followed from a process
+    that is not doing the encoding.
     """
     log.info("cli display export-video: key=%s path=%s start_ms=%s end_ms=%s "
-             "rotation=%s wait=%s", key, path, start_ms, end_ms, rotation,
-             wait)
+             "rotation=%s fps=%s wait=%s", key, path, start_ms, end_ms,
+             rotation, fps, wait)
     app_obj = get_app()
     # Subscribe BEFORE dispatching: a fast encode can finish between the
     # dispatch returning and a later subscribe, and the finished event is
@@ -359,7 +433,7 @@ def export_video(
 
     result = app_obj.dispatch(ExportVideoClip(
         key=key, path=path, start_ms=start_ms, end_ms=end_ms,
-        rotation=rotation,
+        rotation=rotation, fit_mode=fit, fps=fps,
     ))
     if not result.ok:
         typer.echo(result.message, err=True)
@@ -402,14 +476,13 @@ def video_duration(
 
 @app.command("load-theme")
 def load_theme(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(..., help="Theme directory",
                                 exists=True, file_okay=False, dir_okay=True),
 ) -> None:
     """Load a theme: parse, persist, render+send if device is connected."""
     log.info("cli display load-theme: key=%s path=%s", key, path)
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(LoadTheme(key=key, path=path))
     typer.echo(result.message)
     if not result.ok:
@@ -418,7 +491,7 @@ def load_theme(
 
 @app.command("play-video")
 def play_video(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Video path (mp4/mov/webm/mkv/avi/zt)",
         exists=True, file_okay=True, dir_okay=False,
@@ -434,7 +507,6 @@ def play_video(
     """
     log.info("cli display play-video: key=%s path=%s fps=%s", key, path, fps)
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     # PlayVideo persists the background path itself — reaching for
     # app_obj.settings here crashed under TRCC_DAEMON=1, where AppProxy
     # exposes dispatch() only (#249).
@@ -446,62 +518,12 @@ def play_video(
 
 @app.command("stop-video")
 def stop_video(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
 ) -> None:
     """Clear the video playback override (returns to the active theme)."""
     log.info("cli display stop-video: key=%s", key)
     result = get_app().dispatch(StopVideo(key=key))
     typer.echo(result.message)
-
-
-@app.command("slideshow-run")
-def slideshow_run(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
-    themes_dir: Path = typer.Argument(
-        ..., help="Directory containing theme subdirectories",
-        exists=True, file_okay=False, dir_okay=True,
-    ),
-    interval: float = typer.Option(
-        30.0, "--interval", "-i",
-        help="Seconds between theme switches (default: 30.0)",
-    ),
-) -> None:
-    """Foreground slideshow over a directory of themes.
-
-    Different from ``slideshow`` / ``configure-slideshow`` (which persist
-    state).  This is a one-shot loop: blocks until Ctrl-C, swaps to the
-    next theme each tick.  Useful for demos + smoke tests; the persisted
-    flow is what production users want.
-    """
-    log.info(
-        "cli display slideshow-run: key=%s themes_dir=%s interval=%s",
-        key, themes_dir, interval,
-    )
-    import time
-
-    app_obj = get_app()
-    ensure_connected(app_obj, key)   # once, before the slideshow loop
-    themes = sorted(p for p in themes_dir.iterdir() if p.is_dir())
-    if not themes:
-        typer.echo(f"No theme subdirectories under {themes_dir}", err=True)
-        raise typer.Exit(code=1)
-
-    interval_s = max(1.0, interval)
-    typer.echo(f"Slideshow on {key}: {len(themes)} themes, "
-               f"{interval_s:.1f}s between switches (Ctrl-C to stop)…")
-    idx = 0
-    try:
-        while True:
-            theme_path = themes[idx]
-            result = app_obj.dispatch(LoadTheme(key=key, path=theme_path))
-            if result.ok:
-                typer.echo(f"  → {theme_path.name}")
-            else:
-                typer.echo(f"  ! {theme_path.name}: {result.message}", err=True)
-            idx = (idx + 1) % len(themes)
-            time.sleep(interval_s)
-    except KeyboardInterrupt:
-        typer.echo("\nSlideshow stopped.")
 
 
 @app.command("boot-anim")
@@ -542,7 +564,6 @@ def boot_anim(
     typer.echo(f"Uploading {len(frame_paths)} boot-animation frames to {key} "
                f"({delay_ds * 0.1:.1f}s each)…")
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(UploadBootAnimation(
         key=key, frame_paths=frame_paths, delays_ds=delays,
     ))
@@ -553,7 +574,7 @@ def boot_anim(
 
 @app.command("play")
 def play(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     interval: float = typer.Option(
         None, "--interval", "-i",
         help="Tick interval in seconds (default: AppSettings.refresh_interval_s)",
@@ -570,14 +591,22 @@ def play(
     import time
 
     app_obj = get_app()
-    ensure_connected(app_obj, key)   # once, before the loop (not per tick)
     # Self-prime: a fresh CLI process holds no in-memory theme, so RenderAndSend
-    # would fail "No active theme".  Restore the device's persisted display
-    # state (theme + background) the way the GUI does on connect.  (#150)
+    # would fail "No active theme".  The restore also connects the device
+    # (USES_DEVICE) and fails with the reason when it cannot.  (#150)
+    # Unconditional on purpose, unlike keepalive: "play" asks for the SAVED
+    # display, so it replaces a push; keepalive keeps whatever is showing.
     restore = app_obj.dispatch(RestoreDeviceState(key=key))
     if not restore.ok:
         typer.echo(restore.message, err=True)
         raise typer.Exit(code=1)
+    if daemon_owns_the_panels(app_obj):
+        # The daemon runs the session loops: its VideoLoop paces video and its
+        # MetricsLoop refreshes the rest.  Ticking here as well would advance
+        # every video frame twice (#249).
+        log.info("cli display play: %s is driven by the daemon — not ticking", key)
+        typer.echo(f"The daemon is playing {key} — it keeps the panel updated.")
+        return
     if interval is not None:
         tick_s = interval
     else:
@@ -598,10 +627,15 @@ def play(
             # dispatch() only (#249).  The Result carries the cursor and the
             # per-frame interval, so the loop paces itself off the video when
             # one is playing and off the metrics interval otherwise.
-            result = app_obj.dispatch(TickDisplay(key=key))
+            try:
+                result = app_obj.dispatch(TickDisplay(key=key))
+            except TrccError as e:
+                recover_or_exit(app_obj, key, str(e))
+                continue
             if not result.ok:
-                typer.echo(f"  tick failed: {result.message}", err=True)
-                raise typer.Exit(code=1)
+                # A lost panel is reconnected, not the end of the command (#270).
+                recover_or_exit(app_obj, key, result.message)
+                continue
             if result.frame_count is not None:
                 typer.echo(
                     f"  sent {result.bytes_sent} bytes (theme={result.theme_name!r}"
@@ -653,26 +687,16 @@ def seek_video(
 
 @app.command("video-status")
 def video_status(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
 ) -> None:
     """Report what the device's video playback is doing (read-only).
 
     Answers "is a video loaded, where is it, how fast" without rendering a
     frame — the query half of the video surface, alongside ``play-video`` /
-    ``stop-video`` / ``pause-video`` / ``seek-video`` / ``loop-video``.
+    ``stop-video`` / ``pause-video`` / ``seek-video``.
     """
     log.info("cli display video-status: key=%s", key)
     dispatch_echo(VideoStatus(key=key))
-
-
-@app.command("loop-video")
-def loop_video(
-    key: str = typer.Argument(..., help="Device key"),
-    state: str = typer.Argument(..., help="'on' (loop) or 'off' (single-pass)"),
-) -> None:
-    """Toggle whether video wraps at the end or sticks at the last frame."""
-    log.info("cli display loop-video: key=%s state=%s", key, state)
-    dispatch_echo(LoopVideo(key=key, loop=parse_on_off(state)))
 
 
 @app.command("upload-mask")
@@ -722,24 +746,60 @@ def list_masks(
         typer.echo(f"  {entry.name:30} {entry.path}")
 
 
+@app.command("overlay-list")
+def overlay_list(
+    key: DeviceKey,
+) -> None:
+    """Show what is currently drawn on the device's screen.
+
+    The read half of overlay.  ``overlay-update`` / ``overlay-delete`` /
+    ``overlay-flash`` all take an element id, and until this existed the only
+    source of one was the line ``overlay-add`` printed when you created it —
+    so the ids were unrecoverable the moment the terminal scrolled.
+    """
+    log.info("cli display overlay-list: key=%s", key)
+    result = get_app().dispatch(ResolveOverlay(key=key))
+    typer.echo(
+        f"{len(result.elements)} element(s) from the {result.source or 'theme'} "
+        f"layer, overlay {'on' if result.enabled else 'OFF'}"
+        + (f" — {result.theme_name}" if result.theme_name else ""),
+    )
+    for element in result.elements:
+        payload = (
+            repr(element.text) if element.type == "text"
+            else element.metric or element.source
+        )
+        typer.echo(
+            f"  {element.id:14} {element.type:6} "
+            f"({element.x:>4},{element.y:>4})  {payload}  "
+            f"size={element.size} {element.color}",
+        )
+
+
 @app.command("overlay-add")
 def overlay_add(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     type_: str = typer.Argument(
-        ..., metavar="TYPE", help="'text' / 'metric' / 'clock'",
+        ..., metavar="TYPE",
+        help=" / ".join(repr(t) for t in get_args(OverlayElementType)),
     ),
     x: int = typer.Option(0, "--x", help="X position"),
     y: int = typer.Option(0, "--y", help="Y position"),
     text: str = typer.Option("", "--text", help="Text content (type=text)"),
     metric: str = typer.Option("", "--metric", help="Metric id (type=metric)"),
     fmt: str = typer.Option(
-        "{value}", "--format", help="Metric format string",
+        OVERLAY_DEFAULT_FORMAT, "--format", help="Metric format string",
     ),
     source: str = typer.Option(
-        "time", "--source", help="Clock source: time / weekday / date",
+        OVERLAY_DEFAULT_CLOCK_SOURCE, "--source",
+        help="Clock source: time / weekday / date",
     ),
-    color: str = typer.Option("#ffffff", "--color"),
-    size: int = typer.Option(16, "--size"),
+    color: str = typer.Option(OVERLAY_DEFAULT_COLOR, "--color"),
+    size: int = typer.Option(OVERLAY_DEFAULT_SIZE, "--size"),
+    font: str = typer.Option(
+        "", "--font",
+        help="Font family, e.g. 'Microsoft YaHei' (list them with `trcc system list-fonts`); empty keeps the theme default",
+    ),
     bold: bool = typer.Option(False, "--bold"),
     italic: bool = typer.Option(False, "--italic"),
     show_unit: bool = typer.Option(
@@ -747,6 +807,10 @@ def overlay_add(
         help="Draw the metric's unit (°C/%/MHz/RPM) after the number, or the "
              "bare number when the unit is baked into the theme art",
     ),
+    ref: str = typer.Option(
+        "", "--ref", help="What a module draws (type=module): <folder>/<id>"),
+    width: int = typer.Option(0, "--width", help="The module picture's width (type=module)"),
+    height: int = typer.Option(0, "--height", help="Its height (type=module)"),
     element_id: str = typer.Option(
         "", "--id", help="Explicit element id (default: auto-generated UUID)",
     ),
@@ -754,14 +818,38 @@ def overlay_add(
     """Add a user-edited overlay element to a device."""
     log.info(
         "cli display overlay-add: key=%s type=%s x=%s y=%s metric=%s "
-        "show_unit=%s element_id=%s",
-        key, type_, x, y, metric, show_unit, element_id,
+        "show_unit=%s ref=%s %sx%s element_id=%s",
+        key, type_, x, y, metric, show_unit, ref, width, height, element_id,
     )
     result = get_app().dispatch(AddOverlayElement(
         key=key, type=type_, x=x, y=y, text=text, metric=metric,
-        format=fmt, source=source, color=color, size=size,
-        bold=bold, italic=italic, show_unit=show_unit, element_id=element_id,
+        format=fmt, source=source, color=color, size=size, font=font,
+        bold=bold, italic=italic, show_unit=show_unit, ref=ref, width=width,
+        height=height, element_id=element_id,
     ))
+    typer.echo(result.message)
+    if result.ok and result.element is not None:
+        typer.echo(f"  id: {result.element.id}")
+    if not result.ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("place-module")
+def place_module(
+    key: DeviceKey,
+    module: str = typer.Argument(
+        "", help="The module whose picture the layout gets (default: the one "
+                 "drawing on the panel now)"),
+    x: int = typer.Option(0, "--x", help="Left edge"),
+    y: int = typer.Option(0, "--y", help="Top edge"),
+    width: int = typer.Option(0, "--width", help="Width (0: the rest of the panel from x, y)"),
+    height: int = typer.Option(0, "--height", help="Height (0: the rest of the panel from x, y)"),
+) -> None:
+    """Put what a module draws on the panel now in a rectangle of its layout."""
+    log.info("cli display place-module: key=%s module=%s at %s,%s %sx%s",
+             key, module, x, y, width, height)
+    result = get_app().dispatch(PlaceModule(key=key, module=module, x=x, y=y,
+                                            width=width, height=height))
     typer.echo(result.message)
     if result.ok and result.element is not None:
         typer.echo(f"  id: {result.element.id}")
@@ -777,6 +865,10 @@ def overlay_update(
     y: int | None = typer.Option(None, "--y"),
     color: str | None = typer.Option(None, "--color"),
     size: int | None = typer.Option(None, "--size"),
+    font: str | None = typer.Option(
+        None, "--font",
+        help="Font family, e.g. 'Microsoft YaHei' (list them with `trcc system list-fonts`); omit to leave the typeface alone",
+    ),
     text: str | None = typer.Option(None, "--text"),
     metric: str | None = typer.Option(None, "--metric"),
     fmt: str | None = typer.Option(None, "--format"),
@@ -788,17 +880,21 @@ def overlay_update(
         help="Draw the metric's unit (°C/%/MHz/RPM) after the number, or the "
              "bare number when the unit is baked into the theme art",
     ),
+    ref: str | None = typer.Option(None, "--ref"),
+    width: int | None = typer.Option(None, "--width"),
+    height: int | None = typer.Option(None, "--height"),
 ) -> None:
     """Mutate fields on an existing user-edited overlay element."""
     log.info(
-        "cli display overlay-update: key=%s element_id=%s show_unit=%s",
-        key, element_id, show_unit,
+        "cli display overlay-update: key=%s element_id=%s show_unit=%s ref=%s "
+        "%sx%s", key, element_id, show_unit, ref, width, height,
     )
     result = get_app().dispatch(UpdateOverlayElement(
         key=key, element_id=element_id,
-        x=x, y=y, color=color, size=size, text=text,
+        x=x, y=y, color=color, size=size, font=font, text=text,
         metric=metric, format=fmt, source=source,
-        bold=bold, italic=italic, show_unit=show_unit,
+        bold=bold, italic=italic, show_unit=show_unit, ref=ref, width=width,
+        height=height,
     ))
     typer.echo(result.message)
     if not result.ok:
@@ -822,31 +918,9 @@ def overlay_delete(
         raise typer.Exit(code=1)
 
 
-@app.command("overlay-flash")
-def overlay_flash(
-    key: str = typer.Argument(...),
-    element_id: str = typer.Argument(...),
-    duration_ms: int = typer.Option(
-        1500, "--duration", "-d", min=100, max=10000,
-        help="Flash duration in milliseconds",
-    ),
-) -> None:
-    """Briefly highlight an overlay element in the GUI."""
-    log.info(
-        "cli display overlay-flash: key=%s element_id=%s duration_ms=%s",
-        key, element_id, duration_ms,
-    )
-    result = get_app().dispatch(FlashOverlayElement(
-        key=key, element_id=element_id, duration_ms=duration_ms,
-    ))
-    typer.echo(result.message)
-    if not result.ok:
-        raise typer.Exit(code=1)
-
-
 @app.command("slideshow")
 def slideshow(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     state: str = typer.Argument(..., help="'on' / 'off'"),
 ) -> None:
     """Toggle the per-device slideshow on/off."""
@@ -863,7 +937,7 @@ def slideshow(
 
 @app.command("background")
 def background(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Image or video file to use as the background",
         exists=True, file_okay=True, dir_okay=False,
@@ -876,41 +950,12 @@ def background(
     survives a theme change until cleared.
     """
     log.info("cli display background: key=%s path=%s", key, path)
-    app_obj = get_app()
-    ensure_connected(app_obj, key)
     dispatch_echo(SetBackground(key=key, path=path))
-
-
-@app.command("slideshow-drive")
-def slideshow_drive(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
-    stop: bool = typer.Option(
-        False, "--stop", help="Stop driving instead of starting",
-    ),
-) -> None:
-    """Actually rotate the configured slideshow, until stopped.
-
-    ``slideshow on`` and ``configure-slideshow`` only PERSIST the slideshow.
-    Nothing advanced it outside the gui — the gui runs its own timer, so a
-    slideshow set up here was saved, reported back correctly, and never
-    switched a theme.  This registers the driver that rotates it.
-
-    Unlike ``slideshow-run`` (a foreground demo loop over a directory), this
-    uses the persisted config and returns immediately; the rotation continues
-    in the background for as long as the app or daemon is alive.
-    """
-    log.info("cli display slideshow-drive: key=%s stop=%s", key, stop)
-    app_obj = get_app()
-    if stop:
-        dispatch_echo(StopSlideshowDriver(key=key))
-        return
-    ensure_connected(app_obj, key)
-    dispatch_echo(StartSlideshowDriver(key=key))
 
 
 @app.command("configure-slideshow")
 def configure_slideshow(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     themes: list[str] = typer.Argument(
         ..., help="Theme names (directories under user_content_dir) — order matters",
     ),
@@ -936,7 +981,7 @@ def configure_slideshow(
 
 @app.command("keepalive")
 def keepalive(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     interval: float = typer.Option(
         0.150, "--interval", "-i", min=0.05,
         help=("Seconds between resends.  Bulk/LY firmware reverts to "
@@ -974,13 +1019,8 @@ def keepalive(
             f"(metric refresh every {metric_interval:.1f}s, Ctrl-C to stop)…"
         )
     app_obj = get_app()
-    ensure_connected(app_obj, key)
-    # Self-prime persisted display state so a rendered frame exists to resend
-    # — closes the "No cached frame — render at least once first" gap.  (#150)
-    restore = app_obj.dispatch(RestoreDeviceState(key=key))
-    if not restore.ok:
-        typer.echo(restore.message, err=True)
-        raise typer.Exit(code=1)
+    # One Command, like the API: KeepAliveLoop shows the saved display itself
+    # when there is nothing to resend, and keeps a push when there is (#267).
     result = app_obj.dispatch(KeepAliveLoop(
         key=key, count=count,
         interval_s=interval, metric_interval_s=metric_interval,
@@ -992,7 +1032,7 @@ def keepalive(
 
 @app.command("background-mode")
 def background_mode(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     mode: str = typer.Argument(
         ..., help="'theme' / 'color' / 'transparent'",
     ),
@@ -1004,7 +1044,7 @@ def background_mode(
 
 @app.command("overlay-background")
 def overlay_background(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     hex_color: str = typer.Argument(
         ..., metavar="HEX", help="Hex color (e.g. 000000 for black)",
     ),
@@ -1020,11 +1060,11 @@ def overlay_background(
 
 @app.command("restore-theme")
 def restore_theme(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
 ) -> None:
-    """Reload the device's persisted theme — convenience after restart."""
+    """Restore the device's saved display (theme + background; Theme1 if none)."""
     log.info("cli display restore-theme: key=%s", key)
-    dispatch_echo(RestoreLastTheme(key=key))
+    dispatch_echo(RestoreDeviceState(key=key))
 
 
 @app.command("resume")
@@ -1049,30 +1089,29 @@ def resume(
     import time
 
     app_obj = get_app()
-    products: list = []
+    keys: list[str] = []
     for attempt in range(1, retries + 1):
         result = app_obj.dispatch(DiscoverDevices())
         if result.ok and result.products:
-            products = result.products
+            keys = [key for key, _ in result.units()]
             break
         typer.echo(
             f"Waiting for device... ({attempt}/{retries})", err=True,
         )
         time.sleep(2)
 
-    if not products:
+    if not keys:
         typer.echo("No compatible TRCC device detected.", err=True)
         raise typer.Exit(code=1)
 
     sent = 0
-    for product in products:
-        key = f"{product.vid:04x}:{product.pid:04x}"
+    for key in keys:
         connect_result = app_obj.dispatch(ConnectDevice(key=key))
         if not connect_result.ok:
             typer.echo(f"  [{key}] connect failed: {connect_result.message}",
                        err=True)
             continue
-        theme_result = app_obj.dispatch(RestoreLastTheme(key=key))
+        theme_result = app_obj.dispatch(RestoreDeviceState(key=key))
         if not theme_result.ok:
             typer.echo(f"  [{key}] {theme_result.message}", err=True)
             continue
@@ -1090,7 +1129,7 @@ def resume(
 
 @app.command("test")
 def test(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     seconds: float = typer.Option(
         1.0, "--seconds", "-s", min=0.1,
         help="Hold each color for this many seconds.",
@@ -1106,7 +1145,6 @@ def test(
     import time
 
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     sequence = (
         ("red",   (0xFF, 0x00, 0x00)),
         ("green", (0x00, 0xFF, 0x00)),
@@ -1125,17 +1163,18 @@ def test(
 
 @app.command("sleep")
 def sleep(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
 ) -> None:
-    """Blank the panel so it goes dark (the shutdown / turn-off action).
+    """Blank the panel until ``trcc display restore-theme`` turns it back on.
 
     Sends a solid-black frame (LCD) or an all-off payload (LED) — the same
     Command the GUI + daemon fire at PC shutdown so the screen doesn't hold
-    its last image lit.  Idempotent; auto-connects in a fresh process.
+    its last image lit.  The black frame holds the panel, so brightness alone
+    does not wake it; ``restore-theme`` does, and on an LED device any LED
+    setting does (#334).  Idempotent; auto-connects in a fresh process.
     """
     log.info("cli display sleep: key=%s", key)
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(SleepDevice(key=key))
     typer.echo(result.message)
     if not result.ok:
@@ -1144,7 +1183,7 @@ def sleep(
 
 @app.command("test-lcd")
 def test_lcd(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     cols: int = typer.Option(
         60, "--cols", "-c", min=10, max=200,
         help="Width of the ANSI preview in terminal cells.",
@@ -1172,7 +1211,7 @@ def test_lcd(
 
 @app.command("send-image")
 def send_image(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     path: Path = typer.Argument(
         ..., help="Image file (PNG/JPG/BMP/WEBP)",
         exists=True, file_okay=True, dir_okay=False,
@@ -1187,7 +1226,6 @@ def send_image(
     """
     log.info("cli display send-image: key=%s path=%s", key, path)
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(SendImage(key=key, path=path))
     typer.echo(result.message)
     if not result.ok:
@@ -1232,11 +1270,12 @@ def overlay_render(
 
 @app.command("screencast")
 def screencast(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
-    x: int = typer.Argument(..., help="Top-left X coordinate of capture region (px)"),
-    y: int = typer.Argument(..., help="Top-left Y coordinate of capture region (px)"),
-    w: int = typer.Argument(..., min=1, help="Capture region width (px)"),
-    h: int = typer.Argument(..., min=1, help="Capture region height (px)"),
+    key: DeviceKey,
+    x: int = typer.Argument(0, min=0, help="Top-left X of the capture region (px)"),
+    y: int = typer.Argument(0, min=0, help="Top-left Y of the capture region (px)"),
+    w: int = typer.Argument(
+        0, min=0, help="Capture region width (px); 0 0 0 0 casts the stored region"),
+    h: int = typer.Argument(0, min=0, help="Capture region height (px)"),
     audio: bool = typer.Option(
         False, "--audio/--no-audio",
         help="Pipe system audio alongside the video feed (Linux: PipeWire)",
@@ -1244,18 +1283,17 @@ def screencast(
 ) -> None:
     """Stream a screen region to the LCD until interrupted.
 
-    Wraps :class:`StartScreencast` — the GUI ``ScreencastHandler``
-    subscriber drives the per-frame Qt capture timer.  Ctrl-C calls
-    :class:`StopScreencast` for clean teardown.
+    Wraps :class:`StartScreencast`, which starts capturing.  Ctrl-C calls
+    :class:`StopScreencast` for clean teardown.  Without a region it casts the
+    device's stored one (``screencast-region``, or the loaded theme's); a given
+    region is stored as the device's.
     """
     log.info(
         "cli display screencast: key=%s x=%s y=%s w=%s h=%s audio=%s",
         key, x, y, w, h, audio,
     )
-    import signal
 
     app_obj = get_app()
-    ensure_connected(app_obj, key)
     result = app_obj.dispatch(StartScreencast(
         key=key, x=x, y=y, w=w, h=h, audio=audio,
     ))
@@ -1263,38 +1301,53 @@ def screencast(
     if not result.ok:
         raise typer.Exit(code=1)
 
-    # ``StartScreencast`` only publishes ``ScreencastStarted``; the GUI's
-    # handler is what subscribes and runs a timer.  Without a driver this
-    # command printed "Capturing on …" and then captured NOTHING for as long
-    # as you left it running.
-    drive = app_obj.dispatch(StartScreencastDriver(key=key))
-    if not drive.ok:
-        typer.echo(drive.message)
-        app_obj.dispatch(StopScreencast(key=key))
-        raise typer.Exit(code=1)
-
     typer.echo(f"Capturing on {key} — Ctrl-C to stop.")
-    stopped = {"flag": False}
+    # Another UI may stop this cast; the CLI follows it, as every UI does,
+    # instead of waiting for a Ctrl-C that has nothing left to stop.
+    import threading
 
-    def _handle(*_args: object) -> None:
-        log.debug("_handle")
-        stopped["flag"] = True
+    from ...core.events import ScreencastStopped
 
-    signal.signal(signal.SIGINT, _handle)
-    signal.signal(signal.SIGTERM, _handle)
-    while not stopped["flag"]:
-        signal.pause()
+    ended = threading.Event()
 
-    app_obj.dispatch(StopScreencastDriver(key=key))
+    def _on_stopped(event: ScreencastStopped) -> None:
+        if event.key == key:
+            log.info("cli display screencast: %s stopped elsewhere", key)
+            ended.set()
+
+    app_obj.events.subscribe(ScreencastStopped, _on_stopped)
+    if wait_until_interrupted(ended):
+        typer.echo(f"Screencast on {key} was stopped elsewhere.")
+        return
+
     stop_result = app_obj.dispatch(StopScreencast(key=key))
     typer.echo(stop_result.message)
     if not stop_result.ok:
         raise typer.Exit(code=1)
 
 
+@app.command("screencast-region")
+def screencast_region(
+    key: DeviceKey,
+    x: int = typer.Argument(..., min=0, max=9999, help="Top-left X on screen (px)"),
+    y: int = typer.Argument(..., min=0, max=9999, help="Top-left Y on screen (px)"),
+    w: int = typer.Argument(..., min=0, max=9999, help="Region width (px)"),
+    h: int = typer.Argument(..., min=0, max=9999, help="Region height (px)"),
+    hide_border: bool | None = typer.Option(
+        None, "--hide-border/--show-border",
+        help="Hide the on-screen border around the region (default: unchanged)",
+    ),
+) -> None:
+    """Set the device's screen-cast region; a running cast follows it."""
+    log.info("cli display screencast-region: key=%s (%d,%d %dx%d) hide_border=%s",
+             key, x, y, w, h, hide_border)
+    dispatch_echo(SetScreencastRegion(
+        key=key, x=x, y=y, w=w, h=h, hide_border=hide_border))
+
+
 @app.command("stop-screencast")
 def stop_screencast(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
 ) -> None:
     """Stop an active screencast started by another process (daemon/API)."""
     log.info("cli display stop-screencast: key=%s", key)
@@ -1303,7 +1356,7 @@ def stop_screencast(
 
 @app.command("media-player")
 def media_player(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     uri: str = typer.Argument(
         "", help="Source: a local file path, or a web URL/stream. '' clears.",
     ),
@@ -1311,13 +1364,11 @@ def media_player(
     """Set the media-player source — a local file or a web URL/stream.
 
     Wraps :class:`SetMediaPlayer`: a local file plays through the video
-    pipeline; a web URL is referenced (persisted so ``theme save`` captures it).
+    pipeline; a web URL (http, https, rtsp) plays as a live stream.
     An empty URI clears the source.
     """
     log.info("cli display media-player: key=%s uri=%s", key, uri)
     app_obj = get_app()
-    if uri:
-        ensure_connected(app_obj, key)
     result = app_obj.dispatch(SetMediaPlayer(key=key, uri=uri))
     typer.echo(result.message)
     if not result.ok:
@@ -1326,7 +1377,7 @@ def media_player(
 
 @app.command("snapshot")
 def snapshot(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
     json_output: bool = typer.Option(
         False, "--json", help="Emit JSON instead of human text.",
     ),
@@ -1349,6 +1400,9 @@ def snapshot(
     typer.echo(f"  mask_position    {result.mask_position}")
     typer.echo(f"  fit_mode         {result.fit_mode}")
     typer.echo(f"  split_mode       {result.split_mode}")
+    typer.echo(f"  game_mode        {describe_game_mode(result.game_enabled, result.game_threshold)}")
     typer.echo(f"  time_format      {result.time_format}")
     typer.echo(f"  date_format      {result.date_format}")
     typer.echo(f"  temp_unit        {result.temp_unit}")
+    typer.echo(f"  background_mode  {result.background_mode}")
+    typer.echo(f"  showing          {describe_source(result.display_source, result.background_mode, result.media_player_uri, result.module_title)}")

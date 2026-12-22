@@ -11,8 +11,30 @@ permissions:
 
 jobs:
   build-macos:
-    name: Build macOS app
-    runs-on: macos-latest
+    name: Build macOS app (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 30
+    # One DMG per architecture (#219).  Not universal2: 7zz, ffmpeg and
+    # ffprobe come as one build per architecture and libusb from the runner's
+    # Homebrew -- a universal2 PyInstaller app would still carry one
+    # architecture's tools.  macos-15-intel is the LAST x86_64 image GitHub
+    # offers; it is retired in August 2027, and the Intel leg with it.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-15, not macos-latest: Homebrew's bottles record the build
+          # machine's macOS, and on macos-latest (26) libusb, ffmpeg and
+          # libjpeg-turbo all declared 26.0 -- the floor gate below fails that.
+          - runner: macos-15
+            arch: arm64
+            suffix: ""
+          - runner: macos-15-intel
+            arch: x86_64
+            suffix: "-intel"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -24,19 +46,107 @@ jobs:
           cache: 'pip'
 
       - name: Install system dependencies
+        # Homebrew only for create-dmg (a shell script) and libusb.  The tools
+        # the app SHIPS come from their makers (next step): Homebrew moved
+        # Intel macOS to Tier 3 in September 2026 -- no new bottles -- and
+        # 9.12.8's Intel leg spent its whole 30 minutes compiling ffmpeg's
+        # dependencies.  libusb is on the runner image; installing it only
+        # when missing keeps an upgrade from compiling it on Intel.
         run: |
-          brew install libusb create-dmg p7zip ffmpeg
+          brew install create-dmg
+          brew list libusb > /dev/null 2>&1 || brew install libusb
+
+      - name: Fetch the bundled tools from their makers
+        # Each pinned by URL and SHA-256, so a file that changes fails here.
+        # Measured 2026-12-16 on these very files: the architecture asked
+        # for, oldest macOS 12.0 or older, system libraries only, and every
+        # arm64 binary signed -- copied as they are, so the signatures hold.
+        # 7-Zip 26.06 (7-zip.org), static ffmpeg + ffprobe 9.1 by Martin
+        # Riedl (ffmpeg.martin-riedl.de), libjpeg-turbo 3.2.1 (universal).
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/tools"; mkdir -p "$tools"; cd "$tools"
+          fetch() { curl -fsSL -o "$2" "$1"; echo "$3  $2" | shasum -a 256 -c -; }
+          riedl=https://ffmpeg.martin-riedl.de/download/macos
+          case "${{ matrix.arch }}" in
+            arm64)
+              fetch https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz 7z.tar.xz \
+                b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd
+              fetch "$riedl/arm64/1795207104_9.1/ffmpeg.zip" ffmpeg.zip \
+                1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1
+              fetch "$riedl/arm64/1795207104_9.1/ffprobe.zip" ffprobe.zip \
+                6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd ;;
+            x86_64)
+              fetch https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac-x64.tar.xz 7z.tar.xz \
+                3af68b124052da7fc2a246c96b0bea6a68bfee389baa788f4cead1a133445586
+              fetch "$riedl/amd64/1795212433_9.1/ffmpeg.zip" ffmpeg.zip \
+                35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e
+              fetch "$riedl/amd64/1795212433_9.1/ffprobe.zip" ffprobe.zip \
+                41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad ;;
+          esac
+          fetch https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.dmg ljt.dmg \
+            10cf9233f771089166da8f0d6cd014294ebae93e1212ef033fbc548dc622ce74
+          mkdir 7z && tar -xJf 7z.tar.xz -C 7z
+          unzip -oq ffmpeg.zip && unzip -oq ffprobe.zip
+          mkdir ljt-mnt
+          hdiutil attach -nobrowse -readonly -mountpoint ljt-mnt ljt.dmg
+          pkg="$(find ljt-mnt -maxdepth 2 -name '*.pkg' | head -1)"
+          pkgutil --expand-full "$pkg" ljt
+          hdiutil detach ljt-mnt
+          dylib="$(find ljt -name 'libturbojpeg.0.*.dylib' -type f | head -1)"
+          licence="$(find ljt -path '*libjpeg-turbo/LICENSE.md' -type f | head -1)"
+          for f in 7z/7zz 7z/License.txt ffmpeg ffprobe "$dylib" "$licence"; do
+            [ -n "$f" ] && [ -f "$f" ] || { echo "::error::fetched tools: missing ${f:-a libjpeg-turbo file}"; exit 1; }
+          done
+          echo "TOOLS=$tools" >> "$GITHUB_ENV"
+          echo "TURBOJPEG_DYLIB=$tools/$dylib" >> "$GITHUB_ENV"
+          echo "TURBOJPEG_LICENCE=$tools/$licence" >> "$GITHUB_ENV"
+
+      - name: Build OpenSSL for cryptography (Intel)
+        # cryptography ships no Intel Mac wheel since 49.0.0, so pip builds it
+        # here.  OpenSSL is built once from openssl.org's release (3.5 LTS),
+        # static and without its tests; OPENSSL_STATIC=1 below links it in.
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o openssl.tar.gz \
+            https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          echo "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  openssl.tar.gz" | shasum -a 256 -c -
+          tar -xzf openssl.tar.gz
+          cd openssl-3.5.10
+          start=$SECONDS
+          ./Configure darwin64-x86_64-cc no-shared no-tests --prefix="$RUNNER_TEMP/openssl" --libdir=lib > /dev/null
+          make -j"$(sysctl -n hw.ncpu)" > /dev/null
+          make install_sw > /dev/null
+          echo "OpenSSL 3.5.10 built in $((SECONDS - start)) s"
+          echo "OPENSSL_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
 
       - name: Install Python dependencies
+        # cryptography ships no Intel Mac wheel since 49.0.0, so on x86_64 pip
+        # builds it from source, against the OpenSSL built above (OPENSSL_DIR).
+        # Linked dynamically, its libssl.3.dylib was bundled beside Python's own older
+        # libssl.3.dylib under the same name: the app died at startup on
+        # "Symbol not found: _SSL_get0_group_name".  OPENSSL_STATIC=1 links
+        # OpenSSL into the extension, as cryptography's own wheels are built
+        # (cryptography.io, "Building cryptography on macOS").  A wheel
+        # install -- arm64 -- never reads it.
+        env:
+          OPENSSL_STATIC: "1"
         run: |
           python -m pip install --upgrade pip
           pip install pyinstaller
-          pip install ".[nvidia,hid]"
+          # PySide6 below 6.12: 6.12's binding libraries declare macOS 26.0
+          # (its wheel tag says 14.0), 6.11.2's declare 15.0 and its Qt 13.0
+          # -- read from the wheels 2026-12-03.  pyproject already holds 6.11.2
+          # clean (Python 3.10/3.11 get it).  The floor gate below enforces it.
+          pip install ".[nvidia,hid]" "PySide6<6.12"
 
       - name: Extract version
         id: version
         run: |
           ver="${GITHUB_REF_NAME#v}"
+          ver="${ver//\//-}"   # a branch run: no folder in the DMG's name
           echo "VERSION=$ver" >> "$GITHUB_OUTPUT"
 
       - name: Generate macOS icon
@@ -52,6 +162,9 @@ jobs:
           done
           iconutil -c icns "$ICONSET" -o src/trcc/assets/icons/app.icns
 
+      # libturbojpeg rides in Contents/Frameworks (sys._MEIPASS), where the
+      # app looks for it: JPEG panel frames at full colour (#336; Qt's own
+      # writer drops to 4:2:0 below quality 91).  Its licence ships with it.
       - name: Build app with PyInstaller
         run: |
           pyinstaller \
@@ -61,12 +174,29 @@ jobs:
             --icon src/trcc/assets/icons/app.icns \
             --add-data "src/trcc/assets:trcc/assets" \
             --add-data "src/trcc/ui/gui/assets:trcc/ui/gui/assets" \
+            --add-data "src/trcc/modules/rgb:trcc/modules/rgb" \
+            --add-binary "$TURBOJPEG_DYLIB:." \
+            --add-data "$TURBOJPEG_LICENCE:licenses/libjpeg-turbo" \
+            --add-data "$TOOLS/7z/License.txt:licenses/7-zip" \
+            --exclude-module trcc.modules.visualizer \
             --hidden-import PySide6.QtSvg \
             --hidden-import pynvml \
+            --collect-all catap \
             --collect-submodules trcc \
             --osx-bundle-identifier com.thermalright.trcc \
             --noconfirm \
             src/trcc/__main__.py
+
+      - name: Say why TRCC asks to hear the Mac
+        run: |
+          # The audio visuals record what the Mac plays (a Core Audio tap).
+          # macOS shows this text in the "System Audio Recording" prompt;
+          # without it the tap records silence.
+          plutil -insert NSAudioCaptureUsageDescription -string \
+            "TRCC draws what your Mac is playing on your cooler's screen." \
+            dist/TRCC.app/Contents/Info.plist
+          plutil -extract NSAudioCaptureUsageDescription raw \
+            dist/TRCC.app/Contents/Info.plist
 
       - name: Log PyInstaller output
         run: |
@@ -81,10 +211,27 @@ jobs:
 
       - name: Bundle dependencies
         run: |
-          # Bundle 7z for theme extraction (p7zip is LGPL, redistributable)
-          cp "$(which 7z)" dist/TRCC.app/Contents/MacOS/7z
-          # Bundle ffmpeg for video playback (LGPL, like C# app)
-          cp "$(which ffmpeg)" dist/TRCC.app/Contents/MacOS/ffmpeg
+          # The fetched tools, copied as they are: static, linking only the
+          # system, and signed by their makers, so nothing is rewritten or
+          # re-signed.  The app puts this folder first on PATH when frozen
+          # (the toolchain tries 7z, 7zz, 7za, 7zr).  ffprobe reads a video's
+          # size and length; without it a video file loaded as a theme was
+          # refused as "will not play" (since 9.12.3).
+          for bin in 7z/7zz ffmpeg ffprobe; do
+            cp "$TOOLS/$bin" dist/TRCC.app/Contents/MacOS/
+          done
+          # Only OUR libturbojpeg ships.  PyInstaller also bundles what
+          # find_library("turbojpeg") answers on the build machine: on Intel,
+          # the runner image's Homebrew 3.2.0 (measured 2026-12-16; in 9.12.7
+          # too).  Never loaded -- ours sorts first -- but a file from Homebrew
+          # all the same.  Removed with its Resources/ link; checked below.
+          ours="$(basename "$TURBOJPEG_DYLIB")"
+          for f in dist/TRCC.app/Contents/{Frameworks,Resources}/libturbojpeg*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            [ "$(basename "$f")" = "$ours" ] && continue
+            echo "removing a stray libturbojpeg: $f"
+            rm -f "$f"
+          done
           # NOTE: no CLI symlink — macOS APFS is case-insensitive,
           # ln -sf TRCC .../trcc would DELETE the TRCC executable
 
@@ -102,8 +249,7 @@ jobs:
           echo "Python: $(python3 --version)"
           echo "PyInstaller: $(python3 -c 'import PyInstaller; print(PyInstaller.__version__)')"
           echo "PySide6: $(python3 -c 'import PySide6; print(PySide6.__version__)')"
-          echo "7z: $(which 7z || echo 'not found')"
-          echo "ffmpeg: $(which ffmpeg || echo 'not found')"
+          echo "Bundled tools: $(ls "$TOOLS")"
           echo "libusb: $(brew --prefix libusb)/lib/libusb-1.0.dylib"
 
       - name: Verify bundled dependencies
@@ -129,13 +275,23 @@ jobs:
             find -L dist/TRCC.app -type f -perm +111 2>/dev/null | head -20
             missing+=("TRCC")
           fi
-          [ -f "dist/TRCC.app/Contents/MacOS/7z" ] && echo "  7z: OK" || missing+=("7z")
-          [ -f "dist/TRCC.app/Contents/MacOS/ffmpeg" ] && echo "  ffmpeg: OK" || missing+=("ffmpeg")
+          for tool in 7zz ffmpeg ffprobe; do
+            if [ -f "dist/TRCC.app/Contents/MacOS/$tool" ]; then echo "  $tool: OK"; else missing+=("$tool"); fi
+          done
           # libusb could be in Frameworks (PyInstaller) or copied there by us
           if find -L dist/TRCC.app/Contents/Frameworks -name "libusb*" -type f 2>/dev/null | grep -q .; then
             echo "  libusb: OK"
           else
             missing+=("libusb")
+          fi
+          # Exactly one: the loader takes the first match, so a second copy
+          # could be the one loaded without anyone noticing.
+          turbo="$(find dist/TRCC.app/Contents/Frameworks -maxdepth 1 -name 'libturbojpeg*' -type f)"
+          if [ "$(printf '%s' "$turbo" | grep -c .)" = 1 ]; then
+            echo "  libturbojpeg: OK ($(basename "$turbo"))"
+          else
+            echo "  libturbojpeg: want exactly one, found: ${turbo:-none}"
+            missing+=("exactly one libturbojpeg")
           fi
           echo ""
           if [ ${#missing[@]} -gt 0 ]; then
@@ -143,6 +299,142 @@ jobs:
             exit 1
           fi
           echo "PASSED — all dependencies bundled"
+
+      - name: Verify the app's architecture
+        run: |
+          # The #219 DMG was arm64-only and nothing noticed until an Intel user
+          # could not launch it.  Every leg must produce ITS architecture.
+          for bin in TRCC 7zz ffmpeg ffprobe; do
+            info="$(file "dist/TRCC.app/Contents/MacOS/$bin")"
+            echo "$info"
+            case "$info" in
+              *${{ matrix.arch }}*) ;;
+              *) echo "::error::$bin is not ${{ matrix.arch }}"; exit 1 ;;
+            esac
+          done
+
+      - name: Verify the oldest macOS the app runs on
+        # Every binary in the app -- PySide6, Qt, Homebrew's libraries, the
+        # tools -- declares the oldest macOS it needs.  The docs promise 15;
+        # the 9.12.4 DMGs had 31 binaries asking for 26 and nothing noticed.
+        run: python dev/tools/macho_minos.py dist/TRCC.app --max 15.0
+
+      - name: Verify bundled tools run without Homebrew
+        run: |
+          set -euo pipefail
+          # A bundled tool must link only the system -- or it cannot start on
+          # the Mac of anyone without the same libraries.  The tools come from
+          # their makers, not Homebrew; this proves no build ever reaches back.
+          fail=0
+          for bin in dist/TRCC.app/Contents/MacOS/{7zz,ffmpeg,ffprobe} \
+                     dist/TRCC.app/Contents/Frameworks/libturbojpeg*.dylib; do
+            deps="$(otool -L "$bin" | tail -n +2)"
+            echo "== $bin"; echo "$deps"
+            if echo "$deps" | grep -qE '/opt/homebrew|/usr/local/(Cellar|opt|lib)'; then
+              echo "::error::$bin links Homebrew libraries — it will not start without Homebrew"
+              fail=1
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
+          # Then RUN them -- otool reads the load commands; only a launch
+          # proves the loader and the signatures accept them.  One command
+          # each: `a && echo` cannot fail the step, as -e ignores a failure
+          # on the left of &&.
+          dist/TRCC.app/Contents/MacOS/7zz i > /dev/null
+          echo "7zz runs"
+          for tool in ffmpeg ffprobe; do
+            out="$(dist/TRCC.app/Contents/MacOS/$tool -hide_banner -version)"
+            echo "${out%%$'\n'*}"
+          done
+
+      - name: Smoke-run the frozen CLI
+        # The checks above prove files exist and link, not that the frozen
+        # program starts -- on Windows, #166, #187 and #188 were all launch
+        # crashes of a bundle that passed them.
+        timeout-minutes: 5
+        run: |
+          out="$(dist/TRCC.app/Contents/MacOS/TRCC --version 2>&1)" || {
+            echo "$out"; echo "::error::the frozen TRCC did not run"; exit 1; }
+          echo "$out"
+          echo "$out" | grep -qE 'trcc [0-9]+\.[0-9]+\.[0-9]+' || {
+            echo "::error::the frozen TRCC did not print its version"; exit 1; }
+          echo "PASSED — the frozen TRCC runs"
+
+      - name: Smoke the frozen app's JPEG encoder
+        # The file being there proves nothing: the app must LOAD it -- and
+        # no other libturbojpeg is installed, so this is the bundled one.
+        # The doctor's jpeg-encoder line comes from turbojpeg.load() itself.
+        # In-process (TRCC_DAEMON=0); its exit code is the other checks'.
+        timeout-minutes: 5
+        env:
+          TRCC_DAEMON: "0"
+        run: |
+          out="$(dist/TRCC.app/Contents/MacOS/TRCC system doctor 2>&1)" || true
+          echo "$out"
+          echo "$out" | grep -qE 'jpeg-encoder +libturbojpeg -- JPEG panel frames keep full colour \(4:4:4\)' || {
+            echo "::error::the frozen TRCC does not load its libturbojpeg"; exit 1; }
+          echo "PASSED — the frozen TRCC encodes JPEG at 4:4:4"
+
+      - name: Smoke a user module in the frozen app
+        # A module the user installs lands in ~/Library/Application Support/
+        # trcc-user/modules, outside the bundle, and the frozen app must import
+        # it from there.  The skeleton module is not in the bundle (it lives in
+        # dev/), so "Hello, CI!" can only come from the user folder: its Command
+        # ran in the App and its command reached trcc.  Here the CLI starts the
+        # shared App, so the step stops it however it ends.
+        timeout-minutes: 5
+        run: |
+          trcc=dist/TRCC.app/Contents/MacOS/TRCC
+          trap '"$trcc" kill || true' EXIT
+          fail() { "$trcc" system modules list || true
+                   "$trcc" report -o - --log-lines 200 || true
+                   echo "::error::$1"; exit 1; }
+          for step in "system modules developer on" \
+                      "system modules install-folder dev/module_template/hello --yes" \
+                      "system modules on hello"; do
+            echo "> trcc $step"
+            # shellcheck disable=SC2086  # each step is words, split on purpose
+            "$trcc" $step || fail "trcc $step (exit $?)"
+          done
+          rc=0; out="$("$trcc" hello CI 2>&1)" || rc=$?
+          [ "$rc" = 0 ] || { echo "$out"; fail "trcc hello CI (exit $rc)"; }
+          echo "$out"
+          echo "$out" | grep -qF 'Hello, CI!' \
+            || fail "the frozen app did not run a module from the user folder"
+          echo "PASSED — the frozen app runs a module from the user folder"
+
+      - name: Smoke the Visualizer as an add-on in the frozen app
+        # The Visualizer is an add-on: the frozen app must NOT carry it
+        # (--exclude-module above; 34 of its modules were baked in without
+        # it), and must run it once installed from the user folder, as an
+        # upgrader gets it -- here from its source folder in developer mode,
+        # the same files the module index ships.  Listing its visuals needs
+        # no graphics card, no sound card and no panel.
+        timeout-minutes: 5
+        run: |
+          trcc=dist/TRCC.app/Contents/MacOS/TRCC
+          trap '"$trcc" kill || true' EXIT
+          fail() { "$trcc" system modules list || true
+                   "$trcc" report -o - --log-lines 200 || true
+                   echo "::error::$1"; exit 1; }
+          listed="$("$trcc" system modules list 2>&1)" || fail "trcc system modules list (exit $?)"
+          echo "$listed"
+          ! echo "$listed" | grep -q visualizer \
+            || fail "the frozen app carries the Visualizer; it must be an add-on"
+          echo "PASSED — the frozen app does not carry the Visualizer"
+          for step in "system modules developer on" \
+                      "system modules install-folder src/trcc/modules/visualizer --yes" \
+                      "system modules on visualizer"; do
+            echo "> trcc $step"
+            # shellcheck disable=SC2086  # each step is words, split on purpose
+            "$trcc" $step || fail "trcc $step (exit $?)"
+          done
+          rc=0; out="$("$trcc" display visuals 2>&1)" || rc=$?
+          echo "$out"
+          [ "$rc" = 0 ] || fail "trcc display visuals (exit $rc)"
+          echo "$out" | grep -qF 'trcc-pipes' \
+            || fail "the installed Visualizer listed no TRCC Pipes"
+          echo "PASSED — the frozen app runs the Visualizer installed from the user folder"
 
       - name: Create DMG
         run: |
@@ -154,18 +446,18 @@ jobs:
             --icon "TRCC.app" 150 185 \
             --app-drop-link 450 185 \
             --no-internet-enable \
-            "trcc-${{ steps.version.outputs.VERSION }}-macos.dmg" \
+            "trcc-${{ steps.version.outputs.VERSION }}-macos${{ matrix.suffix }}.dmg" \
             dist/TRCC.app
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: trcc-macos-dmg
-          path: trcc-${{ steps.version.outputs.VERSION }}-macos.dmg
+          name: trcc-macos${{ matrix.suffix }}-dmg
+          path: trcc-${{ steps.version.outputs.VERSION }}-macos${{ matrix.suffix }}.dmg
 
       - name: Create fixed-name alias for stable download URL
         if: startsWith(github.ref, 'refs/tags/v')
-        run: cp "trcc-${{ steps.version.outputs.VERSION }}-macos.dmg" trcc-latest-macos.dmg
+        run: cp "trcc-${{ steps.version.outputs.VERSION }}-macos${{ matrix.suffix }}.dmg" trcc-latest-macos${{ matrix.suffix }}.dmg
 
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -173,6 +465,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "$GITHUB_REF_NAME" \
-            "trcc-${{ steps.version.outputs.VERSION }}-macos.dmg" \
-            trcc-latest-macos.dmg \
+            "trcc-${{ steps.version.outputs.VERSION }}-macos${{ matrix.suffix }}.dmg" \
+            trcc-latest-macos${{ matrix.suffix }}.dmg \
             --clobber

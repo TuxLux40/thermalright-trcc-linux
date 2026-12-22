@@ -11,6 +11,7 @@ Each Command is a Settings write + an EventBus publish. Validation:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -72,7 +73,7 @@ def test_set_temp_unit_propagates_to_every_device_settings(app: App) -> None:
 
 def test_set_temp_unit_publishes_event(app: App) -> None:
     events: list[TempUnitChanged] = []
-    app.events.subscribe(TempUnitChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(TempUnitChanged, lambda e: events.append(e))
 
     app.dispatch(SetTempUnit(unit="F"))
 
@@ -83,7 +84,7 @@ def test_set_temp_unit_publishes_event(app: App) -> None:
 def test_set_temp_unit_rejection_does_not_publish(app: App) -> None:
     """Invalid units must not fire an event or mutate state."""
     events: list[TempUnitChanged] = []
-    app.events.subscribe(TempUnitChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(TempUnitChanged, lambda e: events.append(e))
 
     app.dispatch(SetTempUnit(unit="K"))
 
@@ -119,7 +120,7 @@ def test_set_language_strips_whitespace(app: App) -> None:
 
 def test_set_language_publishes_event(app: App) -> None:
     events: list[LanguageChanged] = []
-    app.events.subscribe(LanguageChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(LanguageChanged, lambda e: events.append(e))
 
     app.dispatch(SetLanguage(language="zh"))
 
@@ -161,7 +162,7 @@ def test_set_gpu_device_empty_clears_to_auto(app: App, empty: str) -> None:
 
 def test_set_gpu_device_publishes_event(app: App) -> None:
     events: list[GpuDeviceChanged] = []
-    app.events.subscribe(GpuDeviceChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(GpuDeviceChanged, lambda e: events.append(e))
 
     app.dispatch(SetGpuDevice(gpu_key="amd:0"))
 
@@ -194,7 +195,7 @@ def test_set_refresh_interval_rejects_out_of_range(
 
 def test_set_refresh_interval_publishes_event(app: App) -> None:
     events: list[RefreshIntervalChanged] = []
-    app.events.subscribe(RefreshIntervalChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(RefreshIntervalChanged, lambda e: events.append(e))
 
     app.dispatch(SetRefreshInterval(seconds=3.5))
 
@@ -222,3 +223,74 @@ def test_settings_persist_across_app_restart(
     assert app2.settings.app.language == "zh"
     assert app2.settings.app.active_gpu == "nvidia:0"
     assert app2.settings.app.refresh_interval_s == pytest.approx(5.0)
+
+
+# ── The default is ONE fact ──────────────────────────────────────────
+
+
+def test_every_declared_refresh_default_agrees_with_the_constant() -> None:
+    """One fact, one spelling — checked structurally, not restated.
+
+    A bare ``2.0`` used to sit in SEVEN places: ``AppSettings``, the
+    ``ControlCenterSnapshot`` Result, the API status schema, the GUI's no-App
+    fallback, the ``SensorEnumerator`` port, and twice in the aggregator.  No
+    gate compared them, so "change the default" meant finding all seven by
+    hand, and a miss would have shipped a UI reporting a cadence the app was
+    not running at.  Every OTHER cadence in the tree is already a named
+    constant (``SLIDESHOW_POLL_S``, ``SCREENCAST_TICK_S``); this was the one
+    exception, and it is the one the maintainer wants to change.
+
+    Deliberately asserts AGREEMENT, not the value: pinning ``== 2.0`` here
+    would make this test the eighth copy, and changing the default would then
+    mean editing the gate that exists to protect it
+    ([[feedback_gate_the_invariant_not_the_instance]]).
+    """
+    import dataclasses
+    import inspect
+
+    from trcc.adapters.sensors.aggregator import BaselineSensors
+    from trcc.core.models import DEFAULT_REFRESH_INTERVAL_S
+    from trcc.core.ports import SensorEnumerator
+    from trcc.core.results import ControlCenterSnapshotResult
+    from trcc.services.settings import AppSettings
+    from trcc.ui.api.schemas import AppStatusResponse
+
+    def _field_default(cls: type, name: str) -> object:
+        """The DECLARED default, read without constructing the class.
+
+        Instantiating would drag in every unrelated required field — the
+        Pydantic response model has several — and a gate that cannot be
+        evaluated is a gate that gets deleted.
+        """
+        for f in dataclasses.fields(cls):
+            if f.name == name:
+                return f.default
+        raise AssertionError(f"{cls.__name__} has no field {name}")
+
+    def _param_default(fn: Callable[..., object], name: str) -> object:
+        return inspect.signature(fn).parameters[name].default
+
+    declared = {
+        "AppSettings.refresh_interval_s":
+            _field_default(AppSettings, "refresh_interval_s"),
+        "ControlCenterSnapshotResult.refresh_interval_s":
+            _field_default(ControlCenterSnapshotResult, "refresh_interval_s"),
+        "AppStatusResponse.refresh_interval_s":
+            AppStatusResponse.model_fields["refresh_interval_s"].default,
+        "SensorEnumerator._interval_s":
+            SensorEnumerator._interval_s,
+        "SensorEnumerator.start_polling(interval_s=)":
+            _param_default(SensorEnumerator.start_polling, "interval_s"),
+        "BaselineSensors.start_polling(interval_s=)":
+            _param_default(BaselineSensors.start_polling, "interval_s"),
+    }
+
+    disagree = {
+        where: value for where, value in declared.items()
+        if value != DEFAULT_REFRESH_INTERVAL_S
+    }
+    assert not disagree, (
+        f"these declare a refresh default that is not "
+        f"DEFAULT_REFRESH_INTERVAL_S={DEFAULT_REFRESH_INTERVAL_S}: {disagree} "
+        f"— point them at the constant instead of spelling the number again"
+    )

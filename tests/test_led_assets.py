@@ -169,3 +169,86 @@ def test_carousel_and_interval_visibility_follow_selector(style, qtbot) -> None:
         f"{style.name}: selector row visibility != (selector!=NONE)"
     assert panel._carousel_interval.isVisibleTo(panel) == is_page, \
         f"{style.name}: interval box visibility != (selector==PAGE)"
+
+
+def test_a_language_chosen_before_the_led_appears_reaches_its_captions(qtbot) -> None:
+    """The language can change while no LED is bound (the window shows an
+    LCD); ``set_language`` then skips the captions, since no style is known.
+    ``initialize`` re-applied the background alone, so the mode buttons and
+    section labels stayed in the start-up language once the LED appeared.
+
+    MUTATION CHECK -- MEASURED 2026-10-02: restore the background-only block
+    in ``initialize`` → fails.
+    """
+    from trcc.core.i18n import tr
+    from trcc.core.led_models import LED_MODE_LABELS
+
+    spec = LED_STYLES[_MULTIZONE[0]]
+    panel = _panel(qtbot)
+    panel.set_language("de")                     # no LED bound yet
+
+    panel.initialize(LEGACY_STYLE_ID[_MULTIZONE[0]], spec.zone_count,
+                     model=spec.model_name)
+
+    assert panel._mode_buttons[0].text() == tr(LED_MODE_LABELS[0], "de")
+    assert panel._display_selection_label.text() == tr("Display Selection", "de")
+    assert tr("Display Selection", "de") != tr("Display Selection", "en")
+
+
+def test_every_translated_panel_label_fits_its_box(qtbot) -> None:
+    """The LED info panels draw their field names in fixed boxes (the C#
+    art's positions), so a long translation is cut off on the panel.  Each
+    label of the memory, disk and clock panels is measured, in every
+    language, against its own box -- in the bundled Microsoft YaHei at the
+    panels' 13 px, a fixed reference so the answer is the same on every
+    machine.  One pixel of slack: the English "Memory Clock" has always been
+    91 px in its 90 px box.  42 of 703 new translations failed this on
+    2026-10-21 and were shortened.
+
+    Only text YaHei itself can draw is measured.  It has no Arabic, Hebrew,
+    Bengali, Devanagari, Gurmukhi, Myanmar, Tamil, Thai or Hangul (nor some
+    Vietnamese marks): Qt draws those with whatever system font has them, or
+    as empty boxes where none does -- CI measured the boxes, ~6.5 px a
+    character, and failed 104 labels that say nothing about a real screen.
+    Those languages' widths depend on the reader's fonts, so no fixed answer
+    exists for them here.  MUTATION CHECK: put "Hukommelsesclock" back as Danish
+    for "Memory Clock" and this names it."""
+    from pathlib import Path
+
+    from PySide6.QtGui import QFont, QFontMetrics, QRawFont
+
+    import trcc
+    from trcc.adapters.render.qt import _register_bundled_fonts
+    from trcc.core.i18n import TRANSLATIONS, tr
+
+    _register_bundled_fonts()
+    font = QFont("Microsoft YaHei")
+    font.setPixelSize(13)
+    metrics = QFontMetrics(font)
+    panel = _panel(qtbot)
+    labels = [*panel._mem_name_labels, *panel._disk_name_labels,
+              *panel._lc2_text_labels]
+
+    # The bundled file itself -- ``QFontMetrics.inFontUcs4`` answers for any
+    # installed fallback, so the skipped set would follow each machine's fonts.
+    yahei = QRawFont(str(Path(trcc.__file__).parent / "assets" / "fonts" / "MSYH.TTC"), 13)
+    assert yahei.isValid()
+
+    def drawable(text: str) -> bool:
+        # The code point: a one-character str picks Qt's QChar overload,
+        # which answered "no" for Cyrillic and "yes" for Devanagari.
+        return all(yahei.supportsCharacter(ord(c)) for c in text
+                   if not c.isspace())
+
+    measured = [(lang, label, key) for lang in TRANSLATIONS
+                for label, key in labels if drawable(tr(key, lang))]
+    too_wide = [f"{lang} {key!r} -> {tr(key, lang)!r}: "
+                f"{metrics.horizontalAdvance(tr(key, lang))} px in {label.width()}"
+                for lang, label, key in measured
+                if metrics.horizontalAdvance(tr(key, lang)) > label.width() + 1]
+    assert too_wide == []
+    # The scripts YaHei has are always measured -- a check that skipped
+    # everything would pass.
+    have = {(lang, key) for lang, _label, key in measured}
+    assert {(lang, key) for lang in ("en", "de", "ru", "zh", "ja")
+            for _label, key in labels} <= have

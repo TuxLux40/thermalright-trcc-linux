@@ -11,17 +11,21 @@ never names a thread.  Mirrors ``data_install_runner.py`` and
 from __future__ import annotations
 
 import logging
-import queue
-import threading
+import shutil
+from collections.abc import Callable
+from pathlib import Path
 
+from ...core import toolchain
 from ...core.events import EventBus, VideoExportFinished, VideoExportProgress
 from ...core.models import VideoExportRequest
-from ...core.ports import VideoExportRunner
+from ...core.ports import ContentStore, VideoExportRunner, VideoTool
+from ..media.ffmpeg import FfmpegTool
+from ._worker import QueueWorker
 
 log = logging.getLogger(__name__)
 
-# Wakes the worker out of a blocking ``get()`` at shutdown.
-_STOP = object()
+#: (token, request) — one queued encode.
+_Job = tuple[str, VideoExportRequest]
 
 
 class _ProgressPublisher:
@@ -49,8 +53,37 @@ class _ProgressPublisher:
         return f"<progress publisher for {self._token}>"
 
 
+def _keep_in_library(
+    library: ContentStore, produced: Path, request: VideoExportRequest,
+) -> Path:
+    """Move a finished encode into the user's background library.
+
+    The clip stayed in the exporter's ``/tmp`` directory, and every UI decided
+    for itself what to do with it: gui copied it somewhere that survives a
+    reboot (#271), qtgui and the API handed the temp path on, and nothing ever
+    removed the directory.  Stored here, the path is stable for every UI, an
+    identical clip is kept once, and the temp directory goes -- the same move
+    ``SingleFileTheme.adopt`` makes for ``LoadVideo``.
+    """
+    from ...core.errors import VideoExportError
+    try:
+        ref = library.store_background(produced.read_bytes(), produced.suffix,
+                                       request.target_w, request.target_h)
+    finally:
+        shutil.rmtree(produced.parent, ignore_errors=True)
+    kept = library.resolve_ref(ref)
+    if kept is None:
+        raise VideoExportError(f"Stored the clip as {ref}, but it did not "
+                               "resolve in the background library")
+    log.info("_keep_in_library: %s kept as %s", produced.name, kept)
+    return kept
+
+
 def _export_and_publish(
-    events: EventBus, token: str, request: VideoExportRequest,
+    events: EventBus, library: ContentStore, token: str,
+    request: VideoExportRequest,
+    install_hint: Callable[[str], str] = toolchain.generic_install_hint,
+    video_tool: VideoTool | None = None,
 ) -> bool:
     """Encode one clip and announce the outcome.  Never raises.
 
@@ -67,11 +100,13 @@ def _export_and_publish(
     # Imported here, not at module scope: the exporter warns about a missing
     # ffmpeg on construction, and a headless run that never exports anything
     # should not pay for that probe.
-    from ...services.video_export import VideoExporter, VideoExportError
+    from ...core.errors import VideoExportError
+    from ...services.video_export import VideoExporter
     try:
-        path = VideoExporter().export_zt(
+        path = _keep_in_library(library, VideoExporter(
+                install_hint, video_tool=video_tool or FfmpegTool()).export_zt(
             request, _ProgressPublisher(events, token),
-        )
+        ), request)
     except VideoExportError as e:
         # Actionable by contract — the exporter words these for a user.
         log.warning("_export_and_publish: token=%s failed — %s", token, e)
@@ -101,77 +136,55 @@ class ThreadVideoExportRunner(VideoExportRunner):
     def __init__(
         self,
         events: EventBus,
+        library: ContentStore,
         *,
         join_timeout: float = 2.0,
+        install_hint: Callable[[str], str] = toolchain.generic_install_hint,
+        video_tool: VideoTool | None = None,
     ) -> None:
         log.info("ThreadVideoExportRunner.__init__: join_timeout=%.1fs",
                  join_timeout)
         self._events = events
-        self._join_timeout = join_timeout
-        self._queue: queue.Queue = queue.Queue()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._lock = threading.Lock()
+        self._library = library
+        self._install_hint = install_hint
+        self._tool = video_tool or FfmpegTool()
+        self._worker: QueueWorker[_Job] = QueueWorker(
+            "trcc-video-export", self._export,
+            stall_hint="mid-encode", join_timeout=join_timeout,
+        )
 
     def submit(self, token: str, request: VideoExportRequest) -> None:
         log.info("submit: token=%s source=%s", token, request.source)
-        if self._stop.is_set():
-            log.warning("submit: token=%s after shutdown — ignored", token)
-            return
-        self._start()
-        self._queue.put((token, request))
+        self._worker.submit((token, request))
 
-    def _start(self) -> None:
-        """Spawn the worker on first use — most runs never export."""
-        with self._lock:
-            if self._thread is not None:
-                return
-            log.info("_start: spawning video-export worker")
-            self._thread = threading.Thread(
-                target=self._run, name="trcc-video-export", daemon=True,
-            )
-            self._thread.start()
-
-    def _run(self) -> None:
-        log.info("_run: video-export worker started")
-        while not self._stop.is_set():
-            item = self._queue.get()
-            if item is _STOP or self._stop.is_set():
-                break
-            token, request = item
-            _export_and_publish(self._events, token, request)
-        log.info("_run: video-export worker stopped")
+    def _export(self, job: _Job) -> None:
+        """Unpack one queued job for the worker — the seam it calls back on."""
+        log.debug("_export: token=%s source=%s", job[0], job[1].source)
+        _export_and_publish(self._events, self._library, *job,
+                            install_hint=self._install_hint, video_tool=self._tool)
 
     def shutdown(self) -> None:
         log.info("shutdown: stopping video-export worker")
-        self._stop.set()
-        thread = self._thread
-        if thread is None:
-            log.debug("shutdown: worker was never started")
-            return
-        self._queue.put(_STOP)   # break a blocking get() so the join is prompt
-        thread.join(timeout=self._join_timeout)
-        if thread.is_alive():
-            # Mid-encode: ``subprocess.run`` owns the thread until ffmpeg's
-            # own timeout.  It is a daemon, so it cannot hold the process open.
-            log.warning(
-                "shutdown: video-export worker did not stop within %.1fs "
-                "(likely mid-encode) — abandoning it as a daemon",
-                self._join_timeout,
-            )
-        self._thread = None
+        self._worker.shutdown()
 
 
 class SyncVideoExportRunner(VideoExportRunner):
     """Encodes inline on the caller's thread — deterministic tests."""
 
-    def __init__(self, events: EventBus) -> None:
+    def __init__(self, events: EventBus, library: ContentStore, *,
+                 install_hint: Callable[[str], str]
+                 = toolchain.generic_install_hint,
+                 video_tool: VideoTool | None = None) -> None:
         log.info("SyncVideoExportRunner.__init__")
         self._events = events
+        self._library = library
+        self._install_hint = install_hint
+        self._tool = video_tool or FfmpegTool()
 
     def submit(self, token: str, request: VideoExportRequest) -> None:
         log.info("submit: token=%s source=%s (inline)", token, request.source)
-        _export_and_publish(self._events, token, request)
+        _export_and_publish(self._events, self._library, token, request,
+                            install_hint=self._install_hint, video_tool=self._tool)
 
     def shutdown(self) -> None:
         log.info("shutdown: nothing to stop (inline runner)")

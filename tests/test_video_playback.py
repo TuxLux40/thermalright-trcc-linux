@@ -10,46 +10,50 @@ monkeypatched to return a synthetic Playback so tests run without ffmpeg.
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.theme.filesystem import FileContentStore
 from trcc.app import App
 from trcc.core.commands import (
     ConnectDevice,
+    PauseVideo,
     PlayVideo,
     RenderAndSend,
+    SeekVideo,
     SetBackground,
     StopVideo,
     TickDisplay,
 )
 from trcc.core.errors import ThemeError
-from trcc.core.events import VideoStarted, VideoStopped
+from trcc.core.events import ErrorOccurred, VideoAdvanced, VideoStarted, VideoStopped
 from trcc.core.models import (
     FitMode,
     Kind,
     ProductInfo,
-    RawFrame,
     Theme,
+    VideoDecodeRequest,
     Wire,
 )
 from trcc.core.ports import Renderer
 from trcc.core.protocol import get_profile
+from trcc.core.toolchain import present
 from trcc.services.background import BackgroundSlot
 from trcc.services.display import DisplayService
 from trcc.services.media import (
     MediaService,
     Playback,
-    VideoDecoder,
-    _ffmpeg_available,
 )
 from trcc.services.overlay import OverlayService
 from trcc.services.settings import Settings
+from trcc.services.source_driver import cadence_owner
 
-from .conftest import FakePaths, FakePlatform
+from .conftest import FakePaths, FakePlatform, renderable_theme, show_a_theme
 
 
 def _encoded_frame(value: int, w: int = 320, h: int = 320) -> bytes:
@@ -59,16 +63,18 @@ def _encoded_frame(value: int, w: int = 320, h: int = 320) -> bytes:
     JPEG and the panel's RGB565 quantisation.
     """
     from PySide6.QtCore import QBuffer, QByteArray
-    from PySide6.QtGui import QImage
+    from PySide6.QtGui import QImage, QImageWriter
 
     img = QImage(w, h, QImage.Format.Format_RGB888)
     img.fill(value)
     ba = QByteArray()
     buf = QBuffer(ba)
     buf.open(QBuffer.OpenModeFlag.WriteOnly)
-    img.save(buf, "JPEG", 100)
+    writer = QImageWriter(buf, b"JPEG")
+    writer.setQuality(100)
+    writer.write(img)
     buf.close()
-    return bytes(ba)
+    return bytes(ba.data())
 
 _KEY = "0402:3922"
 
@@ -92,13 +98,24 @@ def app(tmp_home: Path) -> App:
 def connected_app(app: App, monkeypatch: pytest.MonkeyPatch) -> App:
     """An App with the SCSI device attached + a stubbed handshake."""
     platform = app.platform
+    assert isinstance(platform, FakePlatform)
     # Scripted SCSI handshake response so ConnectDevice succeeds
     resp = bytearray(0xE100)
     resp[0] = 100   # FBL=100 → (320, 320)
-    platform.scsi.read_script.append(bytes(resp))   # type: ignore[attr-defined]
+    platform.scsi.read_script.append(bytes(resp))
     result = app.dispatch(ConnectDevice(key=_KEY))
     assert result.ok, result.message
+    show_a_theme(app, _KEY)
     return app
+
+
+@pytest.fixture
+def ticking_app(connected_app: App) -> App:
+    """A connected panel with a theme AND a renderer -- a real tick renders."""
+    from trcc.adapters.render.qt import QtRenderer
+
+    connected_app.set_renderer(QtRenderer())
+    return connected_app
 
 
 @pytest.fixture
@@ -111,7 +128,7 @@ def stub_media(
     """
     calls: list[tuple[str, Path, tuple[int, int] | None]] = []
 
-    def fake_load(self, device_key: str, path: Path,   # type: ignore[no-untyped-def]
+    def fake_load(self, device_key: str, path: Path,
                   size: tuple[int, int] | None, **kwargs):
         calls.append((device_key, path, size))
         # Synthetic playback: 3 fake frames.  Use a stand-in resolution
@@ -149,9 +166,44 @@ def test_play_video_loads_into_media_service(
     assert len(stub_media) == 1
     assert stub_media[0][0] == _KEY
     assert stub_media[0][1] == video_file
-    assert stub_media[0][2] == (320, 320)   # SCSI profile resolution
+    # A file picked from outside both trees is the USER's: native decode, so
+    # fit_mode has something to scale.  It decoded at canvas (320, 320) and
+    # played stretched with W/H inert until 2026-09-25 (#291).
+    assert stub_media[0][2] is None
     # Playback is now stored on the App
     assert connected_app.media.playback(_KEY) is not None
+
+
+def test_play_video_program_asset_keeps_canvas_size(
+    connected_app: App, stub_media: list,
+) -> None:
+    """Cloud/program videos under ``data_dir`` are pre-authored at the panel's
+    canvas, so they keep the canvas-size decode."""
+    cloud = connected_app.platform.paths().cloud_theme_dir(320, 320) / "a001.mp4"
+    cloud.parent.mkdir(parents=True, exist_ok=True)
+    cloud.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    assert connected_app.dispatch(PlayVideo(key=_KEY, path=cloud)).ok
+    assert stub_media[0][2] == (320, 320)
+
+
+@pytest.mark.parametrize(("where", "is_user"), [
+    ("data_dir/theme320320/Theme1/00.png", False),   # stock theme
+    ("data_dir/web/320320/a001.mp4", False),          # cloud background
+    ("data_dir/web/zt320320/000a/01.png", False),     # cloud mask
+    ("user_content_dir/data/theme320320/Mine/00.png", True),
+    ("elsewhere/Downloads/clip.mp4", True),           # picked, never copied
+    ("elsewhere/Pictures/wide.png", True),
+])
+def test_only_program_data_is_program_content(
+    fake_platform, tmp_path: Path, where: str, is_user: bool,
+) -> None:
+    """The ONE decision behind the decode size and the background fit rule."""
+    paths = fake_platform.paths()
+    root, _, rest = where.partition("/")
+    base = {"data_dir": paths.data_dir(), "user_content_dir": paths.user_content_dir(),
+            "elsewhere": tmp_path}[root]
+    assert paths.is_user_content(base / rest) is is_user
 
 
 def test_play_video_user_uploaded_asset_decodes_at_native(
@@ -175,6 +227,31 @@ def test_play_video_user_uploaded_asset_decodes_at_native(
     assert stub_media[0][2] is None
 
 
+def test_a_user_video_is_capped_at_the_canvas_its_fit_modes_draw_on(
+    connected_app: App, tmp_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native size, but no larger than the oriented canvas needs (#264): the
+    decoder gets the canvas as ``fit_within``.
+
+    MUTATION CHECK: drop fit_within from PlayVideo -- None reaches the decoder."""
+    seen: list[tuple[Any, Any]] = []
+
+    def record(self: MediaService, device_key: str, path: Path,
+               size: tuple[int, int] | None, **kwargs: Any) -> Playback:
+        seen.append((size, kwargs.get("fit_within")))
+        playback = Playback(frames=[_encoded_frame(0xFF000000, 8, 8)] * 3, fps=15)
+        self._playbacks[device_key] = playback
+        return playback
+
+    monkeypatch.setattr(MediaService, "load_video", record)
+    user_video = tmp_home / "user" / "data" / "mybg.mp4"
+    user_video.parent.mkdir(parents=True, exist_ok=True)
+    user_video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    assert connected_app.dispatch(PlayVideo(key=_KEY, path=user_video)).ok
+    assert seen == [(None, (320, 320))]
+
+
 def test_play_video_zt_user_asset_keeps_canvas_size(
     connected_app: App, stub_media: list, tmp_home: Path,
 ) -> None:
@@ -193,12 +270,41 @@ def test_play_video_zt_user_asset_keeps_canvas_size(
     assert stub_media[0][2] == (320, 320)
 
 
+def test_a_decode_failing_after_playback_began_reaches_the_user(
+    connected_app: App, video_file: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PlayVideo returns on the first frames (#264), so a decode that fails
+    later has no Result to ride on: it is published as ErrorOccurred, which
+    every UI shows.
+
+    MUTATION CHECK: drop on_error from PlayVideo -- nothing is published."""
+    hooks: list[Any] = []
+
+    def load(self: MediaService, device_key: str, path: Path,
+             size: tuple[int, int] | None, **kwargs: Any) -> Playback:
+        hooks.append(kwargs.get("on_error"))
+        playback = Playback(frames=[_encoded_frame(0xFF000000, 8, 8)] * 3, fps=15)
+        self._playbacks[device_key] = playback
+        return playback
+
+    monkeypatch.setattr(MediaService, "load_video", load)
+    errors: list[ErrorOccurred] = []
+    connected_app.events.subscribe(ErrorOccurred, errors.append)
+    assert connected_app.dispatch(PlayVideo(key=_KEY, path=video_file)).ok
+    (on_error,) = hooks
+    assert on_error is not None
+    on_error("clip.mp4: decoding stopped after 3 frame(s), which keep playing -- ffmpeg exit 1")
+    assert [(e.key, e.kind, e.message) for e in errors] == [
+        (_KEY, "video", "clip.mp4: decoding stopped after 3 frame(s), which keep playing "
+                        "-- ffmpeg exit 1")]
+
+
 def test_play_video_publishes_event(
     connected_app: App, stub_media: list, video_file: Path,
 ) -> None:
     events: list[VideoStarted] = []
     connected_app.events.subscribe(
-        VideoStarted, lambda e: events.append(e),  # type: ignore[arg-type, return-value]
+        VideoStarted, lambda e: events.append(e),
     )
 
     connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
@@ -270,7 +376,7 @@ def test_play_video_single_frame_is_static_no_animation(
     does NOT (so the GUI never starts the 15fps animation timer)."""
     from trcc.core.events import BackgroundChanged
 
-    def fake_load(self, device_key, path, size, **kwargs):   # type: ignore[no-untyped-def]
+    def fake_load(self, device_key, path, size, **kwargs):
         pb = Playback(
             frames=[_encoded_frame(0xFF000000)],
             fps=15,
@@ -283,10 +389,10 @@ def test_play_video_single_frame_is_static_no_animation(
     started: list[VideoStarted] = []
     bg: list[BackgroundChanged] = []
     connected_app.events.subscribe(
-        VideoStarted, lambda e: started.append(e),  # type: ignore[arg-type,return-value]
+        VideoStarted, lambda e: started.append(e),
     )
     connected_app.events.subscribe(
-        BackgroundChanged, lambda e: bg.append(e),  # type: ignore[arg-type,return-value]
+        BackgroundChanged, lambda e: bg.append(e),
     )
 
     result = connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
@@ -304,7 +410,7 @@ def test_play_video_multi_frame_starts_animation(
     VideoStarted (the stub returns 3 frames)."""
     started: list[VideoStarted] = []
     connected_app.events.subscribe(
-        VideoStarted, lambda e: started.append(e),  # type: ignore[arg-type,return-value]
+        VideoStarted, lambda e: started.append(e),
     )
     result = connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
     assert result.ok is True
@@ -332,7 +438,7 @@ def test_stop_video_publishes_event_only_when_was_playing(
 ) -> None:
     events: list[VideoStopped] = []
     connected_app.events.subscribe(
-        VideoStopped, lambda e: events.append(e),  # type: ignore[arg-type, return-value]
+        VideoStopped, lambda e: events.append(e),
     )
 
     # No playback yet — StopVideo is a no-op
@@ -349,8 +455,68 @@ def test_stop_video_publishes_event_only_when_was_playing(
 
 def test_stop_video_idempotent_on_unattached_device(app: App) -> None:
     """StopVideo on an unattached device succeeds (no transport touched)."""
-    result = app.dispatch(StopVideo(key="dead:beef"))
+    result = app.dispatch(StopVideo(key="87cd:70db"))
     assert result.ok is True
+
+
+def test_a_paused_seek_tells_every_ui_where_it_landed(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    """While paused no tick announces a position, so the seek must, or
+    every other UI's progress bar stays where it was.  This App has no
+    Renderer: the seek used to raise from ``app.display`` after moving the
+    cursor.
+
+    MUTATION CHECK -- MEASURED 2026-10-01: drop the publish → fails; call
+    ``app.display.invalidate`` directly → raises.
+    """
+    connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
+    connected_app.dispatch(PauseVideo(key=_KEY, paused=True))
+    seen: list[VideoAdvanced] = []
+    connected_app.events.subscribe(VideoAdvanced, seen.append)
+
+    result = connected_app.dispatch(SeekVideo(key=_KEY, frame=2))
+
+    assert result.ok, result.message
+    assert [(e.key, e.cursor, e.frame_count, e.fps) for e in seen] == [
+        (_KEY, 2, 3, 15)]
+
+
+def test_a_pause_or_resume_is_announced_whoever_asked(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    """``PauseVideo`` -- and ``ToggleVideo``, which dispatches it -- tells
+    every UI; the playback stays loaded, so nothing else would.
+
+    MUTATION CHECK -- MEASURED 2026-10-02: drop the publish → fails.
+    """
+    from trcc.core.commands import ToggleVideo
+    from trcc.core.events import VideoPauseChanged
+
+    connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
+    seen: list[VideoPauseChanged] = []
+    connected_app.events.subscribe(VideoPauseChanged, seen.append)
+
+    connected_app.dispatch(PauseVideo(key=_KEY, paused=True))
+    connected_app.dispatch(ToggleVideo(key=_KEY))
+
+    assert [(e.key, e.paused) for e in seen] == [(_KEY, True), (_KEY, False)]
+
+
+def test_stop_video_keep_override_unloads_but_keeps_the_persisted_path(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    """Teardown stops playback without wiping the user's chosen background;
+    a plain stop still clears it (#271)."""
+    connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))   # records the choice
+    assert connected_app.media.playback(_KEY) is not None
+
+    connected_app.dispatch(StopVideo(key=_KEY, keep_override=True))
+    assert connected_app.media.playback(_KEY) is None
+    assert connected_app.settings.for_device(_KEY).chosen_file == str(video_file)
+
+    connected_app.dispatch(StopVideo(key=_KEY))
+    assert connected_app.settings.for_device(_KEY).chosen_file is None
 
 
 # ── DisplayService playback-override path ────────────────────────────
@@ -397,9 +563,6 @@ class _RecordingRenderer(Renderer):
             return _Surface(surface.h, surface.w)
         return _Surface(surface.w, surface.h)
 
-    def flip_horizontal(self, surface: Any) -> Any:
-        return surface
-
     def apply_brightness(self, surface: Any, percent: int) -> Any:
         return surface
 
@@ -417,12 +580,9 @@ class _RecordingRenderer(Renderer):
         self._record("from_raw_rgb24", frame)
         return _Surface(frame.width, frame.height)
 
-    def to_raw_rgb24(self, surface):
-        # The inverse the port now requires.  Test doubles carry no pixels,
-        # so this reports the surface's DIMENSIONS with blank bytes — enough
-        # for a caller that only needs a correctly-sized RawFrame.
-        w, h = self.surface_size(surface)
-        return RawFrame(data=bytes(w * h * 3), width=w, height=h)
+    def from_raw_rgba(self, frame: Any) -> Any:
+        self._record("from_raw_rgba", frame)
+        return _Surface(frame.width, frame.height)
 
     def decode_image(self, data: bytes) -> Any:
         self._record("decode_image", data)
@@ -443,7 +603,7 @@ def test_display_resolves_background_from_playback_when_present(
 ) -> None:
     """A loaded playback overrides the theme's background."""
     renderer = _RecordingRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(
         frames=[_encoded_frame(0xFF000000)],
         fps=15,
@@ -483,7 +643,7 @@ def test_display_resolves_background_from_playback_when_present(
 def test_display_falls_back_to_theme_when_no_playback(tmp_home: Path) -> None:
     """When MediaService has no Playback for the device, theme background loads."""
     renderer = _RecordingRenderer()
-    media = MediaService()   # empty — no playbacks
+    media = MediaService(video_tool=FfmpegTool())   # empty — no playbacks
     display = DisplayService(
         renderer=renderer,
         themes=FileContentStore(),
@@ -523,17 +683,41 @@ def test_display_falls_back_to_theme_when_no_playback(tmp_home: Path) -> None:
     assert open_calls, "Static background should be loaded via open_image"
 
 
-# ── VideoDecoder zero-dim guard ──────────────────────────────────────
+# ── the ffmpeg decode: its size guard, its scale, its frames ─────────
 
 
-class _FakeProc:
-    """Stand-in for subprocess.run's CompletedProcess."""
+def decode_all(request: VideoDecodeRequest, tool: FfmpegTool | None = None) -> list[bytes]:
+    """*request* decoded to the end through the tool -- the frames, or
+    ``ThemeError``.  What ``load_video`` does, without waiting on just two."""
+    frames: list[bytes] = []
+    decode = (tool or FfmpegTool()).decode(request, frames, on_done=_nothing)
+    decode.wait_done()
+    if decode.error:
+        raise ThemeError(f"ffmpeg decode failed: {decode.error}")
+    return frames
 
-    returncode = 0
-    stderr = b""
 
-    def __init__(self, stdout: bytes) -> None:
-        self.stdout = stdout
+def _nothing() -> None:
+    return None
+
+
+class _FakeFfmpeg:
+    """``subprocess.Popen`` standing in for ffmpeg: *output* on stdout, then
+    exit *code* -- the shape ``FfmpegDecode`` reads (``read1``, stderr
+    lines, ``wait``).  Records each command it was started with."""
+
+    def __init__(self, output: bytes, code: int = 0, stderr: bytes = b"") -> None:
+        self.output, self.code, self.err = output, code, stderr
+        self.commands: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], **_: Any) -> Any:
+        import io
+        from types import SimpleNamespace
+        self.commands.append(cmd)
+        return SimpleNamespace(
+            stdout=io.BytesIO(self.output), stderr=io.BytesIO(self.err),
+            poll=lambda: self.code, wait=lambda timeout=None: self.code,
+            terminate=lambda: None, kill=lambda: None)
 
 
 def test_video_decoder_rejects_zero_dimension(
@@ -547,14 +731,32 @@ def test_video_decoder_rejects_zero_dimension(
     """
     clip = tmp_home / "clip.mp4"
     clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
-    monkeypatch.setattr("trcc.services.media._ffmpeg_available", lambda: True)
-    monkeypatch.setattr(
-        "trcc.services.media.subprocess.run",
-        lambda *a, **k: _FakeProc(b""),
-    )
+    monkeypatch.setattr("trcc.core.toolchain.present", lambda tool: True)
 
     with pytest.raises(ThemeError, match="width and height must both be positive"):
-        VideoDecoder(clip, size=(0, 480)).decode()
+        decode_all(VideoDecodeRequest(clip, size=(0, 480), fps=15))
+
+
+@pytest.mark.parametrize(("fit_within", "rescale"), [
+    ((1600, 720), ["-s", "1600x900"]),      # #264: 3840x2160 for a 1600x720 panel
+    (None, []),                             # no canvas given: native, as before
+])
+def test_a_4k_user_video_decodes_at_the_largest_size_a_fit_mode_draws(
+    tmp_home: Path, monkeypatch: pytest.MonkeyPatch,
+    fit_within: tuple[int, int] | None, rescale: list[str],
+) -> None:
+    """Measured on a 30 s 4K clip: 2.93 s -> 2.21 s and 145 MB -> 35 MB held.
+
+    MUTATION CHECK: ignore fit_within -- ffmpeg gets no -s, decodes native 4K."""
+    clip = tmp_home / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    monkeypatch.setattr("trcc.core.toolchain.present", lambda tool: True)
+    ffmpeg = _FakeFfmpeg(_encoded_frame(0xFF102030, 16, 16))
+    monkeypatch.setattr("trcc.adapters.media.ffmpeg.subprocess.Popen", ffmpeg)
+    decode_all(VideoDecodeRequest(clip, size=None, fps=15, fit_within=fit_within,
+                                  native=(3840, 2160)))                     # a 4K source
+    (cmd,) = ffmpeg.commands
+    assert (cmd[cmd.index("-s"):cmd.index("-s") + 2] if "-s" in cmd else []) == rescale
 
 
 def test_video_decoder_accepts_valid_dimension(
@@ -568,13 +770,10 @@ def test_video_decoder_accepts_valid_dimension(
     clip = tmp_home / "clip.mp4"
     clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
     two = _encoded_frame(0xFF102030, 320, 480) + _encoded_frame(0xFF405060, 320, 480)
-    monkeypatch.setattr("trcc.services.media._ffmpeg_available", lambda: True)
-    monkeypatch.setattr(
-        "trcc.services.media.subprocess.run",
-        lambda *a, **k: _FakeProc(two),
-    )
+    monkeypatch.setattr("trcc.core.toolchain.present", lambda tool: True)
+    monkeypatch.setattr("trcc.adapters.media.ffmpeg.subprocess.Popen", _FakeFfmpeg(two))
 
-    frames = VideoDecoder(clip, size=(320, 480)).decode()
+    frames = decode_all(VideoDecodeRequest(clip, size=(320, 480), fps=15))
     assert len(frames) == 2
     assert all(f.startswith(b"\xff\xd8") and f.endswith(b"\xff\xd9") for f in frames)
 
@@ -587,7 +786,7 @@ def _video_display(tmp_home: Path, n_frames: int):
     from trcc.adapters.render.qt import QtRenderer
 
     renderer = QtRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(
         frames=[
             _encoded_frame(0xFF404040 + 0x00404040 * (i % 3))
@@ -627,7 +826,7 @@ def _count_composites(display: DisplayService) -> Callable[[], int]:
         calls += 1
         return original(*args, **kwargs)
 
-    display._build_bg_mask = counting            # type: ignore[method-assign]
+    display._build_bg_mask = counting
     return lambda: calls
 
 
@@ -800,7 +999,7 @@ def test_rendered_surface_exposes_sent_frame_for_preview(
     from trcc.adapters.render.qt import QtRenderer
 
     renderer = QtRenderer()
-    media = MediaService()
+    media = MediaService(video_tool=FfmpegTool())
     media._playbacks[_KEY] = Playback(
         frames=[_encoded_frame(0xFF5A5A5A)],
         fps=15,
@@ -840,6 +1039,49 @@ def test_rendered_surface_exposes_sent_frame_for_preview(
     assert display.rendered_surface(_KEY) is None       # cleared with the scene
 
 
+def test_the_background_is_the_frame_without_its_overlay_text(
+    tmp_home: Path,
+) -> None:
+    """What the RGB follower samples: the video under a theme's white text.
+
+    A theme's clock and readings turned the maintainer's RAM white at the
+    top and bottom while it followed a red video (2026-10-10).
+    """
+    from trcc.adapters.render.qt import QtRenderer
+
+    renderer = QtRenderer()
+    media = MediaService(video_tool=FfmpegTool())
+    media._playbacks[_KEY] = Playback(frames=[_encoded_frame(0xFF5A5A5A)],
+                                      fps=15)
+    display = DisplayService(
+        renderer=renderer, themes=FileContentStore(),
+        overlay=OverlayService(renderer),
+        settings=Settings(FakePaths(tmp_home)),
+        media=media, backgrounds=BackgroundSlot(), paths=FakePaths(tmp_home),
+    )
+    info = ProductInfo(
+        vid=0x0402, pid=0x3922, vendor="ALi Corp", product="LCD",
+        wire=Wire.SCSI, kind=Kind.LCD, device_type=1, fbl=100,
+        native_resolution=(320, 320), orientations=(0,),
+    )
+    theme = Theme(path=tmp_home / "theme", name="t", resolution=(320, 320),
+                  config={"elements": [
+                      {"id": "t", "type": "text", "text": "8888", "x": 160,
+                       "y": 160, "size": 80, "color": "#ffffff"}]})
+    assert display.background_surface(_KEY) is None    # nothing built yet
+    display.build_frame(info=info, theme=theme, sensors={},
+                        profile=get_profile(100))
+
+    def white(surface: object) -> int:
+        pixels, width, height, stride = renderer.raw_argb32(surface)
+        return sum(pixels[y * stride + 4 * x:y * stride + 4 * x + 3]
+                   == b"\xff\xff\xff"
+                   for y in range(0, height, 2) for x in range(0, width, 2))
+
+    assert white(display.rendered_surface(_KEY)) > 100     # the text is sent
+    assert white(display.background_surface(_KEY)) == 0    # and not followed
+
+
 # ── TickDisplay vs RenderAndSend — the two tick ROLES ─────────────────
 #
 # TickDisplay is the ANIMATION tick; RenderAndSend is the RE-RENDER tick.  They
@@ -857,17 +1099,17 @@ def _playback_for(app: App, video_file: Path) -> Playback:
 
 
 def test_tick_display_advances_the_cursor(
-    connected_app: App, stub_media: Any, video_file: Path,
+    ticking_app: App, stub_media: Any, video_file: Path,
 ) -> None:
     """The animation tick moves the cursor — this is what makes video play.
 
     Before this Command the advance lived in three UIs (GUI timer, CLI play
     loop, REST tick route); qtgui had no copy and so showed frame 0 forever.
     """
-    playback = _playback_for(connected_app, video_file)
+    playback = _playback_for(ticking_app, video_file)
     start = playback.cursor
 
-    connected_app.dispatch(TickDisplay(key=_KEY))
+    ticking_app.dispatch(TickDisplay(key=_KEY))
 
     assert playback.cursor != start, "TickDisplay must advance the playback"
 
@@ -905,7 +1147,7 @@ def test_render_and_send_never_advances_the_cursor(
 
 
 def test_tick_display_reports_video_state_on_the_result(
-    connected_app: App, stub_media: Any, video_file: Path,
+    ticking_app: App, stub_media: Any, video_file: Path,
 ) -> None:
     """The Result carries cursor/frame_count/interval_ms.
 
@@ -913,9 +1155,9 @@ def test_tick_display_reports_video_state_on_the_result(
     WITHOUT reaching for ``app.media`` — which is an AttributeError under
     TRCC_DAEMON=1, where the UI holds an AppProxy (#249).
     """
-    playback = _playback_for(connected_app, video_file)
+    playback = _playback_for(ticking_app, video_file)
 
-    result = connected_app.dispatch(TickDisplay(key=_KEY))
+    result = ticking_app.dispatch(TickDisplay(key=_KEY))
 
     assert result.frame_count == 3
     assert result.cursor == playback.cursor
@@ -923,14 +1165,14 @@ def test_tick_display_reports_video_state_on_the_result(
 
 
 def test_tick_display_without_a_playback_reports_no_video(
-    connected_app: App,
+    ticking_app: App,
 ) -> None:
     """No playback → the video fields stay None, NOT zero.
 
     A UI needs to tell "this theme is not a video" from "frame 0 of a video":
     the gui stops its animation timer on exactly that transition.
     """
-    result = connected_app.dispatch(TickDisplay(key=_KEY))
+    result = ticking_app.dispatch(TickDisplay(key=_KEY))
 
     assert result.cursor is None
     assert result.frame_count is None
@@ -938,18 +1180,18 @@ def test_tick_display_without_a_playback_reports_no_video(
 
 
 def test_tick_display_honours_pause(
-    connected_app: App, stub_media: Any, video_file: Path,
+    ticking_app: App, stub_media: Any, video_file: Path,
 ) -> None:
     """Paused playback holds its cursor — the guard lives in Playback.advance.
 
     The three UI copies each hand-rolled a ``not playback.paused`` check; they
     lose it here rather than move it, because the playback already self-guards.
     """
-    playback = _playback_for(connected_app, video_file)
+    playback = _playback_for(ticking_app, video_file)
     playback.pause(True)
     start = playback.cursor
 
-    connected_app.dispatch(TickDisplay(key=_KEY))
+    ticking_app.dispatch(TickDisplay(key=_KEY))
 
     assert playback.cursor == start
 
@@ -1077,7 +1319,7 @@ def test_video_theme_replaces_playback_static_theme_stops_it(
 
     stopped: list[VideoStopped] = []
     rendering_app.events.subscribe(
-        VideoStopped, stopped.append,  # type: ignore[arg-type]
+        VideoStopped, stopped.append,
     )
 
     first = _write_video_theme(tmp_home, "vid1")
@@ -1137,7 +1379,7 @@ def test_a_gif_background_routes_to_playback_not_rejection(
     assert connected_app.media.playback(_KEY) is not None
 
 
-@pytest.mark.skipif(not _ffmpeg_available(), reason="ffmpeg not installed")
+@pytest.mark.skipif(not present("ffmpeg"), reason="ffmpeg not installed")
 def test_a_real_gif_decodes_to_many_frames(tmp_home: Path) -> None:
     """The decode half — the capability was there before the table entry was.
 
@@ -1153,9 +1395,632 @@ def test_a_real_gif_decodes_to_many_frames(tmp_home: Path) -> None:
         check=True,
     )
 
-    frames = VideoDecoder(gif, size=(64, 64), fps=5).decode()
+    frames = decode_all(VideoDecodeRequest(gif, size=(64, 64), fps=5))
 
     assert len(frames) == 10, f"expected 10 gif frames, got {len(frames)}"
     playback = Playback(frames=frames, fps=5)
     assert playback.frame_count == 10
     assert playback.advance() is not None      # it rolls, unlike a still
+
+
+# ── one producer owns the panel ──────────────────────────────────────
+
+
+def _render_observer(app: App):
+    """The App's own ``_DeviceRenderObserver``, whichever bus slot it sits in."""
+    from trcc.app import _DeviceRenderObserver
+    for attr in vars(app).values():
+        if isinstance(attr, _DeviceRenderObserver):
+            return attr
+    raise AssertionError("no _DeviceRenderObserver on the App")
+
+
+class _Noop:
+    """Stands in for the Command the observer would dispatch.
+
+    Carries ``LOG_LEVEL`` because ``App.dispatch`` reads it to pick a logger:
+    without it the guard's failure arrives as an AttributeError from the
+    dispatcher instead of the assertion that says what actually went wrong.
+    """
+
+    LOG_LEVEL = logging.DEBUG
+
+
+def _count_real_work(app: App, monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Count COMPOSITES and WIRE WRITES, letting the real Command run.
+
+    The first version of these gates stubbed ``_RenderAndSend`` and counted
+    list entries, which proves only that a stub was not called.  What a user
+    feels is the work: a second full ``build_frame`` and a second write to the
+    panel.  Counting those is also what the scratchpad driver did when the bug
+    was found (40/40 -> 0/0), so the gate now measures what the finding
+    measured instead of a weaker proxy for it.
+    """
+    n = {"build_frame": 0, "send": 0}
+    _bf, _send = app.display.build_frame, app.senders.send
+    monkeypatch.setattr(
+        app.display, "build_frame",
+        lambda *a, **k: (n.__setitem__("build_frame", n["build_frame"] + 1),
+                         _bf(*a, **k))[1],
+    )
+    monkeypatch.setattr(
+        app.senders, "send",
+        lambda *a, **k: (n.__setitem__("send", n["send"] + 1),
+                         _send(*a, **k))[1],
+    )
+    return n
+
+
+def test_a_playing_video_suppresses_the_reactive_theme_render(
+    rendering_app: App, stub_media: Any, tmp_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The video tick owns the wire; a sensor tick must not composite too.
+
+    ``_DeviceRenderObserver`` guarded an LED device the animation loop owns
+    (#202) and one a screencast owns (2026-09-14), but not an LCD whose video
+    timer owns the wire — so a playing video paid a full composite AND a full
+    wire write per ``SensorsUpdated``, on top of the frames its own tick was
+    already sending.  The gui's ``_render_and_send`` skips for exactly this
+    reason; the App-level observer did not, so every UI paid it.
+
+    Measured on the mock 320x320 panel before the fix: 40 composites and 40
+    sends per 40 ``SensorsUpdated``, identical with and without a video.
+
+    MUTATION CHECK: drop the ``video`` arm of ``cadence_owner`` and this
+    fails having composited.
+    """
+    from trcc.core.events import SensorsUpdated
+
+    theme = _write_video_theme(tmp_home, "owned")
+    rendering_app.active_themes[_KEY] = FileContentStore().load(theme)
+    _playback_for(rendering_app, theme / "Theme.mp4")
+
+    n = _count_real_work(rendering_app, monkeypatch)
+    rendering_app.events.publish(SensorsUpdated(readings={}))
+
+    assert (n["build_frame"], n["send"]) == (0, 0), (
+        f"the video tick owns the wire, but a sensor tick still did "
+        f"{n['build_frame']} composite(s) and {n['send']} wire write(s) — "
+        f"two producers for one panel"
+    )
+
+    # …and the panel is not abandoned: work resumes once playback ends.
+    rendering_app.media.unload(_KEY)
+    rendering_app.events.publish(SensorsUpdated(readings={}))
+    assert n["build_frame"] >= 1, (
+        "no composite after the video was unloaded — the guard is stuck on "
+        "and the panel would freeze"
+    )
+
+
+def test_a_PAUSED_video_still_gets_the_reactive_render(
+    rendering_app: App, stub_media: Any, tmp_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pause stops the TIMER but keeps the PLAYBACK — so the guard must not
+    key off the playback's mere existence.
+
+    ``lcd_handler.play_pause`` calls ``_stop_animation_timer`` while
+    ``PauseVideo`` leaves the ``Playback`` in place, so a paused video has a
+    playback and NO producer.  A guard reading "this device has a playback"
+    would skip the one producer left, and a paused video's clock and metrics
+    would freeze on the panel until the user pressed play — worse than the
+    duplicate it set out to fix.
+
+    Found by driving it, not by reading it: the naive predicate looks right in
+    the source and is wrong on the glass.
+
+    MUTATION CHECK: change ``cadence_owner``'s video arm to
+    ``playback is not None`` and this fails having composited nothing.
+    """
+    from trcc.core.events import SensorsUpdated
+
+    theme = _write_video_theme(tmp_home, "paused")
+    rendering_app.active_themes[_KEY] = FileContentStore().load(theme)
+    playback = _playback_for(rendering_app, theme / "Theme.mp4")
+    playback.paused = True
+
+    n = _count_real_work(rendering_app, monkeypatch)
+    rendering_app.events.publish(SensorsUpdated(readings={}))
+
+    assert n["build_frame"] >= 1, (
+        "a paused video's overlay was not re-composited — nothing else is "
+        "ticking this panel, so the metrics are frozen on the glass"
+    )
+
+
+@pytest.mark.parametrize("frames", [[], [b"jpeg"]])
+@pytest.mark.parametrize("paused", [False, True])
+def test_the_cadence_owner_names_the_video_exactly_when_the_loop_moves_it(
+    rendering_app: App, stub_media: Any, tmp_home: Path,
+    frames: list[bytes], paused: bool,
+) -> None:
+    """"The video drives this panel" and "the video loop ticks it" are one
+    fact: told apart, a panel the loop skips would also be skipped by the
+    sensor render, and its clock and metrics would freeze.  They were spelled
+    two ways (frames-and-not-paused vs not-paused) and agreed only because
+    no empty playback is registered -- so every combination is pinned here,
+    the one that cannot happen today included.
+
+    MUTATION CHECK: give ``cadence_owner`` back ``not playback.paused`` and
+    the empty, unpaused case fails."""
+    theme = _write_video_theme(tmp_home, "fact")
+    rendering_app.active_themes[_KEY] = FileContentStore().load(theme)
+    playback = _playback_for(rendering_app, theme / "Theme.mp4")
+    playback.frames, playback.paused = list(frames), paused
+
+    owned = cadence_owner(rendering_app, _KEY) == "video"
+
+    assert owned == (_KEY in rendering_app.media.playing()) == (
+        bool(frames) and not paused)
+
+
+# ── VideoLoop: the one ticker, in the core (#249) ───────────────────────────
+#
+# A video advances one frame per TickDisplay.  The daemon had no ticker, so a
+# video loaded through it showed frame 0 forever; the GUIs each had their own,
+# and two on one device would play it at double speed.  These drive
+# ``VideoLoop.tick(now)`` with a scripted clock — no thread, no sleeping.
+
+
+class _LoopApp:
+    """What VideoLoop reads (the live playbacks, whether game mode holds a
+    panel) and does (dispatch)."""
+
+    def __init__(self, **playing: Any) -> None:
+        from types import SimpleNamespace
+
+        from trcc.core.results import RenderResult
+
+        self._playing = playing
+        self.media = SimpleNamespace(playing=lambda: dict(self._playing))
+        self.sent: list[str] = []
+        self.result = RenderResult(ok=True, cursor=1, frame_count=30)
+
+    def dispatch(self, cmd: Any) -> Any:
+        self.sent.append(cmd.key)
+        return self.result
+
+    def game_engaged(self, key: str) -> bool:
+        return False
+
+
+def _pb(fps: int = 10) -> Any:
+    from trcc.services.media import Playback
+    return Playback(frames=[b"f"] * 30, fps=fps)
+
+
+def _loop(app: Any) -> Any:
+    from trcc.services.video_loop import VideoLoop
+    return VideoLoop(app)
+
+
+def test_the_loop_ticks_every_playing_device_including_the_unfocused_one() -> None:
+    """Focus is a UI notion; a panel nobody is looking at must keep playing."""
+    app = _LoopApp(a=_pb(), b=_pb())
+    _loop(app).tick(now=0.0)
+    assert sorted(app.sent) == ["a", "b"]
+
+
+def test_the_loop_paces_each_video_at_its_own_rate() -> None:
+    app = _LoopApp(slow=_pb(fps=10), fast=_pb(fps=50))      # 100 ms / 20 ms
+    loop = _loop(app)
+    for step in range(11):                                   # 0 .. 100 ms
+        loop.tick(now=step * 0.01)
+    assert app.sent.count("fast") == 6                       # 0,20,40,60,80,100
+    assert app.sent.count("slow") == 2                       # 0,100
+
+
+def test_a_stall_does_not_fire_a_burst_of_frames() -> None:
+    app = _LoopApp(v=_pb(fps=10))
+    loop = _loop(app)
+    loop.tick(now=0.0)
+    loop.tick(now=5.0)                        # 50 frames late
+    loop.tick(now=5.0)
+    assert app.sent == ["v", "v"]             # one catch-up frame, not fifty
+
+
+def test_a_video_that_stops_playing_stops_being_ticked() -> None:
+    """Paused, stopped and detached all fall out of MediaService.playing()."""
+    app = _LoopApp(v=_pb())
+    loop = _loop(app)
+    loop.tick(now=0.0)
+    app._playing.clear()
+    loop.tick(now=1.0)
+    assert app.sent == ["v"]
+
+
+def test_media_playing_excludes_a_paused_or_empty_playback() -> None:
+    from trcc.services.media import MediaService, Playback
+
+    media = MediaService.__new__(MediaService)
+    paused = _pb()
+    paused.paused = True
+    media._playbacks = {"on": _pb(), "paused": paused,
+                        "empty": Playback(frames=[])}
+    assert sorted(media.playing()) == ["on"]
+
+
+def test_a_disconnected_panel_is_reported_once_not_per_frame(caplog) -> None:
+    from dataclasses import replace
+
+    app = _LoopApp(v=_pb(fps=50))
+    app.result = replace(app.result, connected=False)
+    loop = _loop(app)
+    with caplog.at_level(logging.WARNING, logger="trcc.services.video_loop"):
+        for step in range(5):
+            loop.tick(now=step * 0.02)
+    assert len(app.sent) == 5, "the cursor keeps moving while unplugged"
+    assert caplog.text.count("device not connected") == 1
+
+
+def test_the_real_tick_advances_and_announces_the_frame(fake_platform) -> None:
+    """End to end in a real App: the loop's TickDisplay moves the cursor and
+    publishes VideoAdvanced — the daemon case, with no UI anywhere."""
+    from trcc.core.events import VideoAdvanced
+
+    app = App(fake_platform)
+    seen: list[VideoAdvanced] = []
+    app.events.subscribe(VideoAdvanced, seen.append)
+    playback = _pb()
+    app.media._playbacks["0402:3922"] = playback
+
+    app.video_loop.tick(now=0.0)
+
+    assert playback.cursor == 1
+    assert [(e.key, e.cursor, e.frame_count, e.fps) for e in seen] == [
+        ("0402:3922", 1, 30, 10)]
+
+
+def test_the_session_starts_the_loop_and_close_stops_it(fake_platform) -> None:
+    app = App(fake_platform)
+    app.start_session()
+    try:
+        assert app.video_loop.is_running
+    finally:
+        app.close()
+    assert not app.video_loop.is_running
+
+
+# ── A background on a panel with no theme (P4c) ──────────────────────
+#
+# PlayVideo and SetBackground fill the background slot the ACTIVE THEME
+# composes.  With no theme -- after a push (``display color`` drops it), or on
+# a panel nothing loaded one on -- both reported success and the render refused
+# every frame: 0 frames sent, and after a push not even a warning.  Measured
+# first by driving a real 145-frame theme video on the mock (2026-09-29).
+
+
+def _wire(app: App) -> list[int]:
+    """Every frame's size, as the device's sender receives it."""
+    sent: list[int] = []
+    sender = app.senders[_KEY]
+    real = sender.submit
+    sender.submit = lambda payload, *a, **k: (
+        sent.append(len(payload)), real(payload, *a, **k))[1]
+    return sent
+
+
+@pytest.fixture
+def themeless(connected_app: App, stub_media: list, tmp_home: Path) -> App:
+    """A connected panel with a real renderer and NO active theme."""
+    from trcc.adapters.render.qt import QtRenderer
+
+    connected_app.set_renderer(QtRenderer())
+    connected_app.active_themes.pop(_KEY)
+    return connected_app
+
+
+def test_a_video_on_a_panel_with_no_theme_plays_over_its_saved_one(
+        themeless: App, stub_media: list, video_file: Path,
+        tmp_home: Path) -> None:
+    """MUTATION CHECK: drop ``_theme_under_background`` from PlayVideo."""
+    saved = renderable_theme(tmp_home / "themes", "Saved")
+    themeless.settings.set_current_theme(_KEY, str(saved.resolve()))
+    sent = _wire(themeless)
+
+    result = themeless.dispatch(PlayVideo(key=_KEY, path=video_file))
+    ticks = [themeless.dispatch(TickDisplay(key=_KEY)) for _ in range(3)]
+
+    assert result.ok, result.message
+    assert themeless.active_themes[_KEY].name == "Saved"
+    assert [t.ok for t in ticks] == [True, True, True]
+    assert sent, "no frame reached the wire"
+
+
+def test_after_a_push_a_video_takes_the_panel_back(
+        themeless: App, stub_media: list, video_file: Path,
+        tmp_home: Path) -> None:
+    """``display color`` drops the theme and HOLDS the panel; a video then said
+    "playing" while every tick skipped as held -- silently, 0 frames."""
+    from trcc.core.commands import LoadTheme, SendColor
+
+    saved = renderable_theme(tmp_home / "themes", "Saved")
+    assert themeless.dispatch(LoadTheme(key=_KEY, path=saved)).ok
+    assert themeless.dispatch(SendColor(key=_KEY, r=255, g=0, b=0)).ok
+    assert _KEY in themeless.held and _KEY not in themeless.active_themes
+    sent = _wire(themeless)
+
+    result = themeless.dispatch(PlayVideo(key=_KEY, path=video_file))
+    tick = themeless.dispatch(TickDisplay(key=_KEY))
+
+    assert result.ok, result.message
+    assert _KEY not in themeless.held
+    assert (tick.ok, tick.message.startswith("Rendered")) == (True, True)
+    assert sent, "no frame reached the wire"
+
+
+def test_an_image_background_on_a_panel_with_no_theme_is_shown(
+        themeless: App, tmp_home: Path) -> None:
+    """Still images never pass through PlayVideo -- a rule there alone left
+    ``SetBackground(image)`` answering "set" with nothing drawn.
+    MUTATION CHECK: drop ``_theme_under_background`` from SetBackground."""
+    saved = renderable_theme(tmp_home / "themes", "Saved")
+    themeless.settings.set_current_theme(_KEY, str(saved.resolve()))
+    image = renderable_theme(tmp_home / "bg", "Img") / "00.png"
+    sent = _wire(themeless)
+
+    result = themeless.dispatch(SetBackground(key=_KEY, path=image))
+    render = themeless.dispatch(RenderAndSend(key=_KEY))
+
+    assert result.ok, result.message
+    assert render.ok, render.message
+    assert sent, "no frame reached the wire"
+
+
+def test_the_saved_theme_comes_up_without_its_old_background(
+        themeless: App, stub_media: list, video_file: Path,
+        tmp_home: Path) -> None:
+    """Restoring through RestoreDeviceState would replay the OLD background
+    video just before the new one replaced it -- two decodes per play.
+    MUTATION CHECK: dispatch RestoreDeviceState in the rule instead."""
+    saved = renderable_theme(tmp_home / "themes", "Saved")
+    themeless.settings.set_current_theme(_KEY, str(saved.resolve()))
+    old = tmp_home / "old.mp4"
+    old.write_bytes(video_file.read_bytes())
+    from trcc.core.models import VideoBackground
+    themeless.settings.set_background(_KEY, VideoBackground(str(old)))
+
+    assert themeless.dispatch(PlayVideo(key=_KEY, path=video_file)).ok
+
+    assert [path for _key, path, _size in stub_media] == [video_file]
+
+
+def test_no_theme_installed_is_an_honest_failure(
+        themeless: App, stub_media: list, video_file: Path) -> None:
+    """Nothing saved and nothing installed (a fresh install, or 7z missing):
+    say so -- it used to answer "playing" and draw nothing."""
+    want = (f"{_KEY} has no theme to show a background on, and none is "
+            "installed — install themes, or use load-video / load-image to "
+            "show a file on its own")
+
+    video = themeless.dispatch(PlayVideo(key=_KEY, path=video_file))
+
+    assert (video.ok, video.message) == (False, want)
+    assert stub_media == []                     # nothing decoded for nothing
+
+
+# ── The media player's record (item 1a, 2026-09-30) ──────────────────
+#
+# ``SetMediaPlayer`` recorded its source and THEN dispatched ``PlayVideo``,
+# which writes the file as ``background_path`` -- and the display sources are
+# exclusive, so the record was erased the moment playback began.  Driven:
+# ``media_player_uri = None, background_path = clip`` after every local media
+# player.  The save, the restore and every UI's video switch read it wrong.
+
+
+def _source(app: App) -> str:
+    from trcc.core.commands import LcdSnapshot
+    return app.dispatch(LcdSnapshot(key=_KEY)).display_source
+
+
+def _video_theme(app: App, tmp_path: Path) -> Path:
+    """Make the active theme a video theme: a folder with its own Theme.mp4."""
+    from trcc.core.models import Theme
+    folder = tmp_path / "VideoTheme"
+    folder.mkdir()
+    (folder / "Theme.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    app.active_themes[_KEY] = Theme(path=folder, name="VideoTheme",
+                                     resolution=(320, 320))
+    return folder / "Theme.mp4"
+
+
+def test_a_local_media_player_is_recorded_as_one(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    from trcc.core.commands import SetMediaPlayer
+
+    assert connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file))).ok
+
+    s = connected_app.settings.for_device(_KEY)
+    assert (s.chosen_media, s.chosen_file) == (str(video_file), None)
+    assert _source(connected_app) == "media"
+    assert connected_app.media.playback(_KEY) is not None
+
+
+def test_a_media_player_that_fails_to_play_records_nothing(
+    connected_app: App, video_file: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trcc.core.commands import SetMediaPlayer
+
+    def refuse(*_a: Any, **_k: Any) -> Any:
+        raise ThemeError("undecodable")
+    monkeypatch.setattr(MediaService, "load_video", refuse)
+
+    assert not connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file))).ok
+    assert connected_app.settings.for_device(_KEY).chosen_media is None
+
+
+def test_stop_ends_the_media_player_and_teardown_keeps_it(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    from trcc.core.commands import SetMediaPlayer
+
+    connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file)))
+    connected_app.dispatch(StopVideo(key=_KEY, keep_override=True))
+    assert connected_app.settings.for_device(_KEY).chosen_media == str(video_file)
+
+    connected_app.dispatch(StopVideo(key=_KEY))
+    assert connected_app.settings.for_device(_KEY).chosen_media is None
+    assert _source(connected_app) == "background"
+
+
+def test_clearing_the_media_player_brings_back_the_theme_s_own_video(
+    connected_app: App, stub_media: list, video_file: Path, tmp_path: Path,
+) -> None:
+    """As the C#'s ClosePlayer -- and the App decides, not a UI reload."""
+    from trcc.core.commands import SetMediaPlayer
+    from trcc.core.events import BackgroundChanged
+
+    theme_video = _video_theme(connected_app, tmp_path)
+    connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file)))
+    heard: list[str] = []
+    connected_app.events.subscribe(BackgroundChanged, lambda e: heard.append(e.key))
+
+    assert connected_app.dispatch(SetMediaPlayer(key=_KEY, uri="")).ok
+
+    s = connected_app.settings.for_device(_KEY)
+    assert s.chosen_media is None
+    assert [c[1] for c in stub_media][-1] == theme_video, "the theme's video did not resume"
+    assert _source(connected_app) == "background"
+    assert heard == [_KEY], "clearing was not announced"
+
+
+def test_clearing_with_no_media_player_leaves_a_background_video_alone(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    from trcc.core.commands import SetMediaPlayer
+
+    connected_app.dispatch(PlayVideo(key=_KEY, path=video_file))
+    connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=""))
+
+    assert connected_app.media.playback(_KEY) is not None
+    assert connected_app.settings.for_device(_KEY).chosen_file == str(video_file)
+
+
+def test_restore_resumes_the_media_player(
+    connected_app: App, stub_media: list, video_file: Path,
+) -> None:
+    """A restart must bring the media player back AS one, not as a background."""
+    from trcc.core.commands import RestoreDeviceState, SetMediaPlayer
+
+    connected_app.dispatch(SetMediaPlayer(key=_KEY, uri=str(video_file)))
+    connected_app.media.unload(_KEY)              # what a restart leaves
+
+    assert connected_app.dispatch(RestoreDeviceState(key=_KEY)).ok
+
+    assert connected_app.media.playback(_KEY) is not None
+    assert connected_app.settings.for_device(_KEY).chosen_media == str(video_file)
+
+
+def test_a_web_source_is_announced(connected_app: App) -> None:
+    from trcc.core.commands import SetMediaPlayer
+    from trcc.core.events import BackgroundChanged
+
+    heard: list[str] = []
+    connected_app.events.subscribe(BackgroundChanged, lambda e: heard.append(e.key))
+    assert connected_app.dispatch(SetMediaPlayer(key=_KEY, uri="https://x.test/s")).ok
+
+    assert heard == [_KEY]
+    assert _source(connected_app) == "media"
+
+
+def test_a_lost_panels_video_writes_nothing_to_the_file_per_frame(
+    ticking_app: App, stub_media: Any, video_file: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The source keeps playing while the panel is lost (9823dec1) -- so every
+    frame of a lost panel's video runs TickDisplay -> RenderAndSend, which
+    fails "not connected".  On the maintainer's host, with the win11 VM holding
+    the panel, that path wrote ``find_product`` 25 times a second: 94% of the
+    log, rotating the 1 MB file every 6 minutes (2026-10-20).
+
+    MUTATION CHECK: put ``log.debug`` back in ``registry.find_product`` ->
+    this fails."""
+    playback = _playback_for(ticking_app, video_file)
+    ticking_app.connections.release_device(_KEY)            # the transport is gone
+    caplog.set_level(logging.DEBUG)
+
+    def file_warnings() -> list[str]:
+        return [r.getMessage() for r in caplog.records
+                if r.levelno >= logging.WARNING and not r.name.startswith("trcc.frame")]
+
+    caplog.clear()
+    for _ in range(5):                          # the loss is reported, once
+        ticking_app.dispatch(TickDisplay(key=_KEY))
+    assert sorted(file_warnings()) == [
+        "[core] RenderAndSend failed: Not attached: 0402:3922 — repeats go to "
+        "the per-frame log",
+        "[core] TickDisplay failed: Not attached: 0402:3922 — repeats go to the "
+        "per-frame log",
+    ]
+
+    caplog.clear()
+    for _ in range(45):                         # ...and then every frame is silent
+        ticking_app.dispatch(TickDisplay(key=_KEY))
+    assert playback.cursor != 0, "the source must keep playing while lost"
+    assert [f"{r.name}: {r.getMessage()}" for r in caplog.records
+            if not r.name.startswith("trcc.frame")] == []
+
+
+def test_a_connecting_panel_warns_once_per_frame_command_but_every_one_shot(
+    ticking_app: App, stub_media: Any, video_file: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A device is attached BEFORE its handshake (a second or more), so a
+    playing video's every frame reached _require_connected_device while it
+    connected: 17 WARNINGs in one reconnect, 71 in 3 s on the maintainer's
+    boot (2026-10-19).  A per-frame Command now warns once; at a one-shot
+    Command's level, where the WARNING is the whole diagnosis, every call warns.
+
+    MUTATION CHECK: make the helper ignore *level* (always log.warning) ->
+    this fails."""
+    from trcc.core.commands._helpers import _require_connected_device
+    from trcc.core.errors import DeviceNotConnectedError
+    from trcc.core.models import parse_device_key
+
+    _playback_for(ticking_app, video_file)
+    ticking_app.connections.release_device(_KEY)
+    vid, pid = parse_device_key(_KEY)[:2]
+    ticking_app.connections.attach(vid, pid)                 # attached, handshake not run yet
+    caplog.set_level(logging.DEBUG)
+
+    def warned() -> int:
+        return sum("dispatched before ConnectDevice" in r.getMessage()
+                   for r in caplog.records if r.levelno >= logging.WARNING)
+
+    for _ in range(20):
+        ticking_app.dispatch(TickDisplay(key=_KEY))
+    assert warned() == 1
+
+    # A one-shot wire Command's level: the dispatcher connects a device-using
+    # Command first, so reaching the check needs a failed connect -- the
+    # helper is driven at that level directly.
+    for _ in range(2):
+        with pytest.raises(DeviceNotConnectedError):
+            _require_connected_device(ticking_app, _KEY, level=logging.INFO)
+    assert warned() == 3
+
+
+def test_a_video_always_loops() -> None:
+    """The last frame is followed by the first -- every video loops, as the
+    Windows app's player does (``UCBoFangQiKongZhi.Timer_Get_Image`` wraps).
+    The ``LoopVideo`` switch that could make one stop at its end is gone: the
+    C# never had one (his call, 2026-11-05)."""
+    playback = Playback(frames=[_encoded_frame(0xFF000000, 8, 8)] * 3, fps=15)
+    seen = [playback.cursor]
+    for _ in range(4):
+        playback.advance()
+        seen.append(playback.cursor)
+    assert seen == [0, 1, 2, 0, 1]
+
+
+def test_a_video_still_decoding_holds_at_what_it_has() -> None:
+    """Not the end of the video, only of what is decoded: wrapping there would
+    restart a video half-read (#264)."""
+    playback = Playback(frames=[_encoded_frame(0xFF000000, 8, 8)] * 2, fps=15,
+                        complete=False)
+    playback.advance()
+    playback.advance()
+    assert playback.cursor == 1

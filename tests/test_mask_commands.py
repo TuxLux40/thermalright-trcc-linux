@@ -117,7 +117,7 @@ def test_apply_mask_rejects_non_image_extensions(
 
 def test_apply_mask_publishes_event(app: App, mask_png: Path) -> None:
     events: list[MaskApplied] = []
-    app.events.subscribe(MaskApplied, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(MaskApplied, lambda e: events.append(e))
 
     app.dispatch(ApplyMask(key=_KEY, path=mask_png))
 
@@ -130,7 +130,7 @@ def test_apply_mask_rejection_does_not_publish(
     app: App, tmp_home: Path,
 ) -> None:
     events: list[MaskApplied] = []
-    app.events.subscribe(MaskApplied, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(MaskApplied, lambda e: events.append(e))
 
     app.dispatch(ApplyMask(key=_KEY, path=tmp_home / "nope.png"))
 
@@ -193,7 +193,7 @@ def test_set_mask_position_partial_none_rejected(
 
 def test_set_mask_position_publishes_event(app: App) -> None:
     events: list[MaskPositionChanged] = []
-    app.events.subscribe(MaskPositionChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(MaskPositionChanged, lambda e: events.append(e))
 
     app.dispatch(SetMaskPosition(key=_KEY, x=50, y=100))
 
@@ -224,7 +224,7 @@ def test_set_mask_visible_message_uses_shown_hidden_wording(app: App) -> None:
 
 def test_set_mask_visible_publishes_event(app: App) -> None:
     events: list[MaskVisibilityChanged] = []
-    app.events.subscribe(MaskVisibilityChanged, lambda e: events.append(e))  # type: ignore[arg-type, return-value]
+    app.events.subscribe(MaskVisibilityChanged, lambda e: events.append(e))
 
     app.dispatch(SetMaskVisible(key=_KEY, visible=False))
 
@@ -249,3 +249,29 @@ def test_mask_settings_persist_across_app_restart(
     assert dev.mask_path == str(mask_png.resolve())
     assert dev.mask_position == (15, 25)
     assert dev.mask_visible is False
+
+
+@pytest.mark.parametrize("decodes", [True, False], ids=["real_png", "garbage"])
+def test_apply_mask_refuses_an_image_the_renderer_cannot_decode(
+    tmp_home: Path, decodes: bool,
+) -> None:
+    """Saved undecodable, a mask made every later render raise -- and stayed
+    saved.  So it is decoded first, and refused before anything is kept."""
+    from trcc.adapters.render.qt import QtRenderer
+
+    renderer = QtRenderer()
+    app = App(platform=FakePlatform(tmp_home), renderer=renderer)
+    path = tmp_home / "mask.png"
+    path.write_bytes(renderer.encode_png(renderer.create_surface(8, 8))
+                     if decodes else b"\x89PNG\r\n\x1a\n not really")
+    applied: list[MaskApplied] = []
+    app.events.subscribe(MaskApplied, applied.append)
+
+    result = app.dispatch(ApplyMask(key=_KEY, path=path))
+
+    assert result.ok is decodes, result.message
+    saved = app.settings.for_device(_KEY).mask_path
+    assert saved == (str(path.resolve()) if decodes else None)
+    assert len(applied) == (1 if decodes else 0)
+    if not decodes:
+        assert result.message.startswith(f"mask image cannot be read: {path}")

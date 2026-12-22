@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import pytest
 
+from trcc.core.errors import HandshakeError
 from trcc.core.models import (
     DeviceInfo,
     DeviceQuirks,
     quirks_for,
 )
-from trcc.core.protocol import get_profile
+from trcc.core.protocol import get_profile, pm_to_fbl
 
 from .conftest import FakeBulkTransport
 from .test_hid_lcd_geometry import _make_type2
@@ -31,7 +32,7 @@ def test_warframe_se_407_opts_into_every_quirk() -> None:
     q = quirks_for(*_WF_SE)
     assert q == DeviceQuirks(
         hid_reports=True, skip_init=True, short_handshake=True,
-        portrait_native=True, keepalive_stream=True,
+        portrait_native=True, single_session=True,
     )
 
 
@@ -39,9 +40,29 @@ def test_warframe_se_407_opts_into_every_quirk() -> None:
     (0x0416, 0x5302, 0x0100),   # same panel, different firmware revision
     (0x0416, 0x5302, 0x0000),   # unknown bcdDevice
     (0x0402, 0x3922, 0x0407),   # different device, same bcdDevice
+    (0x0418, 0x5303, 0x0100),   # F5 too, but never the C#'s ALi worker
+    (0x0418, 0x5304, 0x0100),
 ])
 def test_other_devices_get_no_quirks(fingerprint: tuple[int, int, int]) -> None:
     assert quirks_for(*fingerprint) == DeviceQuirks()
+
+
+@pytest.mark.parametrize("bcd", [0x0200, 0x0000, 0x0100])
+def test_every_5406_firmware_takes_the_alis_exchange(bcd: int) -> None:
+    """The C# keys its ALi worker on the product alone, so every firmware of
+    0416:5406 gets it (#330).  MUTATION CHECK: drop the product-wide lookup."""
+    assert quirks_for(0x0416, 0x5406, bcd) == DeviceQuirks(ali_exchange=True)
+
+
+def test_an_exact_firmware_row_beats_the_products_row(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """MUTATION CHECK: look the product's row up first."""
+    from trcc.core.models import DEVICE_QUIRKS
+
+    own = DeviceQuirks(hid_reports=True)
+    monkeypatch.setitem(DEVICE_QUIRKS, (0x0416, 0x5406, 0x0300), own)
+    assert (quirks_for(0x0416, 0x5406, 0x0300), quirks_for(0x0416, 0x5406, 0x0200)) == (
+        own, DeviceQuirks(ali_exchange=True))
 
 
 def test_device_info_quirks_property() -> None:
@@ -111,6 +132,22 @@ def test_streaming_connect_skips_init_and_pins_portrait(monkeypatch) -> None:
     assert dev.profile is not None and dev.profile.rotate is False
 
 
+def test_streaming_connect_keeps_the_sub_byte(monkeypatch) -> None:
+    """The streaming reply carries SUB at [4]; the profile must too.  It was
+    resolved with ``get_profile(fbl, pm)``, so SUB defaulted to 0 -- the #290
+    shape, moot only while no streaming panel has a SUB-dependent angle."""
+    monkeypatch.setattr("trcc.adapters.device.hid_lcd.time.sleep", lambda *_: None)
+    transport = FakeBulkTransport()
+    transport.read_script = [bytes([0xDA, 0xDB, 0xDC, 0xDD, 0x05, 0x3A, 0x00, 0x00])]
+    dev = _make_type2(transport)
+    dev.set_quirks(quirks_for(*_WF_SE))
+
+    result = dev.connect()
+
+    assert result.sub_byte == 5
+    assert dev.profile is not None and dev.profile.sub == 5
+
+
 def test_a_silent_quirked_panel_falls_through_to_the_standard_handshake(
     monkeypatch,
 ) -> None:
@@ -151,14 +188,213 @@ def test_a_silent_quirked_panel_falls_through_to_the_standard_handshake(
     assert transport.writes, "the fall-through must send the standard init packet"
 
 
+def _type2_reply(pm: int, sub: int) -> bytes:
+    full = bytearray(512)
+    full[0:4] = b"\xda\xdb\xdc\xdd"
+    full[4], full[5], full[12] = sub, pm, 0x01
+    return bytes(full)
+
+
+@pytest.mark.parametrize(("quirked", "pm", "sub", "resolution", "angle"), [
+    (True, 128, 1, (1280, 480), 0),     # #346: the 1280x480 Trofeo Vision on 4.07
+    (False, 128, 1, (1280, 480), 0),    # the same panel, no firmware quirk
+    (True, 128, 2, (1280, 480), 90),    # #290's SUB=2 arm, confirmed on glass
+    (True, 58, 0, (320, 240), None),    # the 320x240 panel on 4.07: the table
+])
+def test_firmware_407_keeps_the_vendor_encode_angle(
+    monkeypatch, quirked: bool, pm: int, sub: int,
+    resolution: tuple[int, int], angle: int | None,
+) -> None:
+    """The firmware-4.07 quirks change how the panel is reached, never the
+    angle its frame is encoded at -- that is the vendor table's, per SUB.
+
+    9.12.3 turned this fingerprint's JPEG 90 for #343 (a blank panel), and so
+    turned it for every 1280x480 Trofeo Vision on 4.07: #346 is that panel
+    drawing correctly on 9.12.2 and rotated and stretched on 9.12.3.  No byte
+    we read tells #343's panel apart from the rest, so the turn was reverted.  MUTATION CHECK: give the
+    quirked SUB=1 profile ``encode_base=90`` -> the first case fails."""
+    monkeypatch.setattr("trcc.adapters.device.hid_lcd.time.sleep", lambda *_: None)
+    transport = FakeBulkTransport()
+    reply = _type2_reply(pm, sub)
+    transport.read_script = [b"", reply] if quirked else [reply]
+    dev = _make_type2(transport)
+    if quirked:
+        dev.set_quirks(quirks_for(*_WF_SE))
+    table = get_profile(pm_to_fbl(pm, sub), pm, sub).encode_base
+
+    result = dev.connect()
+
+    assert result.resolution == resolution
+    assert dev.profile is not None
+    assert dev.profile.encode_base == (table if angle is None else angle)
+    assert dev.profile.encode_base == table
+
+
+def _trofeo_reply() -> bytes:
+    """The full type-2 reply a 1280x480 Trofeo Vision gives (PM=128 SUB=1)."""
+    full = bytearray(512)
+    full[0:4] = b"\xda\xdb\xdc\xdd"
+    full[4], full[5], full[12] = 1, 128, 0x01
+    return bytes(full)
+
+
+def _trofeo(tmp_path, script: list[bytes], settles: list[float], monkeypatch):
+    """A 0x0407-fingerprint panel with a state dir; sleeps are recorded.
+    conftest zeroes the boot settle for speed; this puts the real one back,
+    since the recorded 3.0 is what these tests read."""
+    monkeypatch.setattr("trcc.adapters.device.hid_lcd._QUIRK_BOOT_SETTLE_S", 3.0)
+    monkeypatch.setattr("trcc.adapters.device.hid_lcd.time.sleep", settles.append)
+    transport = FakeBulkTransport()
+    transport.read_script = list(script)
+    dev = _make_type2(transport)
+    dev.set_quirks(quirks_for(*_WF_SE))
+    dev.set_state_dir(tmp_path)
+    return dev
+
+
+def test_a_unit_that_answered_the_ordinary_handshake_skips_the_probe_next_time(
+    tmp_path, monkeypatch,
+) -> None:
+    """Silence costs a 3 s settle + a 5 s read on EVERY connect -- 8 s per CLI
+    command in the #267 reporter's log.  Once this unit has proved it is not the
+    quirk's firmware, later connects go straight to the ordinary handshake."""
+    first: list[float] = []
+    assert _trofeo(tmp_path, [b"", _trofeo_reply()], first, monkeypatch
+                   ).connect().resolution == (1280, 480)
+    assert 3.0 in first, "the first connect must still probe"
+
+    later: list[float] = []
+    result = _trofeo(tmp_path, [_trofeo_reply()], later, monkeypatch).connect()
+    assert result.resolution == (1280, 480)
+    assert 3.0 not in later, "a remembered unit must not pay the probe again"
+
+
+def test_a_real_streaming_panel_is_never_remembered_silent(tmp_path, monkeypatch) -> None:
+    """The quirk's own firmware answers the probe, so nothing is recorded and
+    the next connect probes again."""
+    settles: list[float] = []
+    _trofeo(tmp_path, [_short_reply()], settles, monkeypatch).connect()
+    again: list[float] = []
+    assert _trofeo(tmp_path, [_short_reply()], again, monkeypatch
+                   ).connect().resolution == (240, 320)
+    assert 3.0 in again
+
+
+def test_a_remembered_unit_that_stops_answering_is_forgotten(tmp_path, monkeypatch) -> None:
+    """A memory is a hint: if the ordinary handshake fails (a real streaming
+    panel swapped onto that port), the next connect probes again."""
+    _trofeo(tmp_path, [b"", _trofeo_reply()], [], monkeypatch).connect()
+    with pytest.raises(HandshakeError):
+        _trofeo(tmp_path, [b""] * 8, [], monkeypatch).connect()
+    settles: list[float] = []
+    _trofeo(tmp_path, [b"", _trofeo_reply()], settles, monkeypatch).connect()
+    assert 3.0 in settles
+
+
 # ── Seam 5: keepalive ─────────────────────────────────────────────────
 
 
-def test_keepalive_stream_quirk_marks_needs_keepalive() -> None:
+def test_a_hid_panel_is_kept_fed_with_or_without_the_407_quirks() -> None:
+    """Keeping a panel fed is the base-class default, not a quirk."""
     dev = _make_type2(FakeBulkTransport())
-    assert dev.needs_keepalive is False           # HID wire is not volatile
+    assert dev.needs_keepalive is True
     dev.set_quirks(quirks_for(*_WF_SE))
     assert dev.needs_keepalive is True
+
+
+# ── Seam 6: single session is EARNED by the short reply (#283) ───────
+
+
+class _StaleOnce(FakeBulkTransport):
+    """A handle that goes stale once armed -- the first write raises EIO, as
+    after a resume -- and counts how often it is reopened."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stale = False
+        self.opens = 0
+
+    def open(self) -> bool:
+        self.opens += 1
+        return super().open()
+
+    def write(self, endpoint: int, data, timeout_ms: int = 100) -> int:
+        if self.stale:
+            self.stale = False
+            raise OSError(5, "Input/output error")
+        return super().write(endpoint, data, timeout_ms)
+
+
+def _quirked(tmp_path, monkeypatch, script: list[bytes]) -> tuple:
+    monkeypatch.setattr("trcc.adapters.device.hid_lcd.time.sleep",
+                        lambda *_: None)
+    transport = _StaleOnce()
+    transport.read_script = list(script)
+    dev = _make_type2(transport)
+    dev.set_quirks(quirks_for(*_WF_SE))
+    dev.set_state_dir(tmp_path)
+    dev.connect()
+    return dev, transport
+
+
+def _write_after_stale(dev, transport) -> tuple[bool, int]:
+    transport.stale = True
+    opens = transport.opens
+    ok = dev._send_with_recovery(lambda: transport.write(1, b"frame") > 0)
+    return ok, transport.opens - opens
+
+
+def test_a_407_panel_that_answers_the_handshake_may_reconnect(
+    tmp_path, monkeypatch,
+) -> None:
+    """A 0416:5302 firmware-4.07 panel that is NOT the Warframe SE -- silent to
+    the probe, then a full PM 52 reply to the ordinary handshake -- reopens
+    after a failed send.  Measured on real glass: kept single-session it went
+    black after every wake, and a reopen brought it back (#228 run A/B,
+    2026-10-23; #283's macOS hotplug reopens, Oct 19 and 21).  Resending
+    stays: it blanks when frames stop.  MUTATION CHECK: drop the
+    ``single_session`` narrowing in ``HidLcd._do_handshake`` -- 0 reopens."""
+    full = bytearray(512)
+    full[0:4] = b"\xda\xdb\xdc\xdd"
+    full[4], full[5], full[12] = 0, 52, 0x01
+    # probe: silent; handshake; then the reconnect's handshake
+    dev, transport = _quirked(tmp_path, monkeypatch,
+                              [b"", bytes(full), bytes(full)])
+
+    assert (dev.quirks.single_session, dev.needs_keepalive) == (False, True)
+    assert _write_after_stale(dev, transport) == (True, 1)
+
+
+def test_the_warframe_se_still_never_reconnects(tmp_path, monkeypatch) -> None:
+    """The panel that volunteered the short reply IS the single-session
+    firmware: a reopen wedges it (#228), so a failed write soft-fails and
+    the keepalive resends."""
+    dev, transport = _quirked(tmp_path, monkeypatch, [_short_reply()])
+
+    assert dev.quirks.single_session is True
+    assert _write_after_stale(dev, transport) == (False, 0)
+
+
+def test_the_warframe_se_is_disconnected_once_it_leaves_the_bus(
+    tmp_path, monkeypatch,
+) -> None:
+    """#323: after a wake reset the panel, every write failed ENODEV for 84 s
+    and the App never noted it lost -- single-session soft-failed every
+    error.  No session survives the device leaving the bus, so it is
+    disconnected: the transport closed, nothing reopened, the App told.
+    MUTATION CHECK: drop the ``is_gone_error`` exit in
+    ``_send_with_recovery`` -- it soft-fails and the transport stays open."""
+    from trcc.core.errors import DeviceDisconnectedError, TransportError
+
+    dev, transport = _quirked(tmp_path, monkeypatch, [_short_reply()])
+    opens = transport.opens
+
+    def gone() -> bool:
+        raise TransportError("USB write failed") from OSError(19, "No such device")
+
+    with pytest.raises(DeviceDisconnectedError):
+        dev._send_with_recovery(gone)
+    assert (transport.is_open, transport.opens - opens) == (False, 0)
 
 
 # ── Isolation: a normal Type-2 device is completely unaffected ────────
@@ -178,7 +414,6 @@ def test_normal_type2_still_uses_full_handshake(monkeypatch) -> None:
     # The normal path DID write the init packet and used the >=20-byte reply.
     assert len(transport.writes) == 1
     assert result.resolution == (320, 240)        # landscape, rotate=True path
-    assert dev.needs_keepalive is False
 
 
 # ── A quirk must not depend on which OTHER command ran first (#267) ──
@@ -193,12 +428,13 @@ def _quirk_app(tmp_path, scanned: bool):
 
     platform = MockPlatform(
         [{"type": "lcd", "name": "Frozen Warframe SE", "vid": "0416",
-          "pid": "5302", "pm": 58, "sub": 0, "bcd": "0x0407"}],
+          "pid": "5302", "pm": 58, "sub": 0, "bcd": "0x0407",
+          "reply": "da db dc dd 00 3a 00 00"}],
         tmp_path,
     )
     app = App(platform=platform)
     if scanned:                     # what DiscoverDevices would have cached
-        app.remember_scan([DeviceInfo(vid=0x0416, pid=0x5302, bcd_device=0x0407)])
+        app.connections.remember_scan([DeviceInfo(vid=0x0416, pid=0x5302, bcd_device=0x0407)])
     return app
 
 
@@ -217,15 +453,15 @@ def test_quirks_resolve_on_a_direct_connect_with_no_prior_discovery(
     longer listening — "153600 bytes sent", blank screen (#267).
 
     MUTATION CHECK: drop the enumerate-when-missing branch in
-    ``App._quirks_for`` and this fails — every quirk flag comes back False.
+    ``Connections._quirks_for`` and this fails — every quirk flag comes back False.
     """
     app = _quirk_app(tmp_path, scanned=False)
 
-    quirks = app._quirks_for(0x0416, 0x5302)
+    quirks = app.connections._quirks_for(0x0416, 0x5302)
 
     assert quirks.skip_init, "the SE's init packet reboots it — must be skipped"
     assert quirks.hid_reports and quirks.short_handshake
-    assert quirks.portrait_native and quirks.keepalive_stream
+    assert quirks.portrait_native and quirks.single_session
 
 
 def test_a_prior_discovery_is_still_honoured_and_costs_no_rescan(
@@ -242,9 +478,9 @@ def test_a_prior_discovery_is_still_honoured_and_costs_no_rescan(
         scans += 1
         return real()
 
-    app.platform.scan_devices = counting_scan   # type: ignore[method-assign]
+    app.platform.scan_devices = counting_scan
 
-    quirks = app._quirks_for(0x0416, 0x5302)
+    quirks = app.connections._quirks_for(0x0416, 0x5302)
 
     assert quirks.skip_init
     assert scans == 0, "a cached fingerprint must not trigger an enumeration"
@@ -255,7 +491,7 @@ def test_an_unknown_fingerprint_still_yields_no_quirks(tmp_path) -> None:
     the empty default is still the answer for an unlisted fingerprint."""
     app = _quirk_app(tmp_path, scanned=False)
 
-    quirks = app._quirks_for(0x0402, 0x3922)     # a SCSI panel, no quirks
+    quirks = app.connections._quirks_for(0x0402, 0x3922)     # a SCSI panel, no quirks
 
     assert not quirks.skip_init and not quirks.hid_reports
 
@@ -303,17 +539,10 @@ def test_the_quirk_transport_is_tried_only_after_the_ordinary_one_fails(
     from trcc.adapters.device.hid_lcd import HidLcd
     from trcc.core.commands import ConnectDevice
     from trcc.core.errors import HandshakeError
-    from trcc.core.models import Wire
 
+    # The override transport comes from MockPlatform, scripted like the
+    # ordinary one, so no hidapi is needed for a test about the RETRY.
     app = _quirk_app(tmp_path, scanned=False)
-    # hidapi is not installed in the test environment, and this test is about
-    # the RETRY, not about hidapi — so stand the override transport in with the
-    # same scripted one the ordinary path uses.
-    monkeypatch.setattr(
-        "trcc.adapters.device.transport.HidApiTransport",
-        lambda vid, pid, serial=None: app.platform.open_transport(
-            Wire.HID, vid, pid),
-    )
     real_connect = HidLcd.connect
     attempts = []
 
@@ -330,3 +559,63 @@ def test_the_quirk_transport_is_tried_only_after_the_ordinary_one_fails(
     assert len(attempts) == 2, "the override should have earned one retry"
     assert attempts[0] is not attempts[1], "the retry must rebuild the device"
     assert result.ok, f"the retry should have recovered: {result.message}"
+
+
+def test_the_quirk_transport_is_opened_by_the_platform(tmp_path, monkeypatch) -> None:
+    """The override transport comes from the Platform, so a stand-in scripts it.
+
+    MUTATION CHECK: build ``HidApiTransport`` in ``Connections.attach`` again -> the
+    sentinel below raises.
+    """
+    import trcc.adapters.device.transport as transport_mod
+
+    def real_hidapi(*a, **k):
+        raise AssertionError("a real hidapi transport was built")
+
+    monkeypatch.setattr(transport_mod, "HidApiTransport", real_hidapi)
+    app = _quirk_app(tmp_path, scanned=True)
+    asked: list[dict] = []
+    opener = app.platform.open_transport
+
+    def spy(*a, **k):
+        asked.append(k)
+        return opener(*a, **k)
+
+    monkeypatch.setattr(app.platform, "open_transport", spy)
+
+    app.connections.attach(0x0416, 0x5302, quirk_transport=True)
+
+    assert asked and asked[-1].get("hid_reports") is True
+
+
+def test_the_quirk_retry_keeps_what_the_panel_shows(tmp_path, monkeypatch) -> None:
+    """The retry rebuilds the DEVICE; the theme it was showing is not its to drop.
+
+    MUTATION CHECK: ``app.detach`` before the retry again and a reconnect of a
+    quirked panel comes back with no theme -- and no cast, slideshow or stream.
+    """
+    from pathlib import Path
+
+    from trcc.adapters.device.hid_lcd import HidLcd
+    from trcc.core.commands import ConnectDevice
+    from trcc.core.errors import HandshakeError
+    from trcc.core.models import Theme
+
+    app = _quirk_app(tmp_path, scanned=False)
+    real_connect = HidLcd.connect
+    attempts: list[object] = []
+
+    def failing_first(self):
+        attempts.append(self)
+        if len(attempts) == 1:
+            raise HandshakeError("ordinary transport said nothing")
+        return real_connect(self)
+
+    monkeypatch.setattr(HidLcd, "connect", failing_first)
+    theme = Theme(path=Path("/nonexistent/shown"), name="Shown",
+                  resolution=(320, 240))
+    app.active_themes["0416:5302"] = theme
+
+    assert app.dispatch(ConnectDevice(key="0416:5302")).ok
+
+    assert app.active_themes.get("0416:5302") is theme

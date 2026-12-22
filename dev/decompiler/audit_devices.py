@@ -25,14 +25,27 @@ so it doubles as a CI/regression guard on the FBL/resolution/widescreen port.
 Two things are reported but NOT counted toward the verdict:
 
   * **ThemeML** (native theme-catalog dir) — the C# seeds this from the
-    ``pmSub`` byte ONCE at onboarding (a hardware-mount default); ours is
-    re-derived at RUNTIME from the user orientation via ``oriented_resolution``.
-    They measure different things, so a difference here is *informational* — it
-    flags where the C# defaults a panel to portrait (``pmSub>=5``) that our port
-    defaults to landscape (orientation 0).  That gap is the likely #176/#203
-    root cause (a missing initial-orientation seed), NOT a rotation-math bug —
-    diffing it properly needs tracing our initial-orientation-on-connect, a
-    separate follow-up.
+    ``pmSub`` byte ONCE at onboarding (a hardware-mount default).
+
+    **This used to be incomparable, and is no longer.**  The note here said
+    diffing it properly "needs tracing our initial-orientation-on-connect, a
+    separate follow-up".  Done 2026-09-20: ``ConnectDevice.execute`` calls
+    ``Settings.seed_mount_orientation(key, profile.portrait_mounted)`` on first
+    connect, so a portrait-mounted panel starts at 90 and reads the transposed
+    catalog — the same thing the C# seeds from ``pmSub``.  Both sides are now
+    the FIRST-BOOT seeded value, so a row here is a REAL difference in the
+    mount rule.
+
+    Until that landed this compared our orientation-0 default against their
+    seeded value and reported **five** divergences, **two of which were this
+    auditor accusing correct code** (854x480 SUB=5 and 960x540 SUB=5) — the
+    same failure as the widescreen/``isBiliPingmu`` semantic split below.  It
+    is three now, and each carries its cause.
+
+    Still reported but NOT counted toward the verdict: one of the remaining
+    rows is not an orientation question at all.  The old ``MOUNT_3_OF_9`` gap
+    is PAID — ``is_portrait_mounted`` now models all nine of the C#'s mount
+    families, each with its own pmSub threshold.
 
   * **oracle-gap** rows — fingerprints our port handles that ``FormCZTVInit``
     does not branch on (the FBL 224/192 by-PM sub-splits live in a *different*
@@ -51,9 +64,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from formcztv_init import form_cztv_init, resolution_of
 
-from trcc.adapters.device.bulk_lcd import _BULK_BASE_FBL, _BULK_KNOWN_PMS
+from trcc.adapters.device.bulk_lcd import bulk_profile
 from trcc.core.models import oriented_resolution
 from trcc.core.protocol import get_profile, pm_to_fbl
+
+
+# Resolutions where our ``widescreen`` and the C#'s ``isBiliPingmu`` are two
+# correct flags with two meanings (see ``Row._SEMANTIC_SPLIT``).  Public so
+# ``tests/test_csharp_conformance.py`` reads the same fact instead of a copy.
+WIDESCREEN_SEMANTIC_SPLIT: frozenset[tuple[int, int]] = frozenset({(640, 172)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +121,10 @@ CORPUS: tuple[Fingerprint, ...] = (
     # --- widescreen 854x480 portrait-mount (pm=11 sub=5, #203) ---------------
     Fingerprint("854x480 pm11 sub5 (#203)",            fbl=0,  pm=11, mode=2,
                 sub=5),
+    # TRCC 2.1.8 extended this branch from (pm 9 || 11) to (pm 9 || 11 || 20)
+    # — FormCZTV.cs:947.  In the corpus so the new panel is checked on every
+    # `--all`, not only by the exhaustive sweep, which is a tool and not a gate.
+    Fingerprint("854x480 pm20 (added in 2.1.8)",       fbl=0,  pm=20, mode=2),
     # --- widescreen 1600x720 via (pm=1, sub=48) ------------------------------
     Fingerprint("1600x720 pm1 sub48",                  fbl=0,  pm=1, mode=2,
                 sub=48),
@@ -174,9 +197,8 @@ class Row:
     #:
     #: Two correct flags, two meanings, one axis.  Comparing them directly
     #: reported our shipping code as MISMATCH 1/19 for however long.
-    _SEMANTIC_SPLIT: ClassVar[frozenset[tuple[int, int]]] = frozenset({
-        (640, 172),
-    })
+    _SEMANTIC_SPLIT: ClassVar[frozenset[tuple[int, int]]] = (
+        WIDESCREEN_SEMANTIC_SPLIT)
 
     @property
     def wide_ok(self) -> bool:
@@ -231,13 +253,28 @@ def audit(fp: Fingerprint) -> Row:
 
     # ours — the shipping port for the same fingerprint.
     our_fbl = pm_to_fbl(fp.pm, fp.sub) if fp.pm_driven else fp.fbl
-    profile = get_profile(our_fbl, fp.pm)
+    # The SUB byte is passed.  It was not, and this auditor therefore resolved
+    # a profile the shipping code never builds -- the same defect it exists to
+    # catch, in the instrument itself.  (`get_profile` spends SUB on the encode
+    # rotation, which this audit does not compare, and on `portrait_mounted`,
+    # which it now does.)
+    profile = get_profile(our_fbl, fp.pm, fp.sub)
     our_res = profile.resolution
     our_wide = profile.widescreen
-    # Our native catalog dir at the default orientation (0 = landscape); the
-    # runtime model swaps it at 90/270.  This is the value compared, for info,
-    # against the C#'s pmSub-seeded ThemeML default.
-    ow, oh = oriented_resolution(our_res, 0)
+    # Our catalog dir at the orientation a FIRST BOOT actually lands on, not at
+    # a hardcoded 0.
+    #
+    # This function's own docstring said comparing ThemeML "needs tracing our
+    # initial-orientation-on-connect, a separate follow-up".  That follow-up is
+    # done: `ConnectDevice.execute` seeds `Settings.seed_mount_orientation(key,
+    # profile.portrait_mounted)` on first connect, so a portrait-mounted panel
+    # starts at 90 and reads the transposed catalog -- which is precisely what
+    # the C# seeds from `pmSub`.  The two ARE comparable now.
+    #
+    # Compared at 0, this reported five divergences.  Two of them -- 854x480
+    # SUB=5 and 960x540 SUB=5 -- were the auditor accusing CORRECT code, the
+    # same failure as the widescreen/isBiliPingmu split recorded above.
+    ow, oh = oriented_resolution(our_res, 90 if profile.portrait_mounted else 0)
     our_thememl = f"{ow}{oh}"
 
     return Row(fp, their_fbl, their_res, their_wide, their_thememl,
@@ -276,14 +313,10 @@ def _print(row: Row) -> None:
 def _bulk_resolution(pm: int, sub: int) -> tuple[int, int]:
     """The resolution ``BulkLcd.connect()`` resolves for a (pm, sub).
 
-    Mirrors the adapter's branch exactly and imports the SHIPPING
-    ``_BULK_KNOWN_PMS`` — so this checks the real code path, never a copy of it.
+    Asks the SHIPPING ``bulk_profile`` — this used to mirror its branch, and a
+    mirror is a second implementation waiting to drift.
     """
-    if pm in _BULK_KNOWN_PMS or (pm == 1 and sub in (48, 49)):
-        fbl = pm_to_fbl(pm, sub)
-    else:
-        fbl = _BULK_BASE_FBL
-    return get_profile(fbl, pm).resolution
+    return bulk_profile(pm, sub)[1].resolution
 
 
 def exhaustive_bulk() -> int:
@@ -294,22 +327,30 @@ def exhaustive_bulk() -> int:
     straight in), so it is fully bench-decidable.
 
     It read ZERO on 2026-07-11 — against the 2.0.3 decompile, five weeks before
-    the real 2.1.6 was extracted.  Against 2.1.6 it reads **11**: the PMs
-    2.1.6's ladder added (13, 14, 15, 16, 17, 18, 50, 63, 66, 68, 69) that
-    ``_BULK_KNOWN_PMS`` does not list.  That is a known, latent divergence
-    owned by ``BULK_PM_GAP`` in ``tests/test_csharp_conformance.py`` — this
-    tool measures it, it does not adjudicate it.  Read a CHANGE in the count as
-    the signal, not the count itself.
+    the real 2.1.6 was extracted.  Against 2.1.6 it read **11** and against 2.1.8 it reads **12** (pm 20, the new 854x480): the PMs
+    2.1.6's ladder added (13, 14, 15, 16, 17, 18, 50, 63, 66, 68, 69) that the
+    hand-written bulk allow-list did not.  Since that list became
+    ``in_pm_ladder`` (asked of the override tables themselves) it should read
+    only what the C# leaves unmodelled.  Read a CHANGE in the count as the
+    signal, not the count itself.
     """
     cases = [(pm, 0) for pm in range(256)] + [(1, 48), (1, 49)]
-    diverge = [
-        (pm, sub, _bulk_resolution(pm, sub), theirs)
-        for pm, sub in cases
-        if (theirs := resolution_of(form_cztv_init(fbl=72, m=2, pm=pm, pmSub=sub)))
-        != _bulk_resolution(pm, sub)
-    ]
+    diverge: list[tuple[int, int, tuple[int, int], tuple[int, int]]] = []
+    unmodelled: list[tuple[int, int, tuple[int, int]]] = []
+    for pm, sub in cases:
+        st = form_cztv_init(fbl=72, m=2, pm=pm, pmSub=sub)
+        ours = _bulk_resolution(pm, sub)
+        if not st.models_geometry:
+            # The C# sets no resolution flag: its 240x320 is the header
+            # constant, not a panel, so there is nothing to compare.
+            unmodelled.append((pm, sub, ours))
+        elif (theirs := resolution_of(st)) != ours:
+            diverge.append((pm, sub, ours, theirs))
     print(f"Exhaustive bulk sweep: {len(cases)} fingerprints "
           "(pm 0-255 + 1/48, 1/49) vs C# FormCZTVInit(72, 2, pm, sub)")
+    for pm, sub, ours in unmodelled:
+        print(f"  unmodelled pm={pm} sub={sub}: the C# sets no resolution flag "
+              f"(header constant 240x320); ours={_res(ours)}")
     if diverge:
         print(f"  {len(diverge)} DIVERGE from the C#:")
         for pm, sub, ours, theirs in diverge:
@@ -319,9 +360,131 @@ def exhaustive_bulk() -> int:
     return 0
 
 
+#: The wire "mode" -- ``FormCZTVInit``'s SECOND argument.  ``AUDIT_DISCOVERY.md``
+#: cites it as ``1``=SPI, ``2``, ``3``=HID, ``10``, read off the shared-memory
+#: synthesis table (``Form1.cs:679-805``).
+#:
+#: It is NOT derivable from a ``trcc report``, and this is the whole reason the
+#: walk below refuses to pick one.  Measured against the hand-verified corpus:
+#: our registry declares ``fbl`` for ``0416:5408`` (LY) and ``0416:5406``, yet
+#: both are ``pm_driven=True, mode=2`` there -- so "the registry knows the fbl"
+#: does NOT imply the fbl-direct mode.  And mode decides the answer: pm=11
+#: sub=5 resolves 854x480 at mode 2 and falls through to the bare 240x320 at
+#: modes 1 and 3.  Guessing it manufactures a false "the C# has no branch".
+_MODES: tuple[int, ...] = (1, 2, 3)
+
+
+def walk(pm: int, sub: int, fbl: int, mode: int | None,
+         trace: bool) -> int:
+    """Walk ONE fingerprint through the C#, without inventing what we lack.
+
+    Three outcomes, and the difference between them is the point:
+
+    * the corpus carries this ``(pm, sub)`` -- walk it with the VERIFIED mode
+      and diff it; authoritative.
+    * it does not, and no ``--mode`` was given -- walk every mode and label the
+      rows CANDIDATES.  ``mode``/``fbl`` are per-SKU facts a report does not
+      carry, so a single answer here would be a guess wearing a verdict's
+      clothes.
+    * no mode resolves a geometry -- say so.  That is a real, citable answer
+      (``FormCZTVInit`` genuinely has no branch for this PM), not a failure.
+    """
+    match = [fp for fp in CORPUS if fp.pm == pm and fp.sub == sub]
+    if match:
+        print(f"\n{'=' * 60}\nCORPUS MATCH — verified mode, authoritative")
+        for fp in match:
+            row = audit(fp)
+            _print(row)
+            if trace:
+                _trace(fp)
+        return 0
+
+    modes = (mode,) if mode is not None else _MODES
+    label = ("the mode you passed — UNVERIFIED for this SKU"
+             if mode is not None else
+             "CANDIDATES — no corpus row carries this fingerprint, and a "
+             "report does not\n  carry mode/fbl.  These are what the C# WOULD "
+             "resolve per mode, not a verdict.")
+    print(f"\n{'=' * 60}\nNO CORPUS ROW for pm={pm} sub={sub}\n  {label}")
+
+    modelled = 0
+    for m in modes:
+        fp = Fingerprint(f"pm={pm} sub={sub} @ mode {m}",
+                         fbl=fbl, pm=pm, mode=m, sub=sub,
+                         pm_driven=(fbl == 0))
+        row = audit(fp)
+        _print(row)
+        if trace:
+            _trace(fp)
+        modelled += row.oracle_models
+
+    if not modelled:
+        print(f"\n  FormCZTVInit has NO branch for pm={pm} at any mode "
+              f"({', '.join(map(str, modes))}).")
+        print("  The C# falls through to its bare 240x320 default, so the "
+              "vendor app\n  resolves nothing for this panel here either — a "
+              "finding, not a gap in\n  this tool.  Where it DOES get its "
+              "geometry is FormCZTV.cs:682-821.")
+    return 0
+
+
+def summarise(pm: int, sub: int, fbl: int = 0) -> list[str]:
+    """Compact ours-vs-theirs lines for ONE fingerprint, for ``triage.py``.
+
+    Same decisions as :func:`walk` -- both go through ``CORPUS`` and
+    ``audit`` -- at the verbosity a reporter thread needs rather than the
+    auditor's full table.
+    """
+    match = [fp for fp in CORPUS if fp.pm == pm and fp.sub == sub]
+    if match:
+        row = audit(match[0])
+        if not row.oracle_models:
+            return [f"C# oracle: no FormCZTVInit branch (corpus row "
+                    f"{match[0].label!r})"]
+        verdict = "**DIFF — go read control-flow.json**" if row.diverges else "match"
+        return [
+            f"C# oracle [{match[0].label}, verified mode {match[0].mode}]",
+            f"    fbl  {row.their_fbl} vs ours {row.our_fbl}   "
+            f"res {_res(row.their_res)} vs ours {_res(row.our_res)}   "
+            f"wide {row.their_wide} vs ours {row.our_wide}   -> {verdict}",
+        ]
+    rows = [audit(Fingerprint(f"mode {m}", fbl=fbl, pm=pm, mode=m, sub=sub,
+                              pm_driven=(fbl == 0)))
+            for m in _MODES]
+    modelled = [r for r in rows if r.oracle_models]
+    if not modelled:
+        return [f"C# oracle: FormCZTVInit has NO branch for pm={pm} at any "
+                f"mode — the vendor app resolves this panel's geometry at "
+                f"FormCZTV.cs:682-821, which is NOT ported.",
+                f"    ours: fbl={rows[0].our_fbl} "
+                f"res={_res(rows[0].our_res)}"]
+    out = [f"C# oracle: pm={pm} sub={sub} is not in the corpus — CANDIDATES "
+           f"per mode (a report carries no mode/fbl):"]
+    out += [f"    mode {r.fp.mode}: C# {_res(r.their_res)} fbl={r.their_fbl}"
+            f"   vs ours {_res(r.our_res)} fbl={r.our_fbl}" for r in modelled]
+    return out
+
+
+def _trace(fp: Fingerprint) -> None:
+    """The line-cited walk through the C#, which the verdict table hides."""
+    st = form_cztv_init(fbl=fp.fbl, m=fp.mode, pm=fp.pm, pmSub=fp.sub)
+    print("  --- C# walk ---")
+    for line in st.trace:
+        print(f"  {line}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--pm", type=int, help="filter the corpus to this PM byte")
+    ap.add_argument("--pm", type=int, help="handshake PM byte")
+    ap.add_argument("--sub", type=int, default=0, help="handshake SUB byte")
+    ap.add_argument("--fbl", type=int, default=0,
+                    help="FBL the device reported, if it reports one at all "
+                         "(0 = the pm ladder derives it)")
+    ap.add_argument("--mode", type=int, choices=_MODES,
+                    help="FormCZTVInit's wire mode.  Omit it — a report does "
+                         "not carry one and every mode is walked instead")
+    ap.add_argument("--trace", action="store_true",
+                    help="print the line-cited walk through the C#")
     ap.add_argument("--all", action="store_true", help="audit the whole corpus")
     ap.add_argument("--exhaustive-bulk", action="store_true",
                     help="sweep the whole bulk PM space vs the C# (the wall)")
@@ -333,15 +496,23 @@ def main() -> int:
     if args.all:
         corpus = CORPUS
     elif args.pm is not None:
-        corpus = tuple(fp for fp in CORPUS if fp.pm == args.pm)
+        # A fingerprint the corpus does not carry used to be an ``ap.error``,
+        # which is how a REPORTER's device -- the only fingerprint that matters
+        # -- was the one the oracle refused.  #267 posts pm=58; the corpus has
+        # 19 hand-curated rows and 15 PMs, and 58 is not among them.
+        corpus = tuple(fp for fp in CORPUS
+                       if fp.pm == args.pm
+                       and (args.sub == 0 or fp.sub == args.sub))
         if not corpus:
-            ap.error(f"no corpus device with pm={args.pm}")
+            return walk(args.pm, args.sub, args.fbl, args.mode, args.trace)
     else:
-        ap.error("pass --pm N for one device family, or --all")
+        ap.error("pass --pm N (with --sub M) for one device, or --all")
 
     rows = [audit(fp) for fp in corpus]
     for row in rows:
         _print(row)
+        if args.trace:
+            _trace(row.fp)
 
     modelled = [r for r in rows if r.oracle_models]
     diffs = [r for r in modelled if r.diverges]
@@ -350,11 +521,25 @@ def main() -> int:
 
     print(f"\n{'=' * 60}")
     if info:
-        print(f"ThemeML default differs (info, not a bug) on {len(info)} "
-              "device(s) — C# seeds native orientation from pmSub, ours "
-              "defaults to 0:")
+        # Both sides are now the SEEDED catalog, so a row here is a real
+        # difference in the mount rule -- not the old artifact of comparing our
+        # orientation-0 default against their pmSub-seeded value.
+        print(f"ThemeML differs on {len(info)} device(s) — both sides are the "
+              "FIRST-BOOT seeded catalog, so these are real:")
         for r in info:
-            print(f"  - {r.fp.label}: C#={r.their_thememl} ours={r.our_thememl}")
+            # A trailing letter is a per-SKU artwork LIBRARY suffix (Levita's
+            # `1600720l`), not a transposition -- a different phenomenon that
+            # widening the mount rule will not touch.
+            kind = ("variant suffix, not orientation"
+                    if r.their_thememl.rstrip("0123456789")
+                    else "mount rule")
+            print(f"  - {r.fp.label}: C#={r.their_thememl} "
+                  f"ours={r.our_thememl}  [{kind}]")
+        print("  A mount-rule row now means a RESOLUTION gap, not a mount "
+              "gap: `is_portrait_mounted` models all nine of the C#'s "
+              "families, so a mismatch means the profile resolved to a "
+              "resolution the panel does not have -- check the resolution "
+              "axis of tests/test_csharp_conformance.py first.")
     if gaps:
         print(f"oracle-gap: {len(gaps)} device(s) FormCZTVInit resolves no "
               "geometry for — they fell through to the 240x320 default.")

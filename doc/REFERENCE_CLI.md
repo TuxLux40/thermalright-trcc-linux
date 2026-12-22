@@ -5,7 +5,7 @@
      Regenerate: PYTHONPATH=src python3 dev/gen_cli_reference.py
      A command's text here IS its docstring; edit that. -->
 
-TRCC — Thermalright LCD/LED cooler control (clean-slate build).
+TRCC — Thermalright LCD/LED cooler control.
 
 Commands that act on a device take its **`KEY`** — the USB `VID:PID` shown by `trcc detect`, e.g. `0402:3922` — as the first argument.
 
@@ -26,9 +26,10 @@ trcc [OPTIONS] COMMAND [ARGS]...
 - [`trcc daemon`](#trcc-daemon)
 - [`trcc daemon-status`](#trcc-daemon-status)
 - [`trcc detect`](#trcc-detect)
+- [`trcc dispatch`](#trcc-dispatch)
 - [`trcc doctor`](#trcc-doctor)
-- [`trcc ensure-daemon`](#trcc-ensure-daemon)
 - [`trcc gui`](#trcc-gui)
+- [`trcc hud`](#trcc-hud)
 - [`trcc kill`](#trcc-kill)
 - [`trcc qtgui`](#trcc-qtgui)
 - [`trcc quickstart`](#trcc-quickstart)
@@ -38,6 +39,7 @@ trcc [OPTIONS] COMMAND [ARGS]...
 - [`trcc setup`](#trcc-setup)
 - [`trcc shell`](#trcc-shell)
 - [`trcc status`](#trcc-status)
+- [`trcc thanks`](#trcc-thanks)
 - [`trcc version`](#trcc-version)
 - [`trcc config`](#trcc-config) — command group
 - [`trcc device`](#trcc-device) — command group
@@ -62,10 +64,13 @@ trcc api [OPTIONS]
 | `--port`, `-p` `PORT` | Bind port |
 | `--token`, `-t` `TOKEN` | Persistent API token. When set, every request must carry `X-API-Token: <token>`. When omitted with --host 127.0.0.1, the API is unauth'd (loopback dev mode). Omitting it with any other --host is REJECTED — refusing to bind a public interface without auth. Use --token random:<n> to generate. |
 | `--pair` | Show a one-time 6-char pairing code in the terminal. Remote devices POST it to /pair to exchange for the API token. Requires --token. |
+| `--tls` | Serve HTTPS with a self-signed certificate, made once and kept in the config directory. Its SHA-256 fingerprint is printed so a client can pin it. |
+| `--tls-cert` `TLS_CERT` | Your own certificate (PEM). Needs --tls-key; implies --tls. |
+| `--tls-key` `TLS_KEY` | Your own private key (PEM). Needs --tls-cert; implies --tls. |
 
 ### `trcc daemon`
 
-Run the background daemon that owns USB + serves CLI/API clients. One process per user. Binds a Unix socket at `$XDG_RUNTIME_DIR/trcc.sock` and serves Commands until SIGTERM / SIGINT or a remote `trcc kill`. Sets `TRCC_DAEMON=1` to route clients through this daemon.
+Run the background daemon that owns USB + serves CLI/API clients. One process per user. Binds a Unix socket at `$XDG_RUNTIME_DIR/trcc.sock` (`~/.cache/trcc.sock` where that is unset, e.g. macOS) and serves Commands until SIGTERM / SIGINT or a remote `trcc kill`. This is the shared App: every other trcc command and window finds it and uses it, and the first one to need it starts it when none is running.
 
 ```bash
 trcc daemon
@@ -87,6 +92,24 @@ Alias for `trcc device list` — list attached devices.
 trcc detect
 ```
 
+### `trcc dispatch`
+
+Run any Command by name -- TRCC's or any module's -- as the App's socket does. `--list` shows them all, with their fields.
+
+```bash
+trcc dispatch [OPTIONS] [COMMAND] [FIELDS]
+```
+
+| Argument | Description |
+|---|---|
+| `COMMAND` | The Command's name, e.g. RamLighting *(optional)* |
+| `FIELDS` | field=value -- a value is JSON when it parses (5, true, [1, 2]), text otherwise *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--json` | The whole Result, as JSON. |
+| `--list` | List every Command. |
+
 ### `trcc doctor`
 
 Alias for `trcc system doctor` — health checks.
@@ -95,21 +118,9 @@ Alias for `trcc system doctor` — health checks.
 trcc doctor
 ```
 
-### `trcc ensure-daemon`
-
-Start the background daemon if it is not already running. *Is the daemon up? No — create it. Yes — nothing to do.* Idempotent, so a script can run it unconditionally before dispatching rather than probing first and racing between the probe and the spawn. Worth doing before a batch of commands: the daemon owns USB, the sensor poll and the render loop, so every client that talks to it does that work zero times instead of once each.
-
-```bash
-trcc ensure-daemon [OPTIONS]
-```
-
-| Option | Description |
-|---|---|
-| `--timeout` `TIMEOUT` | Seconds to wait for a spawned daemon. |
-
 ### `trcc gui`
 
-Launch the legacy Windows-style GUI (port in progress). Today's shell hosts the device sidebar + a diagnostic content area — enough to prove the legacy-on-next/-bus pattern end to end on real hardware. Real feature panels (LCD handler, theme settings, mask, video, LED) land in subsequent passes. `--resume` starts hidden in the tray (XDG autostart-on-login); bare `trcc gui` shows the window. `--decorated` asks the window manager for a normal frame. The default shell is frameless and drags by its top strip, which some window managers will not move at all — leaving the window pinned where it opened with no way to shift it (#231). The capability already existed and two guides already documented the flag; only the flag itself was missing (#247).
+Launch the Windows-style GUI. `--resume` starts hidden in the tray (XDG autostart-on-login); bare `trcc gui` shows the window. `--decorated` asks the window manager for a normal frame. The default shell is frameless and drags by its top strip, which some window managers will not move at all — leaving the window pinned where it opened with no way to shift it (#231). The capability already existed and two guides already documented the flag; only the flag itself was missing (#247).
 
 ```bash
 trcc gui [OPTIONS]
@@ -119,6 +130,14 @@ trcc gui [OPTIONS]
 |---|---|
 | `--resume`, `--tray`, `--minimized` | Start hidden in the system tray instead of showing the window — used by XDG autostart on login. The last-used theme is restored automatically. |
 | `--decorated` | Draw the window with your desktop's normal title bar and borders instead of the frameless Windows-style shell. Use it if the window will not move or your window manager does not decorate frameless windows. |
+
+### `trcc hud`
+
+Launch hudgui -- the gui redesigned as a HUD: a chrome menu bar, the live panel preview, and panels that drop down over it.
+
+```bash
+trcc hud
+```
 
 ### `trcc kill`
 
@@ -130,7 +149,7 @@ trcc kill
 
 ### `trcc qtgui`
 
-Launch the Qt-native GUI (clean-slate, layout-driven). This is the rebuild's GUI — built up over G1–G5 and used during development. See `gui` for the legacy Windows-style port. `--resume` starts hidden in the tray, the same as `gui`. Without it qtgui could not be autostarted sanely: it would pop a window on every login where the gui skin comes up quietly.
+Launch the Qt-native GUI (layout-driven). See `gui` for the Windows-style one. `--resume` starts hidden in the tray, the same as `gui`. Without it qtgui could not be autostarted sanely: it would pop a window on every login where the gui skin comes up quietly.
 
 ```bash
 trcc qtgui [OPTIONS]
@@ -154,7 +173,7 @@ trcc quickstart [OPTIONS]
 
 ### `trcc report`
 
-Alias for `trcc system debug-report` — full diagnostic dump.
+Alias for `trcc system debug-report` — the report file for an issue.
 
 ```bash
 trcc report [OPTIONS]
@@ -162,7 +181,7 @@ trcc report [OPTIONS]
 
 | Option | Description |
 |---|---|
-| `--output`, `-o` `OUTPUT` | Write the report to this path instead of stdout. |
+| `--output`, `-o` `OUTPUT` | Where to write the report (default trcc-report.txt in your home folder) -- attach that file to a GitHub issue. '-' prints it instead. |
 | `--log-lines` `LOG_LINES` | How many trailing log lines to include. |
 
 ### `trcc sensors`
@@ -187,6 +206,9 @@ trcc serve [OPTIONS]
 | `--port`, `-p` `PORT` | Bind port |
 | `--token`, `-t` `TOKEN` | Same semantics as `trcc api --token` — see `trcc api --help`. |
 | `--pair` | Same semantics as `trcc api --pair` — see `trcc api --help`. |
+| `--tls` | Serve HTTPS with a self-signed certificate, made once and kept in the config directory. Its SHA-256 fingerprint is printed so a client can pin it. |
+| `--tls-cert` `TLS_CERT` | Your own certificate (PEM). Needs --tls-key; implies --tls. |
+| `--tls-key` `TLS_KEY` | Your own private key (PEM). Needs --tls-cert; implies --tls. |
 
 ### `trcc setup`
 
@@ -221,6 +243,14 @@ trcc status [OPTIONS]
 |---|---|
 | `--json` | Emit JSON instead of human text. |
 
+### `trcc thanks`
+
+Thank the open-source work TRCC is built on.
+
+```bash
+trcc thanks
+```
+
 ### `trcc version`
 
 Print the installed TRCC version.
@@ -235,7 +265,7 @@ App-global preferences: temp unit, language, GPU, refresh interval.
 
 ### `trcc config date-format`
 
-Set the global LCD overlay date format.
+Set every LCD date element's pattern, on every device.
 
 ```bash
 trcc config date-format FMT
@@ -307,7 +337,7 @@ trcc config temp-unit UNIT
 
 ### `trcc config time-format`
 
-Set the global LCD overlay clock format.
+Set every LCD clock element to 12h or 24h, on every device.
 
 ```bash
 trcc config time-format FMT
@@ -320,6 +350,18 @@ trcc config time-format FMT
 ## `trcc device`
 
 Discover and connect to TRCC devices.
+
+### `trcc device canvas`
+
+The panel's NATIVE pixels — the size to AUTHOR an asset for. Not the size to DRAW a preview at: that folds the user orientation and the active theme's composition, while a theme, a mask or a Theme.zt is authored at the panel's own pixels and the firmware mounts it. `source` says which answer this is — the handshake the panel gave, the scan, or the product registry — because when a panel comes out the wrong shape, WHICH source won is the diagnostic.
+
+```bash
+trcc device canvas KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
 
 ### `trcc device connect`
 
@@ -335,7 +377,7 @@ trcc device connect KEY
 
 ### `trcc device disconnect`
 
-Close the transport and drop the device.
+Let a device go, and leave it to any other program. TRCC stops driving it and does not take it back on its own -- not after a restart, a replug or a wake -- until `trcc device connect KEY`. Two identical units are told apart by USB port: moved to another port, a unit is a new one to TRCC.
 
 ```bash
 trcc device disconnect KEY
@@ -375,7 +417,7 @@ trcc device reset KEY
 
 ### `trcc device state`
 
-Show what a device IS — identity, connection, handshake geometry. `native_resolution` is what the product registry claims; `resolution` is what the panel answered at handshake. When they differ, the handshake wins and the difference is usually the thing worth reporting.
+Show what a device IS — identity, connection, handshake geometry. `catalog_*` is what the product registry claims for the USB id; `product` and `resolution` are the cooler the handshake identified. When they differ, the handshake wins and the difference is usually the thing worth reporting.
 
 ```bash
 trcc device state KEY
@@ -445,6 +487,18 @@ trcc display boot-anim [OPTIONS] KEY FRAMES_DIR
 |---|---|
 | `--delay`, `-d` `DELAY_DS` | Dwell time per frame in deciseconds (10 = 1.0 s, max 25 = 2.5 s) |
 
+### `trcc display clear-inset`
+
+Take the box away; the theme under it is untouched.
+
+```bash
+trcc display clear-inset KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+
 ### `trcc display color`
 
 Display a single solid color on the LCD. Smallest path that exercises the full wire chain (handshake-derived profile + DisplayService encoder + Device.send). Useful diagnostic for confirming a device class works end-to-end on real hardware.
@@ -477,7 +531,7 @@ trcc display configure-slideshow [OPTIONS] KEY THEMES
 
 ### `trcc display export-video`
 
-Encode a clip into a loose `Theme.zt` sized for the device's panel. Distinct from `load-video`, which stages a whole theme directory and applies it. This gives you the `.zt` file itself — to set as a background, to keep, or to hand to `set-background`. The encode runs in the background and reports on the event bus, so `--wait` follows it and `--no-wait` returns immediately with the token. Under `TRCC_DAEMON=1` the work happens in the daemon and this terminal is simply watching it, which is why the progress can be followed from a process that is not doing the encoding.
+Encode a clip into a loose `Theme.zt` sized for the device's panel. Distinct from `load-video`, which stages a whole theme directory and applies it. This gives you the `.zt` file itself — to set as a background, to keep, or to hand to `set-background`. The encode runs in the background and reports on the event bus, so `--wait` follows it and `--no-wait` returns immediately with the token. The work happens in the shared App and this terminal only watches it, which is why the progress can be followed from a process that is not doing the encoding.
 
 ```bash
 trcc display export-video [OPTIONS] KEY PATH
@@ -493,7 +547,26 @@ trcc display export-video [OPTIONS] KEY PATH
 | `--start`, `-s` `START_MS` | Clip start in milliseconds (default: 0). |
 | `--end`, `-e` `END_MS` | Clip end in milliseconds (default: the whole clip). |
 | `--rotation`, `-r` `ROTATION` | Rotation in degrees: 0 / 90 / 180 / 270. |
+| `--fit`, `-f` `FIT` | Fit the clip to the panel: 'width' / 'height' pin that axis and crop the overflow, 'stretch' fills both. Omit for the auto fit -- scale inside the panel, never crop. A .zt is encoded AT canvas size, so this is baked in. |
+| `--fps` `FPS` | Frames per second: 15 (default, as the Windows app) or 24. |
 | `--wait` | Follow progress until the encode finishes (default), or print the token and return. |
+
+### `trcc display game`
+
+Game mode: while CPU usage stays above the threshold for 11 seconds, the panel shows only its overlay, on black, until it falls back.
+
+```bash
+trcc display game [OPTIONS] KEY [STATE]
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `STATE` | 'on' / 'off'; omit to change only the threshold *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--threshold` `THRESHOLD` | CPU usage % above which game mode takes the panel (0-99) |
 
 ### `trcc display keepalive`
 
@@ -557,7 +630,7 @@ trcc display load-theme KEY PATH
 
 ### `trcc display load-video`
 
-Play a video on the LCD as a single-video theme. Transcodes the source to a `Theme.zt` matching the device's native resolution (.zt inputs are copied as-is), stages a one-file theme, then dispatches LoadTheme. Device must be attached so we know the target resolution.
+Play a video on the LCD as a single-video theme. The file plays as it is, with the device's fit (`display set-fit-mode`) applied live. Any of --start / --end / --rotation cuts it instead: that clip is baked into a `Theme.zt` at the panel's size and the current fit, as the Windows trimmer does (.zt inputs always go in as they are). Device must be attached so we know the panel's size.
 
 ```bash
 trcc display load-video [OPTIONS] KEY PATH
@@ -570,22 +643,9 @@ trcc display load-video [OPTIONS] KEY PATH
 
 | Option | Description |
 |---|---|
-| `--start`, `-s` `START_MS` | Clip start in milliseconds (default: 0). |
-| `--end`, `-e` `END_MS` | Clip end in milliseconds (default: probe duration, fallback 10s). |
+| `--start`, `-s` `START_MS` | Cut from here, in milliseconds (default: 0). |
+| `--end`, `-e` `END_MS` | Cut to here, in milliseconds (default: the file's end). |
 | `--rotation`, `-r` `ROTATION` | Rotation in degrees: 0 / 90 / 180 / 270. |
-
-### `trcc display loop-video`
-
-Toggle whether video wraps at the end or sticks at the last frame.
-
-```bash
-trcc display loop-video KEY STATE
-```
-
-| Argument | Description |
-|---|---|
-| `KEY` | Device key |
-| `STATE` | 'on' (loop) or 'off' (single-pass) |
 
 ### `trcc display mask-position`
 
@@ -616,7 +676,7 @@ trcc display mask-visible KEY STATE
 
 ### `trcc display media-player`
 
-Set the media-player source — a local file or a web URL/stream. Wraps `SetMediaPlayer`: a local file plays through the video pipeline; a web URL is referenced (persisted so `theme save` captures it). An empty URI clears the source.
+Set the media-player source — a local file or a web URL/stream. Wraps `SetMediaPlayer`: a local file plays through the video pipeline; a web URL (http, https, rtsp) plays as a live stream. An empty URI clears the source.
 
 ```bash
 trcc display media-player KEY [URI]
@@ -651,7 +711,7 @@ trcc display overlay-add [OPTIONS] KEY TYPE_
 | Argument | Description |
 |---|---|
 | `KEY` | Device key, e.g. 0402:3922 |
-| `TYPE_` | 'text' / 'metric' / 'clock' |
+| `TYPE_` | 'text' / 'metric' / 'clock' / 'module' |
 
 | Option | Description |
 |---|---|
@@ -663,9 +723,13 @@ trcc display overlay-add [OPTIONS] KEY TYPE_
 | `--source` `SOURCE` | Clock source: time / weekday / date |
 | `--color` `COLOR` | -- |
 | `--size` `SIZE` | -- |
+| `--font` `FONT` | Font family, e.g. 'Microsoft YaHei' (list them with `trcc system list-fonts`); empty keeps the theme default |
 | `--bold` | -- |
 | `--italic` | -- |
 | `--show-unit` | Draw the metric's unit (°C/%/MHz/RPM) after the number, or the bare number when the unit is baked into the theme art |
+| `--ref` `REF` | What a module draws (type=module): <folder>/<id> |
+| `--width` `WIDTH` | The module picture's width (type=module) |
+| `--height` `HEIGHT` | Its height (type=module) |
 | `--id` `ELEMENT_ID` | Explicit element id (default: auto-generated UUID) |
 
 ### `trcc display overlay-background`
@@ -694,22 +758,17 @@ trcc display overlay-delete KEY ELEMENT_ID
 | `KEY` | -- |
 | `ELEMENT_ID` | ID returned by overlay-add |
 
-### `trcc display overlay-flash`
+### `trcc display overlay-list`
 
-Briefly highlight an overlay element in the GUI.
+Show what is currently drawn on the device's screen. The read half of overlay. `overlay-update` / `overlay-delete` / `overlay-flash` all take an element id, and until this existed the only source of one was the line `overlay-add` printed when you created it — so the ids were unrecoverable the moment the terminal scrolled.
 
 ```bash
-trcc display overlay-flash [OPTIONS] KEY ELEMENT_ID
+trcc display overlay-list KEY
 ```
 
 | Argument | Description |
 |---|---|
-| `KEY` | -- |
-| `ELEMENT_ID` | -- |
-
-| Option | Description |
-|---|---|
-| `--duration`, `-d` `DURATION_MS` | Flash duration in milliseconds |
+| `KEY` | Device key, e.g. 0402:3922 |
 
 ### `trcc display overlay-render`
 
@@ -748,6 +807,7 @@ trcc display overlay-update [OPTIONS] KEY ELEMENT_ID
 | `--y` `Y` | -- |
 | `--color` `COLOR` | -- |
 | `--size` `SIZE` | -- |
+| `--font` `FONT` | Font family, e.g. 'Microsoft YaHei' (list them with `trcc system list-fonts`); omit to leave the typeface alone |
 | `--text` `TEXT` | -- |
 | `--metric` `METRIC` | -- |
 | `--format` `FMT` | -- |
@@ -755,6 +815,9 @@ trcc display overlay-update [OPTIONS] KEY ELEMENT_ID
 | `--bold` | -- |
 | `--italic` | -- |
 | `--show-unit` | Draw the metric's unit (°C/%/MHz/RPM) after the number, or the bare number when the unit is baked into the theme art |
+| `--ref` `REF` | -- |
+| `--width` `WIDTH` | -- |
+| `--height` `HEIGHT` | -- |
 
 ### `trcc display pause-video`
 
@@ -768,6 +831,26 @@ trcc display pause-video KEY STATE
 |---|---|
 | `KEY` | Device key |
 | `STATE` | 'on' (pause) or 'off' (resume) |
+
+### `trcc display place-module`
+
+Put what a module draws on the panel now in a rectangle of its layout.
+
+```bash
+trcc display place-module [OPTIONS] KEY [MODULE]
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `MODULE` | The module whose picture the layout gets (default: the one drawing on the panel now) *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--x` `X` | Left edge |
+| `--y` `Y` | Top edge |
+| `--width` `WIDTH` | Width (0: the rest of the panel from x, y) |
+| `--height` `HEIGHT` | Height (0: the rest of the panel from x, y) |
 
 ### `trcc display play`
 
@@ -804,7 +887,7 @@ trcc display play-video [OPTIONS] KEY PATH
 
 ### `trcc display restore-theme`
 
-Reload the device's persisted theme — convenience after restart.
+Restore the device's saved display (theme + background; Theme1 if none).
 
 ```bash
 trcc display restore-theme KEY
@@ -828,23 +911,43 @@ trcc display resume [OPTIONS]
 
 ### `trcc display screencast`
 
-Stream a screen region to the LCD until interrupted. Wraps `StartScreencast` — the GUI `ScreencastHandler` subscriber drives the per-frame Qt capture timer. Ctrl-C calls `StopScreencast` for clean teardown.
+Stream a screen region to the LCD until interrupted. Wraps `StartScreencast`, which starts capturing. Ctrl-C calls `StopScreencast` for clean teardown. Without a region it casts the device's stored one (`screencast-region`, or the loaded theme's); a given region is stored as the device's.
 
 ```bash
-trcc display screencast [OPTIONS] KEY X Y W H
+trcc display screencast [OPTIONS] KEY [X] [Y] [W] [H]
 ```
 
 | Argument | Description |
 |---|---|
 | `KEY` | Device key, e.g. 0402:3922 |
-| `X` | Top-left X coordinate of capture region (px) |
-| `Y` | Top-left Y coordinate of capture region (px) |
-| `W` | Capture region width (px) |
-| `H` | Capture region height (px) |
+| `X` | Top-left X of the capture region (px) *(optional)* |
+| `Y` | Top-left Y of the capture region (px) *(optional)* |
+| `W` | Capture region width (px); 0 0 0 0 casts the stored region *(optional)* |
+| `H` | Capture region height (px) *(optional)* |
 
 | Option | Description |
 |---|---|
 | `--audio` | Pipe system audio alongside the video feed (Linux: PipeWire) |
+
+### `trcc display screencast-region`
+
+Set the device's screen-cast region; a running cast follows it.
+
+```bash
+trcc display screencast-region [OPTIONS] KEY X Y W H
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `X` | Top-left X on screen (px) |
+| `Y` | Top-left Y on screen (px) |
+| `W` | Region width (px) |
+| `H` | Region height (px) |
+
+| Option | Description |
+|---|---|
+| `--hide-border` | Hide the on-screen border around the region (default: unchanged) |
 
 ### `trcc display seek-video`
 
@@ -898,6 +1001,25 @@ trcc display set-fit-mode KEY MODE
 | `KEY` | Device key, e.g. 0402:3922 |
 | `MODE` | Fit mode: 'width' (letterbox), 'height' (pillarbox), 'stretch' |
 
+### `trcc display set-inset`
+
+Put a module's picture in a box over the panel's theme.
+
+```bash
+trcc display set-inset [OPTIONS] KEY MODULE
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `MODULE` | The module whose picture goes in the box |
+
+| Option | Description |
+|---|---|
+| `--corner` `CORNER` | Corner: top-left, top-right, bottom-left, bottom-right |
+| `--size` `SIZE` | Size: small, medium, large, full |
+| `--over-metrics` | Draw the box over the metrics instead of under them |
+
 ### `trcc display set-orientation`
 
 Set per-device rotation.
@@ -913,7 +1035,7 @@ trcc display set-orientation KEY DEGREES
 
 ### `trcc display sleep`
 
-Blank the panel so it goes dark (the shutdown / turn-off action). Sends a solid-black frame (LCD) or an all-off payload (LED) — the same Command the GUI + daemon fire at PC shutdown so the screen doesn't hold its last image lit. Idempotent; auto-connects in a fresh process.
+Blank the panel until `trcc display restore-theme` turns it back on. Sends a solid-black frame (LCD) or an all-off payload (LED) — the same Command the GUI + daemon fire at PC shutdown so the screen doesn't hold its last image lit. The black frame holds the panel, so brightness alone does not wake it; `restore-theme` does, and on an LED device any LED setting does (#334). Idempotent; auto-connects in a fresh process.
 
 ```bash
 trcc display sleep KEY
@@ -935,39 +1057,6 @@ trcc display slideshow KEY STATE
 |---|---|
 | `KEY` | Device key, e.g. 0402:3922 |
 | `STATE` | 'on' / 'off' |
-
-### `trcc display slideshow-drive`
-
-Actually rotate the configured slideshow, until stopped. `slideshow on` and `configure-slideshow` only PERSIST the slideshow. Nothing advanced it outside the gui — the gui runs its own timer, so a slideshow set up here was saved, reported back correctly, and never switched a theme. This registers the driver that rotates it. Unlike `slideshow-run` (a foreground demo loop over a directory), this uses the persisted config and returns immediately; the rotation continues in the background for as long as the app or daemon is alive.
-
-```bash
-trcc display slideshow-drive [OPTIONS] KEY
-```
-
-| Argument | Description |
-|---|---|
-| `KEY` | Device key, e.g. 0402:3922 |
-
-| Option | Description |
-|---|---|
-| `--stop` | Stop driving instead of starting |
-
-### `trcc display slideshow-run`
-
-Foreground slideshow over a directory of themes. Different from `slideshow` / `configure-slideshow` (which persist state). This is a one-shot loop: blocks until Ctrl-C, swaps to the next theme each tick. Useful for demos + smoke tests; the persisted flow is what production users want.
-
-```bash
-trcc display slideshow-run [OPTIONS] KEY THEMES_DIR
-```
-
-| Argument | Description |
-|---|---|
-| `KEY` | Device key, e.g. 0402:3922 |
-| `THEMES_DIR` | Directory containing theme subdirectories |
-
-| Option | Description |
-|---|---|
-| `--interval`, `-i` `INTERVAL` | Seconds between theme switches (default: 30.0) |
 
 ### `trcc display snapshot`
 
@@ -1093,7 +1182,7 @@ trcc display video-duration PATH
 
 ### `trcc display video-status`
 
-Report what the device's video playback is doing (read-only). Answers "is a video loaded, where is it, how fast" without rendering a frame — the query half of the video surface, alongside `play-video` / `stop-video` / `pause-video` / `seek-video` / `loop-video`.
+Report what the device's video playback is doing (read-only). Answers "is a video loaded, where is it, how fast" without rendering a frame — the query half of the video surface, alongside `play-video` / `stop-video` / `pause-video` / `seek-video`.
 
 ```bash
 trcc display video-status KEY
@@ -1102,6 +1191,98 @@ trcc display video-status KEY
 | Argument | Description |
 |---|---|
 | `KEY` | Device key, e.g. 0402:3922 |
+
+### `trcc display visual`
+
+Draw the panel's background from what is playing, with an audio visual -- or stop it.
+
+```bash
+trcc display visual [OPTIONS] KEY [NAME]
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+| `NAME` | The audio visual (see `trcc display visuals`); '' stops it. *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--preset` `PRESET` | A preset file, for a visual that draws presets. |
+| `--set` `SETTING` | NAME=VALUE for one slider; repeat for more. |
+
+### `trcc display visual-center`
+
+The picture in the middle of the audio visuals that show one.
+
+```bash
+trcc display visual-center [PATH]
+```
+
+| Argument | Description |
+|---|---|
+| `PATH` | Any picture for the middle of a visual; '' for none. *(optional)* |
+
+### `trcc display visual-picture`
+
+Switch the centre picture on or off (it is kept while off) and set its fire.
+
+```bash
+trcc display visual-picture [OPTIONS] [SHOWN]
+```
+
+| Argument | Description |
+|---|---|
+| `SHOWN` | on or off -- '' leaves it as it is. *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--fire` `FIRE` | How hot the picture burns, 0 to 1. |
+
+### `trcc display visual-set`
+
+Move the playing audio visual's sliders -- live, it keeps playing.
+
+```bash
+trcc display visual-set [OPTIONS] KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | Device key, e.g. 0402:3922 |
+
+| Option | Description |
+|---|---|
+| `--set` `SETTING` | NAME=VALUE for one slider; repeat for more. |
+
+### `trcc display visual-tile`
+
+Save a visual's gallery tile: what it draws for noise.
+
+```bash
+trcc display visual-tile [OPTIONS] NAME
+```
+
+| Argument | Description |
+|---|---|
+| `NAME` | The audio visual (see `trcc display visuals`). |
+
+| Option | Description |
+|---|---|
+| `--output`, `-o` `OUTPUT` | Where to write the PNG. |
+| `--preset` `PRESET` | A preset, for a visual that draws presets. |
+| `--size` `SIZE` | Pixels a side. |
+
+### `trcc display visuals`
+
+List the audio visuals this computer can draw, and their presets.
+
+```bash
+trcc display visuals [KEY]
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | A device key: also show what it plays. *(optional)* |
 
 ## `trcc led`
 
@@ -1248,7 +1429,7 @@ trcc led render [OPTIONS] KEY
 
 ### `trcc led select-zone`
 
-Set the currently-selected zone (UI state).
+Select exactly this zone: the page a page-style cooler shows, or the one zone a PA120/LF10 edit reaches.
 
 ```bash
 trcc led select-zone KEY ZONE
@@ -1348,20 +1529,6 @@ trcc led toggle [OPTIONS] KEY STATE
 |---|---|
 | `--zone`, `-z` `ZONE` | Toggle a single zone (omit for global toggle) |
 
-### `trcc led toggle-segment`
-
-Flip one segment on/off (segment-display devices).
-
-```bash
-trcc led toggle-segment KEY INDEX STATE
-```
-
-| Argument | Description |
-|---|---|
-| `KEY` | LED device key |
-| `INDEX` | Segment index |
-| `STATE` | 'on' or 'off' |
-
 ### `trcc led week-start`
 
 Pick the week-start day on devices that show a day-of-week display.
@@ -1451,6 +1618,52 @@ trcc led zone-sync-zones KEY ZONES
 
 System-level operations (setup, sensors, info).
 
+### `trcc system aura-blink`
+
+Blink an ASUS Aura ARGB header for two seconds, to see which it is. Nothing is saved: the header goes back to its own effect after.
+
+```bash
+trcc system aura-blink HEADER
+```
+
+| Argument | Description |
+|---|---|
+| `HEADER` | The ARGB header, from 1 (see `trcc system rgb`). |
+
+### `trcc system aura-effect`
+
+Run a built-in effect on the motherboard's lights -- an ARGB header's fan or strip, or the board's own LEDs. TRCC draws it while TRCC runs; nothing is saved on the board, which shows its own effect before TRCC starts. A header needs its LED count first (`trcc system aura-leds`).
+
+```bash
+trcc system aura-effect [OPTIONS] EFFECT
+```
+
+| Argument | Description |
+|---|---|
+| `EFFECT` | The effect to run. |
+
+| Option | Description |
+|---|---|
+| `--light` `LIGHT` | A motherboard light by ref -- aura/argb1, aura/onboard (see `trcc system rgb`); repeat for more. Default: every one. |
+| `--speed` `SPEED` | -- |
+| `--direction` `DIRECTION` | -- |
+| `--color` `COLOR` | R,G,B; repeat for a second colour. |
+| `--random` | Let the effect pick the colours. |
+| `--brightness` `BRIGHTNESS` | -- |
+
+### `trcc system aura-leds`
+
+Say how many LEDs an ASUS Aura ARGB header drives. The board cannot tell: the header's data line runs one way. The board is read again after, so the new count is listed.
+
+```bash
+trcc system aura-leds HEADER LEDS
+```
+
+| Argument | Description |
+|---|---|
+| `HEADER` | The ARGB header, from 1 (see `trcc system rgb`). |
+| `LEDS` | How many LEDs it drives. |
+
 ### `trcc system autostart`
 
 Manage auto-launch-on-login (XDG .desktop on Linux).
@@ -1511,9 +1724,74 @@ trcc system dashboard [OPTIONS]
 |---|---|
 | `--save-auto-map` | Persist the auto-mapped bindings instead of only showing them. |
 
+### `trcc system dashboard-add`
+
+Add an empty custom panel to the sensor dashboard. Four unbound rows, ready for `dashboard-bind`. What a new panel IS lives on the model, so this, the GUI and qtgui all add the same thing.
+
+```bash
+trcc system dashboard-add [OPTIONS]
+```
+
+| Option | Description |
+|---|---|
+| `--name` `NAME` | Panel name. |
+
+### `trcc system dashboard-bind`
+
+Bind one dashboard row to a sensor. The sensor must exist on this machine — the GUIs bind by picking from a list and cannot name one that does not, so neither can this. The unit comes from the sensor rather than the caller, for the same reason.
+
+```bash
+trcc system dashboard-bind INDEX ROW SENSOR_ID
+```
+
+| Argument | Description |
+|---|---|
+| `INDEX` | Panel index from `dashboard`. |
+| `ROW` | Row within the panel (0-based). |
+| `SENSOR_ID` | Sensor id from `list-sensors`. |
+
+### `trcc system dashboard-delete`
+
+Delete a panel from the sensor dashboard. Deleting the only panel is refused — an empty layout would make the next read fall back to defaults, a wipe dressed up as a write.
+
+```bash
+trcc system dashboard-delete INDEX
+```
+
+| Argument | Description |
+|---|---|
+| `INDEX` | Panel index from `dashboard`. |
+
+### `trcc system dashboard-label`
+
+Name one dashboard row — the text beside its value (#223). The Windows app gives every row a 12-character text box; this is that box. A blank name is allowed, as there.
+
+```bash
+trcc system dashboard-label INDEX ROW NAME
+```
+
+| Argument | Description |
+|---|---|
+| `INDEX` | Panel index from `dashboard`. |
+| `ROW` | Row within the panel (0-based). |
+| `NAME` | The row's name, at most 12 characters; "" clears it. |
+
+### `trcc system dashboard-rename`
+
+Rename a sensor-dashboard panel.
+
+```bash
+trcc system dashboard-rename INDEX NAME
+```
+
+| Argument | Description |
+|---|---|
+| `INDEX` | Panel index from `dashboard`. |
+| `NAME` | The new panel name. |
+
 ### `trcc system debug-report`
 
-Generate a debug report bundle for GitHub issues.
+Generate a debug report file to attach to a GitHub issue.
 
 ```bash
 trcc system debug-report [OPTIONS]
@@ -1521,7 +1799,7 @@ trcc system debug-report [OPTIONS]
 
 | Option | Description |
 |---|---|
-| `--output`, `-o` `OUTPUT` | Write the report to this path instead of stdout. Recommended when filing a GitHub issue — attach the file. |
+| `--output`, `-o` `OUTPUT` | Where to write the report (default trcc-report.txt in your home folder) -- attach that file to a GitHub issue. '-' prints it instead. |
 | `--log-lines` `LOG_LINES` | How many trailing log lines to include (default 1000). |
 
 ### `trcc system doctor`
@@ -1552,6 +1830,27 @@ Show whether trcc has been set up on this machine yet.
 ```bash
 trcc system first-run-status
 ```
+
+### `trcc system follow`
+
+Make other RGB follow the LED cooler's colours -- or an LCD's picture (#160). 'openrgb': TRCC connects to OpenRGB's SDK server -- start it in OpenRGB's SDK Server tab -- and sends the cooler's colours to every OpenRGB device, in OpenRGB's direct mode. 'ram': TRCC sends them to Corsair RGB memory itself, with no OpenRGB -- close OpenRGB first, so the two never drive the same sticks. 'off' stops.
+
+```bash
+trcc system follow [OPTIONS] [MODE]
+```
+
+| Argument | Description |
+|---|---|
+| `MODE` | 'off', 'openrgb', 'ram', 'board' or 'status' *(optional)* |
+
+| Option | Description |
+|---|---|
+| `--host` `HOST` | OpenRGB's SDK server (default: the saved one, 127.0.0.1 at first). |
+| `--port` `PORT` | Its port (default: the saved one, 6742 at first). |
+| `--source` `SOURCE` | The device that leads: an LCD's key (e.g. 0402:3922) to follow its picture, or '' for the first LED cooler. Default: the saved one. |
+| `--mapping` `MAPPING` | An LCD's picture on the followers: 'halves' (left to the first, right to the second) or 'single' (one colour each). Default: the saved one. |
+| `--colors` `COLORS` | How a region of an LCD's picture becomes a light's colour: 'vivid' (its brightest pixels -- small bright details show) or 'smooth' (its average -- steadier). Default: the saved one, vivid at first. |
+| `--target` `TARGET` | A light that follows (a stick's 'i2c-3/0x19', an OpenRGB device's name); repeat for more. '--target all' for every one. Default: the saved ones. |
 
 ### `trcc system hdd-enabled`
 
@@ -1621,6 +1920,23 @@ trcc system led-debug [OPTIONS] KEY
 |---|---|
 | `--test-colors` | After handshake, enable the 4-color test cycle (Ctrl-C to stop). |
 
+### `trcc system linked-color`
+
+Colour RAM sticks or the motherboard's lights by the CPU's or GPU's temperature or load -- the LED cooler's Temperature-linked and Load-linked modes. Green when fine, then yellow, orange and red as it gets busy or hot; one colour per light, written only when the reading changes it. Live while TRCC runs: a stick keeps its last colour when TRCC stops.
+
+```bash
+trcc system linked-color [OPTIONS] METRIC
+```
+
+| Argument | Description |
+|---|---|
+| `METRIC` | temp or load. |
+
+| Option | Description |
+|---|---|
+| `--light` `LIGHT` | A light by ref -- RAM sticks (i2c-3/0x19) or motherboard lights (aura/argb1), not both (see `trcc system rgb`); repeat for more. |
+| `--sensor` `SENSOR` | cpu or gpu. |
+
 ### `trcc system list-disk-sensors`
 
 List drive THERMAL sensors — the list disk_temp comes from. Not the same as 'list-disks', which enumerates mounted partitions and shares no key with this list. Pick one of these with 'trcc config disk'.
@@ -1639,7 +1955,7 @@ trcc system list-disks
 
 ### `trcc system list-endpoints`
 
-Enumerate every HTTP route the REST API exposes. Builds the FastAPI app (no uvicorn) and walks its router so the output reflects what `trcc api` / `trcc serve` would serve.
+Enumerate every HTTP route the REST API exposes. Builds the FastAPI app (no uvicorn) and walks its router so the output reflects what `trcc api` / `trcc serve` would serve. Routes only, no App: `build_app()` bare found or STARTED the shared App -- USB and all -- to print a list.
 
 ```bash
 trcc system list-endpoints
@@ -1701,6 +2017,130 @@ List DRAM slots — size/type/speed/manufacturer, plus timings on Linux. Timings
 trcc system memory-slots
 ```
 
+### `trcc system modules`
+
+Modules: list them, switch one on or off, get more.
+
+#### `trcc system modules available`
+
+Every module you can install, and the ones you have.
+
+```bash
+trcc system modules available
+```
+
+#### `trcc system modules developer`
+
+Developer mode: whether a module may be installed from a folder, unsigned.
+
+```bash
+trcc system modules developer STATE
+```
+
+| Argument | Description |
+|---|---|
+| `STATE` | on or off |
+
+#### `trcc system modules install`
+
+Install a module from the list, or update it -- after saying what it may do.
+
+```bash
+trcc system modules install [OPTIONS] KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | The module's key |
+
+| Option | Description |
+|---|---|
+| `--yes`, `-y` | Accept what it asks for without asking |
+
+#### `trcc system modules install-folder`
+
+Install a module from a folder, unsigned -- developer mode only.
+
+```bash
+trcc system modules install-folder [OPTIONS] FOLDER
+```
+
+| Argument | Description |
+|---|---|
+| `FOLDER` | The module's folder |
+
+| Option | Description |
+|---|---|
+| `--yes`, `-y` | Accept what it asks for without asking |
+
+#### `trcc system modules list`
+
+Every module: on or off, its version, where it came from (built-in, installed, or copied in by hand), who wrote it -- and why one cannot run.
+
+```bash
+trcc system modules list
+```
+
+#### `trcc system modules off`
+
+Switch a module off.
+
+```bash
+trcc system modules off KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | The module's key |
+
+#### `trcc system modules on`
+
+Switch a module on.
+
+```bash
+trcc system modules on KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | The module's key |
+
+#### `trcc system modules remove`
+
+Remove a module you installed. Themes made with it stay.
+
+```bash
+trcc system modules remove [OPTIONS] KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | The module's key |
+
+| Option | Description |
+|---|---|
+| `--yes`, `-y` | Do not ask first |
+
+#### `trcc system modules unlock`
+
+Let a module reach its USB devices -- asks for your password once.
+
+```bash
+trcc system modules unlock KEY
+```
+
+| Argument | Description |
+|---|---|
+| `KEY` | The module's key |
+
+### `trcc system openrgb-ports`
+
+Where OpenRGB finds each cooler: the DDP device to add in OpenRGB. With RGB Lighting on, every connected cooler has its own port on this computer; colours OpenRGB sends there show over the cooler's own mode, and its mode is back a moment after they stop. OpenRGB cannot find a cooler by itself -- add a DDP device with these values.
+
+```bash
+trcc system openrgb-ports
+```
+
 ### `trcc system paths`
 
 Show where this install keeps config, data, logs and user content. Answers "where did my theme go?" and "which log do I attach to an issue?" without the user guessing at `~/.trcc` versus `~/.trcc-user`. With `--key` the answer is that device's: the resolution comes from its handshake (oriented) and the theme/cloud dirs name its per-SKU library, so the output points at the directories the app actually opens for it.
@@ -1722,6 +2162,53 @@ Show platform info (distro, install method, config dir, permissions).
 trcc system platform-info
 ```
 
+### `trcc system ram-effect`
+
+Save one of the memory's own effects on the sticks. The stick keeps it after TRCC closes and through a reboot. If the RAM was following a device, following turns off first.
+
+```bash
+trcc system ram-effect [OPTIONS] EFFECT
+```
+
+| Argument | Description |
+|---|---|
+| `EFFECT` | The effect to save on the RAM. |
+
+| Option | Description |
+|---|---|
+| `--stick` `STICK` | A stick by ref (see `trcc system rgb`); repeat for more. Default: every stick. |
+| `--speed` `SPEED` | -- |
+| `--direction` `DIRECTION` | -- |
+| `--color` `COLOR` | R,G,B; repeat for a second colour. |
+| `--random` | Let the stick pick the colours. |
+| `--brightness` `BRIGHTNESS` | -- |
+
+### `trcc system ram-lighting`
+
+Let TRCC reach RGB memory's lighting -- opt-in, asks for a password. RGB memory's lighting chips sit on the motherboard's SMBus, beside the chips that hold the memory's own settings. Linux can only open the whole bus, so enabling lets programs you run reach all of it, not just TRCC. Only the person logged in at this computer gets access, and only that bus. 'disable' removes it completely. It lasts across reboots. Your desktop asks for the password; the answer comes when you type it or close the prompt.
+
+```bash
+trcc system ram-lighting [ACTION]
+```
+
+| Argument | Description |
+|---|---|
+| `ACTION` | 'enable', 'disable' or 'status' *(optional)* |
+
+### `trcc system rgb`
+
+The RGB lights TRCC can drive or hand colours to.
+
+```bash
+trcc system rgb [OPTIONS]
+```
+
+| Option | Description |
+|---|---|
+| `--scan` | Look for the lights first: RGB memory on the SMBus, and OpenRGB's devices. |
+| `--host` `HOST` | With --scan: look for OpenRGB here, and save it (default: the saved one, 127.0.0.1 at first). |
+| `--port` `PORT` | With --scan: OpenRGB's port (default: the saved one, 6742 at first). |
+
 ### `trcc system sensors`
 
 Print current sensor readings.
@@ -1732,7 +2219,7 @@ trcc system sensors
 
 ### `trcc system setup`
 
-Run the OS-specific setup (udev rules on Linux, WinUSB guide on Windows). Applies by default — this is the documented first-run step, so making it refuse without a flag would put a wall in front of onboarding. `--dry-run` is the only way to not apply. `--yes` used to mean the opposite of what it said. It was wired to the platform's `interactive` flag, where `False` meant "change nothing", so `trcc system setup --yes` PREVIEWED the udev rules instead of writing them and then reported success — and the user hit permission errors on a device the setup had told them was configured (#285). It is kept and now simply means "apply", which is what anyone passing it intended; there is no confirmation of our own to skip, and the sudo password prompt is not something a flag here can or should suppress.
+Run the OS-specific setup (udev rules on Linux, WinUSB guide on Windows). Applies by default — this is the documented first-run step, so making it refuse without a flag would put a wall in front of onboarding. `--dry-run` is the only way to not apply. `--yes` used to mean the opposite of what it said. It was wired to the platform's `interactive` flag, where `False` meant "change nothing", so `trcc system setup --yes` PREVIEWED the udev rules instead of writing them and then reported success — and the user hit permission errors on a device the setup had told them was configured (#285). It is kept and now simply means "apply", which is what anyone passing it intended; there is no confirmation of our own to skip, and the sudo password prompt is not something a flag here can or should suppress. One question IS asked, and `--yes` does not answer it: where this system's ffmpeg cannot play Apple (HEVC) video, setup offers to install a full one. That adds a third-party repository, so it is asked of a person at the terminal, defaults to No, and is never asked on `--dry-run` or with no terminal (the install script, CI).
 
 ```bash
 trcc system setup [OPTIONS]
@@ -1757,7 +2244,7 @@ trcc system snapshot [OPTIONS]
 
 ### `trcc system upgrade`
 
-Upgrade trcc-linux via the detected package manager.
+Print the command that upgrades this TRCC install.
 
 ```bash
 trcc system upgrade [OPTIONS]
@@ -1765,8 +2252,8 @@ trcc system upgrade [OPTIONS]
 
 | Option | Description |
 |---|---|
-| `--yes`, `-y` | Skip confirmation and run the upgrade subprocess. |
-| `--dry-run` | Print the command that would run, don't execute it. |
+| `--yes`, `-y` | Accepted for older scripts; nothing is run. |
+| `--dry-run` | Accepted for older scripts; nothing is run. |
 
 ## `trcc theme`
 
@@ -1831,7 +2318,7 @@ trcc theme cloud-load KEY THEME_ID
 
 ### `trcc theme create`
 
-One-shot theme builder: bg + optional mask + overlay metrics → save. Mirrors legacy `trcc theme --save`. Dispatches a chain of existing Commands: `LoadImage` for the background, `UploadCustomMask` if `--mask` given, `AddOverlayElement` per `--metric` arg, then `SaveTheme` to persist the result. Stops on the first failure and leaves the device in whatever state was reached.
+One-shot theme builder: background + optional mask + overlay -> save. Mirrors legacy `trcc theme --save`. Dispatches `CreateTheme`, the Command the API's create-theme dispatches too. The name and the overlay are checked before the panel changes, so a bad one changes nothing; a background or mask that will not open is found as it is shown.
 
 ```bash
 trcc theme create [OPTIONS] KEY NAME
@@ -1844,9 +2331,11 @@ trcc theme create [OPTIONS] KEY NAME
 
 | Option | Description |
 |---|---|
-| `--bg`, `-b` `BACKGROUND` | Background image (PNG/JPG/BMP/WEBP) |
-| `--mask` `MASK` | Optional mask PNG to overlay (custom_<name>/01.png) |
+| `--bg`, `-b` `BACKGROUND` | Background picture (.bmp, .jpeg, .jpg, .png, .webp) or video (.avi, .gif, .mkv, .mov, .mp4, .webm, .zt) |
+| `--mask` `MASK` | Optional mask picture; also kept in the mask library as custom_<file name> |
+| `--overlay` `OVERLAY` | Optional overlay file, {"elements": [...]} -- before any --metric |
 | `--metric`, `-m` `METRIC` | Overlay metric spec: 'metric_key:x,y[:color[:size]]' — e.g. 'cpu:temp:160,90:#ff8800:24'. color defaults to '#ffffff', size defaults to 16. Repeatable. |
+| `--overwrite` | Replace an existing theme of that name. |
 
 ### `trcc theme delete`
 
@@ -1871,21 +2360,21 @@ trcc theme export KEY THEME_NAME ARCHIVE_PATH
 | Argument | Description |
 |---|---|
 | `KEY` | Device key (e.g. 0402:3922) whose resolution scopes the lookup |
-| `THEME_NAME` | Theme name (directory under user_theme_dir(w, h)) |
+| `THEME_NAME` | A saved theme of the device's size, by name (a module's while it is on) |
 | `ARCHIVE_PATH` | Destination archive path (e.g. theme.tr) |
 
-### `trcc theme export-config`
+### `trcc theme export-current`
 
-Snapshot one device's settings to a JSON file. Captures everything in `DeviceSettings`: active theme path, brightness, orientation, overlay edits, mask choice, format prefs. Pair with `trcc theme import-config` to restore on another host or after a wipe.
+Export what the panel shows, saved or not -- the Windows app's export.
 
 ```bash
-trcc theme export-config KEY OUTPUT_PATH
+trcc theme export-current KEY ARCHIVE_PATH
 ```
 
 | Argument | Description |
 |---|---|
-| `KEY` | Device key, e.g. 0402:3922 |
-| `OUTPUT_PATH` | Destination JSON path (e.g. mydevice.json) |
+| `KEY` | Device key (e.g. 0402:3922) |
+| `ARCHIVE_PATH` | Destination: .tr (the Windows app's format) or .zip |
 
 ### `trcc theme export-dc`
 
@@ -1898,7 +2387,7 @@ trcc theme export-dc KEY THEME_NAME OUTPUT_PATH
 | Argument | Description |
 |---|---|
 | `KEY` | Device key (e.g. 0402:3922) — its resolution scopes the lookup and layers the user's overlay elements into the export |
-| `THEME_NAME` | Theme name (directory under user_theme_dir(w, h)) |
+| `THEME_NAME` | A saved theme of the device's size, by name (a module's while it is on) |
 | `OUTPUT_PATH` | Where to write the config1.dc file |
 
 ### `trcc theme export-overlay`
@@ -1912,7 +2401,7 @@ trcc theme export-overlay KEY THEME_NAME OUTPUT_PATH
 | Argument | Description |
 |---|---|
 | `KEY` | Device key (e.g. 0402:3922) — its resolution scopes the lookup |
-| `THEME_NAME` | Theme name (directory under user_theme_dir(w, h)) |
+| `THEME_NAME` | A saved theme of the device's size, by name (a module's while it is on) |
 | `OUTPUT_PATH` | Where to write the overlay layout file |
 
 ### `trcc theme import`
@@ -1928,19 +2417,6 @@ trcc theme import KEY ARCHIVE_PATH [NAME]
 | `KEY` | Device key (e.g. 0402:3922) whose resolution scopes the target |
 | `ARCHIVE_PATH` | Archive to unpack |
 | `NAME` | Theme name (defaults to archive filename stem) *(optional)* |
-
-### `trcc theme import-config`
-
-Restore one device's settings from an export-config JSON file.
-
-```bash
-trcc theme import-config KEY INPUT_PATH
-```
-
-| Argument | Description |
-|---|---|
-| `KEY` | Device key, e.g. 0402:3922 |
-| `INPUT_PATH` | Source JSON written by `trcc theme export-config` |
 
 ### `trcc theme list`
 
@@ -1963,13 +2439,17 @@ trcc theme list [OPTIONS] [KEY]
 Duplicate the device's active theme directory under a new name.
 
 ```bash
-trcc theme save KEY NAME
+trcc theme save [OPTIONS] KEY NAME
 ```
 
 | Argument | Description |
 |---|---|
 | `KEY` | Device key whose active theme to save |
 | `NAME` | New theme name (directory under user_content_dir) |
+
+| Option | Description |
+|---|---|
+| `--overwrite` | Replace an existing theme of that name. The save stages and swaps, so a failed overwrite leaves the previous theme intact. |
 
 ## Files
 

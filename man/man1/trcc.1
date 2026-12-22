@@ -1,10 +1,10 @@
-.TH "TRCC" "1" "" "trcc\-linux 9.10.0" "TRCC Manual"
+.TH "TRCC" "1" "" "trcc\-linux 9.12.9" "TRCC Manual"
 .SH NAME
 trcc \- Thermalright LCD/LED cooler control for Linux
 .SH SYNOPSIS
 \fBtrcc\fR [\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]...
 .SH DESCRIPTION
-TRCC  \-  Thermalright LCD/LED cooler control (clean\-slate build).
+TRCC  \-  Thermalright LCD/LED cooler control.
 .PP
 Device commands under \fBtrcc display\fR, \fBtrcc led\fR and \fBtrcc theme\fR take the device \fIKEY\fR (its USB VID:PID, shown by \fBtrcc detect\fR \(em e.g. 0402:3922) as their first argument.
 .SH OPTIONS
@@ -23,7 +23,7 @@ Show this command's help and exit.
 Launch the REST API (FastAPI + uvicorn). Three operating modes: * trcc api  \-  loopback only (127.0.0.1), no auth. Dev default. * trcc api \-\-host 0.0.0.0 \-\-token <secret>  \-  public bind, token required on every request. Use a long random secret. * trcc api \-\-host 0.0.0.0 \-\-token <secret> \-\-pair  \-  same as above plus the pairing endpoint; a 6\-char code is shown so a remote app can fetch the token without out\-of\-band copy/paste. Refusal: \-\-host other than 127.0.0.1 / localhost without \-\-token exits 2  \-  would otherwise expose every endpoint to LAN.
 .TP
 \fBdaemon\fR
-Run the background daemon that owns USB + serves CLI/API clients. One process per user. Binds a Unix socket at $XDG_RUNTIME_DIR/trcc.sock and serves Commands until SIGTERM / SIGINT or a remote trcc kill. Sets TRCC_DAEMON=1 to route clients through this daemon.
+Run the background daemon that owns USB + serves CLI/API clients. One process per user. Binds a Unix socket at $XDG_RUNTIME_DIR/trcc.sock (~/.cache/trcc.sock where that is unset, e.g. macOS) and serves Commands until SIGTERM / SIGINT or a remote trcc kill. This is the shared App: every other trcc command and window finds it and uses it, and the first one to need it starts it when none is running.
 .TP
 \fBdaemon\-status\fR
 Report whether the background daemon socket is reachable. Replaces the previous top\-level status command, which conflated daemon reachability with app state. Use trcc status for the unified app + device snapshot.
@@ -31,26 +31,29 @@ Report whether the background daemon socket is reachable. Replaces the previous 
 \fBdetect\fR
 Alias for trcc device list  \-  list attached devices.
 .TP
+\fBdispatch\fR
+Run any Command by name \-\- TRCC's or any module's \-\- as the App's socket does. \-\-list shows them all, with their fields.
+.TP
 \fBdoctor\fR
 Alias for trcc system doctor  \-  health checks.
 .TP
-\fBensure\-daemon\fR
-Start the background daemon if it is not already running. *Is the daemon up? No  \-  create it. Yes  \-  nothing to do.* Idempotent, so a script can run it unconditionally before dispatching rather than probing first and racing between the probe and the spawn. Worth doing before a batch of commands: the daemon owns USB, the sensor poll and the render loop, so every client that talks to it does that work zero times instead of once each.
-.TP
 \fBgui\fR
-Launch the legacy Windows\-style GUI (port in progress). Today's shell hosts the device sidebar + a diagnostic content area  \-  enough to prove the legacy\-on\-next/\-bus pattern end to end on real hardware. Real feature panels (LCD handler, theme settings, mask, video, LED) land in subsequent passes. \-\-resume starts hidden in the tray (XDG autostart\-on\-login); bare trcc gui shows the window. \-\-decorated asks the window manager for a normal frame. The default shell is frameless and drags by its top strip, which some window managers will not move at all  \-  leaving the window pinned where it opened with no way to shift it (#231). The capability already existed and two guides already documented the flag; only the flag itself was missing (#247).
+Launch the Windows\-style GUI. \-\-resume starts hidden in the tray (XDG autostart\-on\-login); bare trcc gui shows the window. \-\-decorated asks the window manager for a normal frame. The default shell is frameless and drags by its top strip, which some window managers will not move at all  \-  leaving the window pinned where it opened with no way to shift it (#231). The capability already existed and two guides already documented the flag; only the flag itself was missing (#247).
+.TP
+\fBhud\fR
+Launch hudgui \-\- the gui redesigned as a HUD: a chrome menu bar, the live panel preview, and panels that drop down over it.
 .TP
 \fBkill\fR
 Ask the running daemon to shut down, return when its socket is gone.
 .TP
 \fBqtgui\fR
-Launch the Qt\-native GUI (clean\-slate, layout\-driven). This is the rebuild's GUI  \-  built up over G1\-G5 and used during development. See gui for the legacy Windows\-style port. \-\-resume starts hidden in the tray, the same as gui. Without it qtgui could not be autostarted sanely: it would pop a window on every login where the gui skin comes up quietly.
+Launch the Qt\-native GUI (layout\-driven). See gui for the Windows\-style one. \-\-resume starts hidden in the tray, the same as gui. Without it qtgui could not be autostarted sanely: it would pop a window on every login where the gui skin comes up quietly.
 .TP
 \fBquickstart\fR
 Guided first\-session flow for new users. Runs the doctor, scans for devices, and walks you through what to do next. Pass \-\-yes to also test\-connect to the first device found. Safe to re\-run any time.
 .TP
 \fBreport\fR
-Alias for trcc system debug\-report  \-  full diagnostic dump.
+Alias for trcc system debug\-report  \-  the report file for an issue.
 .TP
 \fBsensors\fR
 Alias for trcc system sensors  \-  print sensor readings.
@@ -66,6 +69,9 @@ Open an interactive prompt sharing one App across commands. Each line is parsed 
 .TP
 \fBstatus\fR
 Show unified app + LCD + LED state. Composes ControlCenterSnapshot (app prefs) with per\-device LcdSnapshot / LedSnapshot  \-  one round\-trip for "what state is everything in right now?". Pass \-\-json for scripts. Use trcc daemon\-status for daemon reachability checks.
+.TP
+\fBthanks\fR
+Thank the open\-source work TRCC is built on.
 .TP
 \fBversion\fR
 Print the installed TRCC version.

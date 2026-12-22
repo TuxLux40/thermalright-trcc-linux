@@ -224,3 +224,121 @@ def test_profile_property_is_none_pre_handshake(
     """Before connect(), profile is None — matches Device ABC default."""
     device = _make_scsi(fake_scsi)
     assert device.profile is None
+
+
+def test_a_poll_with_no_identity_byte_warns_about_its_guess(
+    fake_scsi: FakeScsiTransport, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An empty poll reply falls back to FBL 100 = 320x320; a 240x320 or
+    240x240 panel is then driven at the wrong size.  v9.10.6 did that to every
+    panel whose reply was dropped, with only a DEBUG line -- the report could
+    not show it.  USBLCD.exe classifies no panel from an empty byte."""
+    device = _make_scsi(fake_scsi)            # empty read_script: b"" replies
+
+    with caplog.at_level("WARNING"):
+        device.connect()
+
+    assert device.profile is not None and device.profile.resolution == (320, 320)
+    assert any("no identity byte" in r.getMessage() for r in caplog.records
+               if r.levelname == "WARNING")
+
+
+# ── The handshake leaves a witness (2026-10-19) ─────────────────────
+# The panel went black while every frame was ACKed, and no log could say
+# whether the init got through: its result was discarded and its line was
+# DEBUG.  5afe11e0: "the device silently ignored all frames without
+# initialization".  One INFO line per step, once per connect.
+
+
+def _messages(caplog: pytest.LogCaptureFixture, level: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == level]
+
+
+def test_the_handshake_logs_its_poll_and_init_once(
+    fake_scsi: FakeScsiTransport, caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_scsi.read_script = [_poll_response(100)]
+    device = _make_scsi(fake_scsi)
+
+    with caplog.at_level("INFO"):
+        device.connect()
+
+    info = _messages(caplog, "INFO")
+    polls = [m for m in info if "poll answered 57600 of 57600 byte(s)" in m]
+    assert len(polls) == 1 and "first bytes 64 00 00 00 00 00 00 00" in polls[0]
+    assert sum("init delivered" in m for m in info) == 1
+    assert not _messages(caplog, "WARNING")
+
+
+def test_an_init_that_did_not_get_through_fails_the_connect(
+    fake_scsi: FakeScsiTransport, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missed init is a panel that ACKs every frame and shows none.  The
+    connect fails, so ConnectDevice reports it and the watcher retries.
+    MUTATION CHECK: discard send_cdb's result again and this fails."""
+    from trcc.core.errors import HandshakeError
+    fake_scsi.read_script = [_poll_response(100)]
+    fake_scsi.send_should_succeed = False
+    device = _make_scsi(fake_scsi)
+
+    with caplog.at_level("INFO"), pytest.raises(HandshakeError,
+                                                match="did not take the init"):
+        device.connect()
+
+    assert any("init NOT delivered" in m for m in _messages(caplog, "INFO"))
+    assert any("the init did not get through" in m
+               for m in _messages(caplog, "WARNING"))
+    assert not device.is_connected
+
+
+def test_only_the_first_frame_after_a_handshake_is_logged(
+    fake_scsi: FakeScsiTransport, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One line per connect, never one per frame -- and a reconnect logs again."""
+    fake_scsi.read_script = [_poll_response(100), _poll_response(100)]
+    device = _make_scsi(fake_scsi)
+    frame = b"\x00" * (320 * 320 * 2)
+
+    with caplog.at_level("INFO"):
+        device.connect()
+        device.send(frame)
+        device.send(frame)
+        device.connect()
+        device.send(frame)
+
+    firsts = [m for m in _messages(caplog, "INFO")
+              if "first frame after the handshake" in m]
+    assert firsts == ["ScsiLcd 0402:3922: first frame after the handshake "
+                      "delivered (204800 byte(s), 4 chunk(s))"] * 2
+
+
+def test_the_init_waits_for_the_usb_reset_the_poll_provokes(
+    fake_scsi: FakeScsiTransport, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Measured on the win11 VM to the millisecond: the reset came 70 ms after
+    the poll, and an init sent at once went THROUGH it (359 ms for a ~5 ms
+    write).  The init now waits a full second after the poll, as USBLCD.exe's
+    waits for the first frame.  conftest zeroes the wait for speed; this
+    restores it.  MUTATION CHECK: drop the settle sleep and the order breaks."""
+    from trcc.adapters.device import scsi_lcd
+    monkeypatch.setattr(scsi_lcd, "_POST_POLL_SETTLE_S", 1.0)
+    order: list[str] = []
+    monkeypatch.setattr(scsi_lcd.time, "sleep",
+                        lambda s: order.append(f"sleep {s}"))
+    read, send = fake_scsi.read_cdb, fake_scsi.send_cdb
+
+    def poll(cdb: bytes, length: int, timeout_ms: int = 5000) -> bytes:
+        order.append("poll")
+        return read(cdb, length, timeout_ms)
+
+    def init(cdb: bytes, data: bytes, timeout_ms: int = 5000) -> bool:
+        order.append("init")
+        return send(cdb, data, timeout_ms)
+
+    monkeypatch.setattr(fake_scsi, "read_cdb", poll)
+    monkeypatch.setattr(fake_scsi, "send_cdb", init)
+    fake_scsi.read_script = [_poll_response(100)]
+
+    _make_scsi(fake_scsi).connect()
+
+    assert order == ["poll", "sleep 1.0", "init", "sleep 0.1"]

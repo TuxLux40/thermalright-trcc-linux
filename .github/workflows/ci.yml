@@ -14,16 +14,22 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  id-token: write
 
 jobs:
   tests:
     name: tests
     runs-on: ubuntu-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 45
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        # 3.13 and 3.14: SteamOS 3.7/3.8 ship 3.13 and 3.9 ships 3.14, and a
+        # SteamOS install is a venv on the system Python (install-steamos.sh).
+        # 3.15: Fedora 45 and Bazzite 45 ship it, and the fc45 RPM runs on it
+        # (#338).  3.10 stays until Ubuntu 22.04 does (April 2027).
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -43,26 +49,40 @@ jobs:
             ${{ runner.os }}-pip-
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 ffmpeg
+        uses: ./.github/actions/system-deps
+        with:
+          # libusb-1.0-0-dev + libudev-dev: hidapi publishes no 3.15 wheel, so
+          # pip builds it from source there (measured 2026-11-12).
+          packages: libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri ffmpeg libturbojpeg0 libusb-1.0-0-dev libudev-dev
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[dev]' pyright==1.1.408
+          pip install -e '.[dev]' pyright==1.1.414
 
       - name: Lint with ruff
         run: python -m ruff check .
 
       - name: Type check with pyright
-        run: pyright src/
+        run: pyright          # src + tests: [tool.pyright] include
 
       - name: Run tests with coverage
         env:
           QT_QPA_PLATFORM: offscreen
+        # pipefail: without it the step's status is tee's, which is always 0.
+        # Measured 2026-09-25: every run since at least v9.10.3 was green with
+        # 14-25 failing tests per Python -- including 3.10, where the GUI, API
+        # and daemon could not start at all -- and a pytest worker segfault.
+        # Coverage on 3.12 only: branch tracing slows every test, the badge and
+        # the uploaded metrics read the 3.12 job alone, and 3.10/3.11 are here
+        # to prove the suite PASSES on them, not to measure it three times.
         run: |
-          pytest tests/ --cov=trcc --cov-report=term-missing --cov-branch --tb=short -q 2>&1 | tee pytest-output.txt
+          set -o pipefail
+          cov=""
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            cov="--cov=trcc --cov-report=term-missing --cov-branch"
+          fi
+          pytest tests/ $cov --tb=short -q 2>&1 | tee pytest-output.txt
 
       - name: Upload test metrics
         if: matrix.python-version == '3.12'
@@ -89,6 +109,10 @@ jobs:
     # once, read what fails, fix or skip each with a reason.
     name: tests (windows, file + locking layer)
     runs-on: windows-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -108,6 +132,25 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest tests/test_diagnostics.py tests/test_logging_coverage.py -q --tb=short
 
+      # The shared App's channel on Windows is a named pipe
+      # (adapters/infra/named_pipe.py); these are the Unix socket's own
+      # round trips -- dispatch, event streams, eviction, kill -- over it.
+      # All 22 passed on the win11 VM 2026-10-16 before this step existed.
+      - name: IPC over the named pipe
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/test_ipc_transport.py tests/test_ipc_server.py tests/test_ipc_events.py -q --tb=short -n 0
+
+      # TRCC's Windows service (SCSI panels + PawnIO for a non-admin App) and
+      # its clients: the real broker and the real ScsiLcd / PawnioCpu over the
+      # real wire, with only the drive and the driver faked.  They ran on Linux
+      # alone until 2026-10-18, when the win11 VM found a test asserting the
+      # Linux answer that nothing had ever run on Windows.
+      - name: TRCC service broker + clients
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/test_service_broker.py tests/test_service_client.py tests/test_pawnio_cpu.py -q --tb=short -n 0
+
       # The one thing only Windows can answer: whether a rotation actually
       # succeeds while other processes are writing the same log.
       - name: Multi-process log rotation
@@ -124,6 +167,10 @@ jobs:
     # is catching silent failures.  Nothing that depends on memory survives.
     name: dev harnesses + meters
     runs-on: ubuntu-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -137,9 +184,9 @@ jobs:
           python-version: "3.12"
 
       - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgl1 libegl1 ffmpeg
+        uses: ./.github/actions/system-deps
+        with:
+          packages: libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri ffmpeg libturbojpeg0
 
       - name: Install dependencies
         run: |
@@ -231,10 +278,15 @@ jobs:
       - name: Ratchet — C# audit coverage
         run: python3 dev/decompiler/audit_coverage.py --fail-under 95
 
+      # At the real count: a UI that reaches past the Command bus for
+      # something new fails here, and fixing one lowers this number.  It sat
+      # at 20 with 7 real until 2026-11-05 -- 13 new bypasses would have
+      # passed, unseen, because a green run printed the whole report and
+      # nobody read the total.
       - name: Ratchet — UI contract bypasses
         env:
           PYTHONPATH: src
-        run: python3 dev/tools/ui_contract.py --max-bypasses 20
+        run: python3 dev/tools/ui_contract.py --max-bypasses 7
 
       # Not a count that may drift down -- a floor of zero.  dev/ and tests/
       # must not name a trcc module, symbol or Platform attribute that no
@@ -250,6 +302,10 @@ jobs:
   update-badges:
     name: Update README badges
     runs-on: ubuntu-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 10
     needs: tests
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     permissions:
@@ -267,7 +323,9 @@ jobs:
       - name: Parse and update badges
         run: |
           TESTS=$(grep -oP '\d+ passed' pytest-output.txt | grep -oP '\d+' || true)
-          COV=$(grep -oP 'TOTAL.*\K\d+(?=%)' pytest-output.txt || true)
+          # \s before the number: a greedy .* ate its leading digits, so the
+          # badge showed only the last one -- 80% read as 0%.
+          COV=$(grep -oP 'TOTAL.*\s\K\d+(?=%)' pytest-output.txt || true)
           if [ -n "$TESTS" ]; then
             sed -i "s/tests-[0-9]*_passed/tests-${TESTS}_passed/" README.md
           fi
@@ -282,96 +340,113 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add README.md
           git commit -m "ci: update test badges [skip ci]"
+          # A commit can land on main while the tests run; without this the
+          # push is rejected and the job goes red (2026-10-21).
+          git pull --rebase origin main
           git push
 
   security-scans:
-    name: Security scans (pip-audit, bandit, safety) — non-blocking
+    name: Security scans (pip-audit, bandit) — non-blocking
     runs-on: ubuntu-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 10
     needs: tests
+    outputs:
+      found: ${{ steps.scan.outputs.found }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install security tools
+        run: pip install pip-audit bandit
+
+      # The tools' exit codes are the verdict.  `pip-audit .` resolves TRCC's
+      # own dependency set (a bare `pip-audit` audits THIS job's env — the
+      # scanners — which is what it did until 2026-09-26).  It also exits 1,
+      # writing no JSON, when it cannot resolve; bandit exits 0 on a file it
+      # cannot parse and lists it under `.errors`.  Both count as findings:
+      # a scan that did not run must not read as clean.
+      - name: Scan
+        id: scan
         run: |
-          python -m pip install --upgrade pip
-          pip install pip-audit bandit safety
+          found=false
+          pip-audit . -f json -o pip_audit.json || found=true
+          bandit -r src -lll -q -f json -o bandit.json || found=true
+          jq -e '.errors == []' bandit.json > /dev/null || found=true
+          {
+            echo "### pip-audit — TRCC's resolved dependencies"
+            jq -r '[.dependencies[] | .name as $n | .version as $v | .vulns[]
+                    | "- \($n) \($v): \(.id), fixed in \(.fix_versions | join(", ") | if . == "" then "no release yet" else . end)"]
+                   | unique | if . == [] then "- none" else .[] end' pip_audit.json \
+              || echo "- **the audit did not run** — read the step log"
+            echo "### bandit — HIGH severity"
+            jq -r '[(.results[] | "- \(.test_id) \(.filename):\(.line_number) \(.issue_text)"),
+                    (.errors[] | "- could not scan \(.filename): \(.reason)")]
+                   | if . == [] then "- none" else .[] end' bandit.json \
+              || echo "- **bandit did not run** — read the step log"
+          } > findings.md
+          cat findings.md >> "$GITHUB_STEP_SUMMARY"
+          echo "found=$found" >> "$GITHUB_OUTPUT"
 
-      - name: Run pip-audit (JSON output)
-        run: |
-          python -m pip_audit --format json > pip_audit_results.json || true
-
-      - name: Run bandit (JSON output)
-        run: |
-          bandit -r src -f json -o bandit_report.json || true
-
-      - name: Run safety check (JSON output)
-        run: |
-          safety check --full-report --json -o safety_report.json || true
-
-      - name: Produce findings summary file
-        id: summary
-        run: python .github/scripts/security_summary.py
-
-      - name: Upload security reports and summary
+      - name: Upload security reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: security-reports
           path: |
-            bandit_report.json
-            pip_audit_results.json
-            safety_report.json
-            security_findings.json
+            pip_audit.json
+            bandit.json
+            findings.md
 
   security-triage:
-    name: Security triage (create GitHub issue when findings)
+    name: Security triage (open or update one issue)
     runs-on: ubuntu-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 10
     needs: security-scans
-    if: needs.security-scans.result == 'success'
+    # Never on a PR: a fork's token cannot write issues, and an unmerged
+    # branch must not open one.  Its findings are in the run summary.
+    if: needs.security-scans.outputs.found == 'true' && github.event_name != 'pull_request'
+    permissions:
+      issues: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/scripts
-
       - name: Download security reports
         uses: actions/download-artifact@v8
         with:
           name: security-reports
-          path: security_reports
 
-      - name: Inspect findings & decide
-        id: inspect
-        run: python .github/scripts/security_inspect.py
-
-      - name: Create issue for security findings
-        if: steps.inspect.outputs.found == 'true'
+      # One open issue at a time, kept current by editing it — a comment per
+      # push to main would bury it.  The `automated` label is this job's alone.
+      - name: Open or update the security issue
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh issue create \
-            --title '[SECURITY] High/Critical findings in CI scans' \
-            --label 'security,automated' \
-            --body "The automated security scans detected **high/critical** findings.
-
-          Summary:
-          \`\`\`json
-          ${{ steps.inspect.outputs.summary }}
-          \`\`\`
-
-          Full scan reports are attached to the workflow run as artifacts (security-reports).
-
-          Please triage and assign as appropriate. If this issue is a false positive, add the reason and close."
+          echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> findings.md
+          open=$(gh issue list --label security --label automated --state open --json number -q '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --body-file findings.md
+          else
+            gh issue create --title '[SECURITY] Findings in CI scans' \
+              --label security --label automated --body-file findings.md
+          fi
 
   build-artifacts:
     name: Build artifacts (wheel + sdist)
     runs-on: ubuntu-latest
+    # A ceiling, not a target: ~2-3x the slowest run measured 2026-10-01, and
+    # above that day's slow-mirror outlier.  Without one a hang holds the
+    # runner for GitHub's 6-hour default.
+    timeout-minutes: 10
     needs: tests
     if: github.event_name != 'pull_request' # only build on push or manual
     steps:

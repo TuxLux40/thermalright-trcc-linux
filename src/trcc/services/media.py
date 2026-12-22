@@ -1,234 +1,50 @@
-"""MediaService — video decoding + playback state.
+"""MediaService — video playback state, and which decoder fills it.
 
-VideoDecoder pipes ffmpeg → raw RGB24 frames (in-memory, no BMP-to-disk
-like legacy Windows did).  ZtDecoder reads Thermalright's `Theme.zt`
-animation archives — a JPEG sequence with per-frame timestamps that the
-Windows app emits via UCVideoCut.BmpToThemeFile.  MediaService owns
-playback state (current frame, cursor, fps) so DisplayService can ask
-for "the frame at time t".
-
-ffmpeg is a runtime dependency.  If it isn't on PATH, decode() raises
-ThemeError with a user-facing install hint.
+A video file is decoded by the injected ``VideoTool`` (ffmpeg today,
+``adapters/media/ffmpeg.py``) into ENCODED frames, on its thread, while the
+first ones already play (#264).  ``ZtDecoder`` reads Thermalright's
+``Theme.zt`` archives -- a JPEG sequence with per-frame timestamps that the
+Windows app emits via UCVideoCut.BmpToThemeFile -- here, since that is file
+parsing and needs no tool.  MediaService owns playback state (current frame,
+cursor, fps) so DisplayService can ask for "the frame at time t".
 """
 from __future__ import annotations
 
 import logging
-import os
 import struct
-import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 
-from ..core import toolchain
 from ..core.errors import ThemeError
 from ..core.logs import per_frame
-from ..core.models import ZT_MAGIC
+from ..core.models import ZT_MAGIC, PanelSource, VideoDecodeRequest, VideoProbe
+from ..core.ports import FrameSource, VideoDecode, VideoTool
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
 
 
 _DEFAULT_FPS = 15          # Matches C# originalImageHz = 15
-_FRAME_SIZE_RGB24 = lambda w, h: w * h * 3  # noqa: E731
 
 
-# =========================================================================
-# VideoDecoder — one-shot ffmpeg → list[RawFrame]
-# =========================================================================
+#: ``load_video`` returns once this many frames are in: two tell an animation
+#: from a still (``PlayVideo``'s static-background rule), and are ~0.1 s of 4K.
+_FIRST_FRAMES = 2
+#: A video that has not produced its first frames by then is reported, not
+#: waited on -- well inside the 30 s IPC timeout a UI waits for an answer.
+_FIRST_FRAMES_TIMEOUT_S = 20.0
 
 
-class VideoDecoder:
-    """Decode a video file to a list of in-memory RGB24 frames via ffmpeg.
-
-    No playback state, no disk temp files.  Caller owns the resulting
-    frames.  Large videos allocate proportionally — trim with
-    `duration_s` if memory pressure matters.
-    """
-
-    def __init__(self, path: Path, size: tuple[int, int] | None,
-                 fps: int = _DEFAULT_FPS,
-                 rotation_degrees: int = 0,
-                 duration_s: float | None = None) -> None:
-        # ``size`` is the OUTPUT scale ffmpeg is told to produce.
-        # ``None`` → decode at the source's native resolution and let
-        # the render pipeline's fit-mode scale at composite time.  Used
-        # for user-uploaded videos so the user can pick width / height /
-        # stretch.  Program/cloud assets are pre-scaled to the device's
-        # canvas, so callers pass a concrete tuple for those.
-        log.debug("__init__: path=%s size=%s", path, size)
-        self.path = path
-        self.size = size
-        self.fps = fps
-        self.rotation_degrees = rotation_degrees
-        self.duration_s = duration_s
-        self.frames: list[bytes] = []
-
-    def decode(self) -> list[bytes]:
-        """Run ffmpeg, return the frames as ENCODED (JPEG) bytes.
-
-        One is decoded per tick via ``Renderer.decode_image`` rather than the
-        whole animation being held as raw pixels — see :class:`Playback`.
-        """
-        if not self.path.exists():
-            raise ThemeError(f"Video path does not exist: {self.path}")
-        if not _ffmpeg_available():
-            raise ThemeError(
-                "ffmpeg not found on PATH — install via your package manager "
-                "(e.g. 'dnf install ffmpeg' / 'apt install ffmpeg')"
-            )
-
-        if self.size is None:
-            native = _probe_video_size(self.path)
-            if native is None:
-                # ffprobe failed (missing / unreadable / unknown codec).
-                # Without dims we can't chunk the raw pipe — fail loudly
-                # rather than guess.
-                raise ThemeError(
-                    f"Could not probe native size of {self.path.name} "
-                    "(ffprobe failed) — install ffprobe or pass an "
-                    "explicit decode size",
-                )
-            w, h = native
-            log.info("VideoDecoder: %s native size %dx%d (no rescale)",
-                     self.path.name, w, h)
-        else:
-            w, h = self.size
-
-        # Guard the frame-chunking math: frame_bytes = w*h*3, and a zero
-        # dimension makes ``len(raw) % frame_bytes`` / ``// frame_bytes``
-        # raise ZeroDivisionError below.  Fail loudly with the module's
-        # own error — same "rather than guess" stance as the ffprobe path.
-        if w <= 0 or h <= 0:
-            raise ThemeError(
-                f"Invalid decode size {w}x{h} for {self.path.name} — "
-                "width and height must both be positive"
-            )
-
-        cmd: list[str] = [toolchain.resolve("ffmpeg") or "ffmpeg",
-                          "-hide_banner", "-loglevel", "error"]
-        if self.rotation_degrees:
-            cmd += ["-display_rotation", str(self.rotation_degrees)]
-        if self.duration_s:
-            cmd += ["-t", f"{self.duration_s:.3f}"]
-        cmd += [
-            "-i", str(self.path),
-            "-r", str(self.fps),
-        ]
-        # Only emit -s when the caller asked for a specific output size.
-        # When ``size is None`` ffmpeg outputs the input's native frame
-        # dimensions, which we already pinned (w, h) via ffprobe.
-        if self.size is not None:
-            cmd += ["-s", f"{w}x{h}"]
-        # Ask ffmpeg for ENCODED frames rather than rawvideo.  Counter-
-        # intuitively this is also FASTER: pushing ~45 MB of JPEG through the
-        # pipe beats pushing 3.1 GB of raw RGB24, and the pipe was always the
-        # bottleneck.  Measured on 897 real frames at 1600x720: 2.77s -> 0.58s
-        # to decode, held in 45 MB instead of 3100 MB.  q:v 3 keeps the loss
-        # under what an RGB565 panel can show — mean error 0.55/255 against
-        # quantisation steps of 4-8.  (#264, #256)
-        cmd += [
-            "-c:v", "mjpeg",
-            "-q:v", str(_MJPEG_QUALITY),
-            "-f", "image2pipe",
-            "pipe:1",
-        ]
-
-        log.debug("VideoDecoder: %s", " ".join(cmd))
-        try:
-            proc = subprocess.run(
-                cmd, check=True, capture_output=True,
-            )
-        except subprocess.CalledProcessError as e:
-            stderr = e.stderr.decode("utf-8", errors="replace").strip()
-            raise ThemeError(f"ffmpeg decode failed: {stderr[:500]}") from e
-        except FileNotFoundError as e:
-            raise ThemeError("ffmpeg not found on PATH") from e
-
-        self.frames = _split_jpeg_stream(proc.stdout)
-        log.info("VideoDecoder: decoded %d frame(s) at %dx%d from %s "
-                 "(%.1f MB encoded)",
-                 len(self.frames), w, h, self.path.name,
-                 sum(len(f) for f in self.frames) / 1e6)
-        return self.frames
-
-
-_JPEG_SOI = b"\xff\xd8"
-_JPEG_EOI = b"\xff\xd9"
-_MJPEG_QUALITY = 3       # ffmpeg -q:v; 2 = best .. 31 = worst
-
-
-def _split_jpeg_stream(data: bytes) -> list[bytes]:
-    """Split ffmpeg's ``image2pipe`` mjpeg output into one blob per frame.
-
-    Frames are delimited by SOI (``ff d8``) / EOI (``ff d9``).  Inside
-    entropy-coded data a literal ``ff`` is byte-stuffed as ``ff 00``, so a bare
-    EOI cannot appear mid-scan; the one thing that could fool this is an
-    embedded EXIF thumbnail carrying its own JPEG, which ffmpeg's mjpeg encoder
-    does not emit.  Verified against 897 real frames at four quality levels —
-    897 of 897 each time — but that is evidence about ffmpeg's output, not a
-    proof, so a short read is logged rather than passed off as a full decode.
-    """
-    frames: list[bytes] = []
-    pos = 0
-    while (start := data.find(_JPEG_SOI, pos)) >= 0:
-        end = data.find(_JPEG_EOI, start + 2)
-        if end < 0:
-            log.warning("_split_jpeg_stream: %d trailing byte(s) with no EOI "
-                        "after frame %d — dropping the partial frame",
-                        len(data) - start, len(frames))
-            break
-        frames.append(data[start:end + 2])
-        pos = end + 2
-    log.debug("_split_jpeg_stream: %d frame(s) from %d byte(s)",
-              len(frames), len(data))
-    return frames
-
-
-def _ffmpeg_available() -> bool:
-    """Quick check whether ffmpeg is on PATH."""
-    log.debug("_ffmpeg_available")
-    for dir_ in os.get_exec_path():
-        if (Path(dir_) / "ffmpeg").exists():
-            return True
-        if (Path(dir_) / "ffmpeg.exe").exists():
-            return True
-    return False
-
-
-def _probe_video_size(path: Path) -> tuple[int, int] | None:
-    """Return the video's native ``(width, height)`` or ``None`` on failure.
-
-    Lets :class:`VideoDecoder` skip ffmpeg's ``-s`` flag (native decode)
-    while still knowing how to chunk the raw RGB24 pipe output.  Same
-    pattern as ``services/video_export._probe_video_duration``.
-    """
-    log.debug("_probe_video_size: path=%s", path)
-    if not toolchain.present("ffprobe"):
-        log.warning("_probe_video_size: ffprobe not on PATH")
-        return None
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=width,height",
-        "-of", "csv=p=0:s=x",
-        str(path),
-    ]
-    try:
-        out = subprocess.check_output(
-            cmd, stderr=subprocess.DEVNULL, timeout=10,
-        ).decode("utf-8", errors="replace").strip()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
-            FileNotFoundError, OSError) as e:
-        log.warning("_probe_video_size: ffprobe failed for %s: %s",
-                    path.name, e)
-        return None
-    try:
-        w_s, h_s = out.split("x", 1)
-        return int(w_s), int(h_s)
-    except (ValueError, AttributeError):
-        log.warning("_probe_video_size: bad ffprobe output %r for %s",
-                    out, path.name)
-        return None
+def _expected_frames(probe: VideoProbe, fps: int, duration_s: float | None) -> int:
+    """How many frames the decode should yield: duration x fps, 0 if unknown."""
+    duration = probe.duration_s
+    if duration is not None and duration_s:
+        duration = min(duration, duration_s)
+    expected = round(duration * fps) if duration else 0
+    log.debug("_expected_frames: %s -> %d", probe, expected)
+    return expected
 
 
 # =========================================================================
@@ -248,10 +64,22 @@ class ZtDecoder:
             int32 : jpeg_size
             bytes : jpeg payload
 
-    Decoded frames are scaled to the requested ``size`` via a single
-    ffmpeg ``jpeg_pipe`` invocation per frame — same approach as
-    legacy.  ``fps`` is derived from the average inter-frame delay
-    (timestamps are absolute ms offsets).
+    **Nothing here decodes, and nothing here scales.**  The payloads are
+    already JPEG on disk, so :meth:`decode` parses the header and returns
+    them unchanged; one is decoded per tick by ``Renderer.decode_image``
+    (``services/display.py``).  It runs **no ffmpeg at all**, so it does not
+    need one installed.  It used to refuse without one, on the grounds that
+    :class:`MediaService` "may reach the ffmpeg decoder for the same
+    theme" — it does not: the ``.zt`` branch of ``load_video`` never falls
+    through, and the ffmpeg decode checks for ffmpeg itself.  The C# reads a
+    ``.zt`` with a plain FileStream (``UCVideoCutF.cs:518``).
+
+    ``size`` is therefore NOT a scale target.  A ``.zt`` is authored AT the
+    canvas by ``UCVideoCut``, and :meth:`MediaService.load_video` refuses one
+    without an explicit size rather than guess; this class uses ``size``
+    only in its completion log, so a ``.zt`` authored for another panel is
+    visible in a report.  ``fps`` is derived from the average inter-frame
+    delay (timestamps are absolute ms offsets).
     """
 
     def __init__(self, path: Path, size: tuple[int, int]) -> None:
@@ -267,11 +95,6 @@ class ZtDecoder:
         """Read header + payloads, returning the ENCODED frames unchanged."""
         if not self.path.exists():
             raise ThemeError(f".zt path does not exist: {self.path}")
-        if not _ffmpeg_available():
-            raise ThemeError(
-                "ffmpeg not found on PATH — install via your package manager "
-                "(e.g. 'dnf install ffmpeg' / 'apt install ffmpeg')"
-            )
 
         try:
             data = self.path.read_bytes()
@@ -279,10 +102,11 @@ class ZtDecoder:
             raise ThemeError(f"Cannot read {self.path}: {e}") from e
 
         if not data or data[0] != ZT_MAGIC:
-            raise ThemeError(
-                f"Not a Theme.zt archive (magic 0x{data[0]:02X if data else 0}): "
-                f"{self.path}"
-            )
+            # The format spec used to hold a conditional, which Python reads
+            # as an invalid spec -- so a bad .zt raised ValueError, not this.
+            # A slice needs no branch for the empty file.
+            raise ThemeError(f"Not a Theme.zt archive (starts {data[:4]!r}): "
+                             f"{self.path}")
 
         try:
             (frame_count,) = struct.unpack_from("<i", data, 1)
@@ -358,11 +182,12 @@ class Playback:
     and ``ByteToBitmap`` decodes one per timer tick, disposing the previous
     (FormCZTV.cs:2176).
     """
-    frames: list[bytes]
+    #: Out of the repr — this is the whole animation (45 MB encoded for the
+    #: 897-frame case above), and %s on a Playback is a log record.
+    frames: list[bytes] = field(repr=False)
     fps: int = _DEFAULT_FPS
     cursor: int = 0
     paused: bool = False
-    loop: bool = True
     #: Whether these frames were decoded at their NATIVE size, so the
     #: compositor still has to fit them (``DeviceSettings.fit_mode``).  The
     #: decode size IS the origin -- ``load_video`` is told ``None`` for user
@@ -371,11 +196,41 @@ class Playback:
     #: and gets a different one.  ``Paths.is_user_content`` is where the
     #: question is decided.
     is_user_content: bool = False
+    #: False while a ``VideoTool`` decode is still appending to ``frames``
+    #: (#264: playback starts on the first frames, not the last).
+    complete: bool = True
+    #: The decode's expected length (ffprobe duration x fps), 0 when unknown --
+    #: what ``frame_count`` reports until the decode completes, so a progress
+    #: bar and clock show the video's real length from the first frame.
+    expected_frames: int = 0
+    #: Which load this is -- never reused, so the background's identity
+    #: (``DisplayService._background_token``) moves when the video does.  It
+    #: borrowed ``DeviceSettings.background_path`` for that, which held the
+    #: theme's own video as if the user had picked it.
+    serial: int = field(default_factory=count(1).__next__)
+
+    @property
+    def advancing(self) -> bool:
+        """Whether the video loop moves this playback on: it has frames and is
+        not paused.  The ONE reading -- ``MediaService.playing`` (what the
+        loop ticks) and the App's cadence owner (whether the loop is what
+        drives the panel) used to spell it each their own way, and agreed
+        only because no empty playback is ever registered.  What to DRAW is
+        another question: a paused video still shows its frame."""
+        moving = bool(self.frames) and not self.paused
+        frame_log.debug("Playback.advancing: %s", moving)
+        return moving
 
     @property
     def frame_count(self) -> int:
-        log.debug("frame_count")
-        return len(self.frames)
+        """The video's length in frames: the expected total while it is still
+        decoding (never less than what is already here), the exact count once
+        complete.  Stepping and seeking use ``len(frames)`` -- what exists."""
+        decoded = len(self.frames)
+        count = decoded if self.complete else max(decoded, self.expected_frames)
+        frame_log.debug("frame_count: %d (decoded %d, complete=%s)",
+                        count, decoded, self.complete)
+        return count
 
     @property
     def interval_ms(self) -> int:
@@ -388,7 +243,7 @@ class Playback:
         ``RenderResult`` a UI paces itself from) read it here rather than each
         re-deriving ``1000 / fps``.
         """
-        log.debug("interval_ms")
+        frame_log.debug("interval_ms")
         return max(1, int(1000 / (self.fps or 30)))
 
     @property
@@ -410,11 +265,19 @@ class Playback:
         frame = self.frames[self.cursor]
         if self.paused:
             return frame
+        # One read of the length: a decode thread may append between two.
+        decoded = len(self.frames)
         next_cursor = self.cursor + 1
-        if next_cursor >= len(self.frames):
-            self.cursor = 0 if self.loop else len(self.frames) - 1
-        else:
+        if next_cursor < decoded:
             self.cursor = next_cursor
+        elif not self.complete:
+            # The end of what is decoded, not of the video: hold here until
+            # more arrives -- wrapping now would restart a video half-read.
+            frame_log.debug("advance: holding at %d of %d decoded", self.cursor, decoded)
+        else:
+            # The end: back to the first frame -- a video always loops, as
+            # the C#'s player does (UCBoFangQiKongZhi.Timer_Get_Image wraps).
+            self.cursor = 0
         return frame
 
     def seek(self, frame_index: int) -> None:
@@ -431,10 +294,10 @@ class Playback:
             log.info("Playback.pause: %s → %s", self.paused, paused)
         self.paused = paused
 
-    def set_loop(self, loop: bool) -> None:
-        if loop != self.loop:
-            log.info("Playback.set_loop: %s → %s", self.loop, loop)
-        self.loop = loop
+    def finish(self) -> None:
+        """The decode ended: these are all the frames there will be."""
+        log.info("Playback.finish: %d frame(s)", len(self.frames))
+        self.complete = True
 
     def reset(self) -> None:
         log.info("Playback.reset: cursor=%d paused=%s → 0/False",
@@ -451,19 +314,62 @@ class MediaService:
     never interact with this class.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, video_tool: VideoTool) -> None:
         log.debug("__init__")
+        #: What a video is probed, decoded and streamed with (``VideoTool``) --
+        #: injected, never run here.
+        self._tool = video_tool
         self._playbacks: dict[str, Playback] = {}
+        #: Each panel's ONE live picture -- a module's, a web stream's -- and
+        #: whose it is.  One slot, so opening one ends the last: the sources
+        #: are exclusive here, as they are in Settings.
+        self._live: dict[str, tuple[PanelSource, FrameSource]] = {}
+        #: Each panel's boxed picture over its theme (``InsetChoice``) --
+        #: beside the live picture, never instead of it.
+        self._insets: dict[str, FrameSource] = {}
+        #: Each panel's module element -- a module's picture in the rectangle
+        #: its THEME places (#328) -- beside the box, never instead of it.
+        self._elements: dict[str, FrameSource] = {}
+        #: The decodes still filling a playback, by device (#264).
+        self._decodes: dict[str, VideoDecode] = {}
+
+    def why_unplayable(self, path: Path) -> str | None:
+        """Why *path* would not play as a theme's own video, or None.
+
+        The two ways :meth:`load_video` reads a file, asked before it is kept
+        (``LoadVideo``): a ``.zt`` is parsed by :class:`ZtDecoder`; anything
+        else plays at its native size, which only a probe can give -- a file
+        ffprobe cannot read, or no ffprobe at all, fails there anyway.
+        """
+        if path.suffix.lower() == ".zt":
+            try:
+                ZtDecoder(path=path, size=(0, 0)).decode()
+                why = None
+            except ThemeError as e:
+                why = str(e)
+        elif self._tool.probe(path).size is None:
+            why = (f"{path.name} will not play: ffprobe could not read its "
+                   "size -- is it a video, and is ffprobe installed?")
+        else:
+            why = None
+        log.info("why_unplayable: %s -> %s", path.name, why or "plays")
+        return why
 
     def load_video(self, device_key: str, path: Path,
                    size: tuple[int, int] | None,
                    fps: int = _DEFAULT_FPS,
                    rotation_degrees: int = 0,
-                   duration_s: float | None = None) -> Playback:
+                   duration_s: float | None = None,
+                   fit_within: tuple[int, int] | None = None,
+                   on_error: Callable[[str], None] | None = None) -> Playback:
         """Decode a video / .zt animation for a device, replacing any previous playback.
 
+        An ffmpeg video returns once its first frames are in, still decoding
+        (#264); ``ThemeError`` when it yields none.  *on_error* hears of a
+        decode that fails after that -- what it decoded keeps playing.
+
         Dispatches by suffix: ``.zt`` → :class:`ZtDecoder`, anything else
-        through ``ffmpeg`` via :class:`VideoDecoder``.  ``.zt`` carries its
+        through the ``VideoTool``.  ``.zt`` carries its
         own per-frame timing so we honour the decoder's derived ``fps``
         when the caller takes the default.
 
@@ -476,12 +382,13 @@ class MediaService:
           user-uploaded videos in ``user_content_dir`` so the render
           pipeline's ``fit_mode`` (width / height / stretch) can scale at
           composite time.  ``.zt`` is fixed-size by format, so ``None``
-          is only valid for ffmpeg-decoded inputs.
+          is only valid for ffmpeg-decoded inputs.  *fit_within* (the
+          canvas) then caps it at the largest size a fit mode draws.
         """
         if size is None:
             log.info(
-                "load_video: key=%s path=%s size=native fps=%d rotate=%d",
-                device_key, path, fps, rotation_degrees,
+                "load_video: key=%s path=%s size=native fit_within=%s fps=%d rotate=%d",
+                device_key, path, fit_within, fps, rotation_degrees,
             )
         else:
             log.info(
@@ -507,27 +414,160 @@ class MediaService:
             log.info("load_video: .zt decoded — %d frames @ %d fps",
                      len(zt.frames), effective_fps)
         else:
-            decoder = VideoDecoder(
-                path=path, size=size, fps=fps,
-                rotation_degrees=rotation_degrees,
-                duration_s=duration_s,
-            )
-            decoder.decode()
-            playback = Playback(frames=decoder.frames, fps=fps,
-                                is_user_content=size is None)
-            log.info(
-                "load_video: ffmpeg decoded %s — %d frames @ %d fps",
-                path.suffix, len(decoder.frames), fps,
-            )
+            probe = self._tool.probe(path)     # ONE read: its size and its length
+            playback = Playback(frames=[], fps=fps, is_user_content=size is None,
+                                complete=False,
+                                expected_frames=_expected_frames(probe, fps, duration_s))
+            decode = self._tool.decode(
+                VideoDecodeRequest(path=path, size=size, fps=fps,
+                                   rotation_degrees=rotation_degrees,
+                                   duration_s=duration_s,
+                                   fit_within=fit_within if size is None else None,
+                                   native=probe.size),
+                playback.frames, on_done=playback.finish, on_error=on_error)
+            got = decode.wait_for(_FIRST_FRAMES, _FIRST_FRAMES_TIMEOUT_S)
+            if not got:
+                decode.cancel()
+                raise ThemeError(f"ffmpeg decode failed: {decode.error}" if decode.error
+                                 else f"{path.name} gave no frame within "
+                                      f"{_FIRST_FRAMES_TIMEOUT_S:.0f} s")
+            log.info("load_video: %s playing on its first %d frame(s) of ~%d, %s",
+                     path.name, got, playback.frame_count,
+                     "decoded" if decode.done else "the rest decoding")
+            self._replace_decode(device_key, None if decode.done else decode)
+            self._playbacks[device_key] = playback
+            return playback
+        self._replace_decode(device_key, None)
         self._playbacks[device_key] = playback
         return playback
+
+    def _replace_decode(self, device_key: str, decode: VideoDecode | None) -> None:
+        """Cancel the decode still filling *device_key*'s old playback -- only
+        now, when a new one replaces it, so a load that fails leaves it be."""
+        old = self._decodes.pop(device_key, None)
+        if old is not None and old is not decode:
+            log.info("_replace_decode: %s -- the previous decode is cancelled", device_key)
+            old.cancel()
+        if decode is not None:
+            self._decodes[device_key] = decode
 
     def playback(self, device_key: str) -> Playback | None:
         frame_log.debug("playback: key=%s", device_key)
         return self._playbacks.get(device_key)
 
+    def playing(self) -> dict[str, Playback]:
+        """Every playback that should advance now: has frames, not paused.
+
+        A snapshot, so a caller on another thread can iterate it while a
+        Command loads or unloads a video.
+        """
+        live = {key: pb for key, pb in list(self._playbacks.items())
+                if pb.advancing}
+        frame_log.debug("playing: %s", sorted(live))
+        return live
+
+    def open_stream(self, device_key: str, url: str,
+                    size: tuple[int, int], fps: int) -> FrameSource:
+        """Start reading *url* for *device_key* -- its live picture now."""
+        log.info("open_stream: %s <- %s (%dx%d @ %d fps)",
+                 device_key, url, *size, fps)
+        reader = self._tool.stream(url, size, fps)
+        self.open_live(device_key, PanelSource.MEDIA, reader)
+        return reader
+
+    def open_live(self, device_key: str, kind: PanelSource,
+                  source: FrameSource) -> None:
+        """*source*, of *kind*, is *device_key*'s live picture now -- the one
+        it had, of whatever kind, is closed."""
+        log.info("open_live: %s <- %s %s", device_key, kind.value, source.name)
+        self.close_live(device_key)
+        # A live picture covers the theme the box and the module element sit
+        # on: their modules stop drawing what nothing shows.  The choices stay
+        # -- the theme's background returning brings them back
+        # (``PanelDrawing.resume_box``, ``PanelDrawing.sync_element``).
+        self.close_inset(device_key)
+        self.close_element(device_key)
+        self._live[device_key] = (kind, source)
+
+    def live(self, device_key: str,
+             kind: PanelSource | None = None) -> FrameSource | None:
+        """*device_key*'s live picture -- only if it is of *kind*, when given:
+        a module asking after its own never gets a stream that replaced it."""
+        entry = self._live.get(device_key)
+        found = entry[1] if entry and (kind is None or entry[0] is kind) else None
+        frame_log.debug("live: %s kind=%s -> %s", device_key,
+                        kind and kind.value, found and found.name)
+        return found
+
+    def live_kind(self, device_key: str) -> PanelSource | None:
+        """Whose *device_key*'s live picture is, or None for none."""
+        entry = self._live.get(device_key)
+        frame_log.debug("live_kind: %s -> %s", device_key, entry and entry[0].value)
+        return entry[0] if entry else None
+
+    def close_live(self, device_key: str,
+                   kind: PanelSource | None = None) -> None:
+        """Stop *device_key*'s live picture (idempotent) -- only if it is of
+        *kind*, when given, so a stale tick of one source cannot end another."""
+        entry = self._live.get(device_key)
+        if entry is None or (kind is not None and entry[0] is not kind):
+            frame_log.debug("close_live: %s has no %s live picture", device_key,
+                            kind.value if kind else "")
+            return
+        del self._live[device_key]
+        log.info("close_live: %s (%s %s)", device_key, entry[0].value,
+                 entry[1].name)
+        entry[1].close()
+
+    def open_inset(self, device_key: str, source: FrameSource) -> None:
+        """*source* is *device_key*'s boxed picture now; the last is closed."""
+        log.info("open_inset: %s <- %s", device_key, source.name)
+        self.close_inset(device_key)
+        self._insets[device_key] = source
+
+    def inset(self, device_key: str) -> FrameSource | None:
+        """*device_key*'s boxed picture, if one is open."""
+        found = self._insets.get(device_key)
+        frame_log.debug("inset: %s -> %s", device_key, found and found.name)
+        return found
+
+    def close_inset(self, device_key: str) -> None:
+        """Stop *device_key*'s boxed picture (idempotent)."""
+        if (source := self._insets.pop(device_key, None)) is None:
+            frame_log.debug("close_inset: %s has none", device_key)
+            return
+        log.info("close_inset: %s (%s)", device_key, source.name)
+        source.close()
+
+    def open_element(self, device_key: str, source: FrameSource) -> None:
+        """*source* draws *device_key*'s module element now; the last is closed."""
+        log.info("open_element: %s <- %s", device_key, source.name)
+        self.close_element(device_key)
+        self._elements[device_key] = source
+
+    def element(self, device_key: str) -> FrameSource | None:
+        """What draws *device_key*'s module element, if one is open."""
+        found = self._elements.get(device_key)
+        frame_log.debug("element: %s -> %s", device_key, found and found.name)
+        return found
+
+    def close_element(self, device_key: str) -> None:
+        """Stop *device_key*'s module element (idempotent)."""
+        if (source := self._elements.pop(device_key, None)) is None:
+            frame_log.debug("close_element: %s has none", device_key)
+            return
+        log.info("close_element: %s (%s)", device_key, source.name)
+        source.close()
+
     def unload(self, device_key: str) -> None:
-        """Drop a playback, freeing its frame buffers."""
+        """Drop a playback, freeing its frame buffers -- and end a stream
+        or a module's source."""
+        # Not a cast: ``StopVideo`` -- what calls this -- never ended one, and
+        # a cast is ended by ``StopScreencast``, by another source taking the
+        # slot (``open_live``), or by the panel leaving (``stop_sources``).
+        if self.live_kind(device_key) is not PanelSource.SCREENCAST:
+            self.close_live(device_key)
+        self._replace_decode(device_key, None)
         had = self._playbacks.pop(device_key, None)
         if had is not None:
             log.info("unload: dropped %d-frame playback for %s",

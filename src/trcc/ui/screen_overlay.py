@@ -24,14 +24,13 @@ what the user is picking.
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import subprocess
 import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -52,16 +51,6 @@ def overlay_font(family: str, size: int) -> QFont:
     """
     log.debug("overlay_font: %s %dpt", family, size)
     return QFont(family, size)
-
-
-@lru_cache(maxsize=1)
-def is_wayland() -> bool:
-    """``True`` if we're running under a Wayland session."""
-    log.debug("is_wayland")
-    return (
-        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
-        or bool(os.environ.get("WAYLAND_DISPLAY"))
-    )
 
 
 _FALLBACK_TOOLS: tuple[str, ...] = ("grim", "gnome-screenshot", "scrot")
@@ -111,19 +100,14 @@ def grab_full_screen() -> QPixmap:
     log.debug("grab_full_screen")
     screen = QApplication.primaryScreen()
     if screen is not None:
-        pix = screen.grabWindow(0)  # type: ignore[arg-type]
+        pix = screen.grabWindow(0)
         if not pix.isNull() and pix.width() > 1:
             return pix
 
-    fd, tmp_path = tempfile.mkstemp(suffix=".png")
-    os.close(fd)
-    try:
-        return _try_external_capture(tmp_path)
-    finally:
-        try:
-            Path(tmp_path).unlink()
-        except OSError:
-            pass
+    # A fresh directory and a not-yet-existing name: scrot will not overwrite a
+    # pre-created file, and wrote ``<name>_000.png`` beside it, left behind.
+    with tempfile.TemporaryDirectory(prefix="trcc-grab-") as scratch:
+        return _try_external_capture(str(Path(scratch) / "grab.png"))
 
 
 class BaseScreenOverlay(QWidget):
@@ -337,3 +321,34 @@ class DragSelectOverlay(BaseScreenOverlay):
         raise NotImplementedError(
             "DragSelectOverlay subclass must act on the chosen rectangle",
         )
+
+
+class RegionSelectOverlay(DragSelectOverlay):
+    """Drag out a screen region; emits it as ``(x, y, w, h)``.
+
+    The screencast region picker for both skins: qtgui's "Choose region…", and
+    gui's border button on Wayland, where no frame can place itself on screen
+    (``ui/viewfinder.py``).  The drag itself is :class:`DragSelectOverlay`'s;
+    this only says what the rectangle means -- the four numbers.
+    """
+
+    region_selected = Signal(int, int, int, int)
+    cancelled = Signal()
+
+    def _emit_cancel(self) -> None:
+        log.info("RegionSelectOverlay._emit_cancel: cancelled by user")
+        self.cancelled.emit()
+
+    def _confirm(self, sel: QRect) -> None:
+        # The overlay covers the PRIMARY screen and its coordinates start at
+        # that screen's corner; every capture backend takes global desktop
+        # coordinates, so a primary not at (0, 0) cast the wrong area.
+        screen = QApplication.primaryScreen()
+        origin = screen.geometry().topLeft() if screen is not None else QPoint()
+        log.info("RegionSelectOverlay._confirm: region %dx%d at (%d, %d) on a "
+                 "screen at (%d, %d)", sel.width(), sel.height(), sel.x(),
+                 sel.y(), origin.x(), origin.y())
+        self.hide()
+        self.region_selected.emit(sel.x() + origin.x(), sel.y() + origin.y(),
+                                  sel.width(), sel.height())
+        self.deleteLater()

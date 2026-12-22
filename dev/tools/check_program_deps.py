@@ -51,20 +51,23 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tomllib
 import urllib.error
+import time
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
+
+if TYPE_CHECKING:
+    from trcc.core.ports import Platform
 
 _ROOT = Path(__file__).resolve().parents[2]
 _PYPROJECT = _ROOT / "pyproject.toml"
 _RELEASE_YML = _ROOT / ".github" / "workflows" / "release.yml"
 
 _FEDORA_RELEASE = "f44"
-_UBUNTU_SERIES = "questing"
+_UBUNTU_SERIES = "resolute"      # 26.04 LTS: what the standard deb targets
 #: Alpine stable branch.  Pinned like the two above: "edge" would make
 #: the answer depend on the day the tool ran, and users are on a release.
 _ALPINE_BRANCH = "v3.22"
@@ -80,18 +83,29 @@ _PKG_NAMES: dict[str, tuple[str, str, str]] = {
     "psutil":           ("python-psutil", "python3-psutil", "python3-psutil"),
     "pyusb":            ("python-pyusb", "python3-pyusb", "python3-usb"),
     "pyudev":           ("python-pyudev", "python3-pyudev", "python3-pyudev"),
-    "hidapi":           ("python-hidapi", "python3-hid", "python3-hidapi"),
+    # (arch, fedora, deb): Fedora's binding is python3-hidapi, and the deb ships
+    # apmorton's as python3-hid.  These two were SWAPPED until 2026-09-29, so the
+    # matrix printed NO for two packages that declare it.
+    "hidapi":           ("python-hidapi", "python3-hidapi", "python3-hid"),
     "click":            ("python-click", "python3-click", "python3-click"),
     "typer":            ("python-typer", "python3-typer", "python3-typer"),
     "fastapi":          ("python-fastapi", "python3-fastapi", "python3-fastapi"),
+    "cryptography":     ("python-cryptography", "python3-cryptography",
+                         "python3-cryptography"),
     "prompt_toolkit":   ("python-prompt_toolkit", "python3-prompt-toolkit",
                          "python3-prompt-toolkit"),
-    "python-multipart": ("python-multipart", "python3-multipart",
-                         "python3-multipart"),
+    # The DISTRO name of PyPI's python-multipart is python-python-multipart /
+    # python3-python-multipart.  The shorter "python-multipart" (Arch) and
+    # "python3-multipart" (Fedora; Debian 13+, Ubuntu 25.10+) are defnull's
+    # ``multipart`` -- a different library FastAPI rejects ("It seems you
+    # installed 'multipart' instead").  Mapped to the short names, this table
+    # blessed exactly that on Arch and could never see Fedora (2026-09-29).
+    "python-multipart": ("python-python-multipart", "python3-python-multipart",
+                         "python3-python-multipart"),
     "certifi":          ("python-certifi", "python3-certifi", "python3-certifi"),
     "nvidia-ml-py":     ("python-nvidia-ml-py", "python3-nvidia-ml-py",
                          "python3-pynvml"),
-    "uvicorn":          ("python-uvicorn", "python3-uvicorn", "python3-uvicorn"),
+    "uvicorn":          ("uvicorn", "python3-uvicorn", "python3-uvicorn"),
     "sounddevice":      ("python-sounddevice", "python3-sounddevice",
                          "python3-sounddevice"),
 }
@@ -104,7 +118,7 @@ _PKG_NAMES: dict[str, tuple[str, str, str]] = {
 # check ("who provides pynvml?") cannot be fooled that way.
 _IMPORT_NAME = {
     "nvidia-ml-py": "pynvml",
-    "python-multipart": "multipart",
+    "python-multipart": "python_multipart",   # "multipart" is defnull's
     "PySide6": "PySide6",
     "prompt_toolkit": "prompt_toolkit",
 }
@@ -112,7 +126,7 @@ _IMPORT_NAME = {
 # Arch packages we knowingly do NOT declare, because Arch has no official
 # package and a `depend =` line would make `pacman -U` fail for everyone.
 # This tool exists to tell us when an entry here stops being true.
-ARCH_UNAVAILABLE = {"python-uvicorn", "python-sounddevice"}
+ARCH_UNAVAILABLE = {"python-sounddevice"}
 
 # Hard pyproject deps we DELIBERATELY do not declare for a distro, with the
 # reason.  Distinct from "unavailable": the package EXISTS, and depending on it
@@ -126,6 +140,31 @@ ARCH_UNAVAILABLE = {"python-uvicorn", "python-sounddevice"}
 # (Platform.software_install_hint) -- see
 # tests/test_packaging_entrypoints.py, which asserts BOTH halves.
 DELIBERATELY_OPTIONAL: dict[str, str] = {
+    "hidapi": (
+        "two Arch packages provide the same `hid` module and CONFLICT with "
+        "each other -- python-hidapi and python-hid. Naming one as a depend "
+        "forces the other off the system, and a Steam Deck needs python-hid "
+        "because jupiter-hw-support requires it: `pacman -U trcc-linux` could "
+        "not resolve at all (#293). We do not care which is installed -- "
+        "_HidBinding.detect() probes for both and adapts, and the .deb has "
+        "shipped the apmorton binding for releases. Both are optdepends, and "
+        "the no-binding warning names the package for each distro."
+    ),
+    "certifi": (
+        "optional: UrllibHttpFetcher loads its bundle on top of the system "
+        "trust store when it is installed (the #109 macOS fix, restored "
+        "2026-10-07 after the cutover dropped it), so a frozen build carries "
+        "it. The deb and rpm need nothing from it -- the system store is right "
+        "there."
+    ),
+    "sounddevice": (
+        "only the audio visualizer uses it, and services/audio.py says so when "
+        "it is missing. Fedora 43 and Debian 13 have no package, so requiring "
+        "it made the RPM uninstallable on Fedora 43; bundling it instead "
+        "collided with the distro package where one exists (Ubuntu 26.04's "
+        "dpkg refused the deb, rc 100). A Recommends on the rpm and deb; Arch, "
+        "which has no package, still bundles it (2026-10-09)."
+    ),
     "nvidia-ml-py": (
         "pulls nvidia-utils (~938 MB) on Arch / libnvidia-ml1 from contrib on "
         "Debian -- an NVIDIA driver stack for every AMD and Intel owner (#216). "
@@ -141,19 +180,36 @@ DELIBERATELY_OPTIONAL: dict[str, str] = {
 # owns the same site-packages paths.
 FEDORA_VENDORED = {"nvidia-ml-py"}
 
+# Hard deps the STANDARD deb bundles instead of declaring: its build step
+# ``pip install``s them into the payload (release.yml, "not in Ubuntu/Debian
+# repos").  Recorded so the matrix says "vendor" rather than a false NO.
+DEB_VENDORED: set[str] = set()      # sounddevice: a Recommends since 2026-10-09
 
-def pyproject_runtime_deps(include_win32: bool = False) -> list[str]:
+
+#: A dependency marker that gates it to an OS other than Linux.
+_OTHER_OS = re.compile(r"sys_platform\s*==\s*['\"](win32|darwin)['\"]")
+
+
+def pyproject_runtime_deps(include_other_os: bool = False) -> list[str]:
     """Hard runtime deps from pyproject.
 
-    ``include_win32=False`` (the default) drops the win32-gated ones, because
-    the Linux package managers must not declare them.  The universal report
-    passes True so wmi / tzdata / libusb-package stop being invisible: they are
-    real dependencies of a real target, and nothing checked them before.
+    ``include_other_os=False`` (the default) drops the ones gated to another
+    OS -- Windows (wmi, soundcard ...) and macOS (catap) -- because the Linux
+    package managers must not declare them.  The universal report passes True
+    so they stop being invisible: they are real dependencies of a real
+    target, and nothing checked them before.  This dropped only win32 until
+    2026-10-12, when the first darwin-gated dependency read as a Linux one.
     """
+    # Here, not at the top: tomllib is 3.11+, and importing this module (its
+    # offline tests do) must work on the 3.10 the package still supports.
+    # The tool itself runs on 3.12, the dev gate.
+    if sys.version_info < (3, 11):
+        raise RuntimeError("reading pyproject needs Python 3.11+ (tomllib)")
+    import tomllib
     data = tomllib.loads(_PYPROJECT.read_text())
     out: list[str] = []
     for spec in data["project"]["dependencies"]:
-        if not include_win32 and "sys_platform == 'win32'" in spec:
+        if not include_other_os and _OTHER_OS.search(spec):
             continue
         out.append(re.split(r"[><=;\[]", spec)[0].strip())
     return out
@@ -193,7 +249,10 @@ def deb_declared_depends() -> set[str]:
     for line in re.findall(r"^\s*Depends: (.+)$", text, re.M):
         if "pyside6" not in line:
             continue                     # the legacy deb — vendors instead
-        return {re.split(r"\s*\(", tok.strip())[0] for tok in line.split(",")}
+        # ``a | b (<< 0.1)`` is ONE requirement with alternatives; each
+        # alternative counts as declared.
+        return {re.split(r"\s*\(", alt.strip())[0]
+                for tok in line.split(",") for alt in tok.split("|")}
     return set()
 
 
@@ -206,16 +265,51 @@ def rpm_declared_requires() -> set[str]:
 # ── remote probes ──────────────────────────────────────────────────────
 
 def _get(url: str) -> str | None:
-    try:
-        with urllib.request.urlopen(url, timeout=_TIMEOUT) as r:
-            return r.read().decode("utf-8", "replace")
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
-        return None
+    """*url*'s body, None for a 404 -- by :func:`_fetch`'s rules.
+
+    It used to return None for EVERY failure, and every channel reads None as
+    "no such package": on 2026-12-03 packages.debian.org answered "503 Backend
+    fetch failed" to some requests, and the run reported five working Debian
+    hints as STALE -- p7zip and lm-sensors among them.  A failure that is not a
+    404 is now retried, then raised as ``Unreachable``, which each row reports
+    as UNVERIFIED.
+    """
+    return _fetch(url)
+
+
+class Unreachable(Exception):
+    """A package index did not answer -- which says NOTHING about the package."""
+
+
+def _fetch(url: str, attempts: int = 3,
+           absent: tuple[int, ...] = (404,)) -> str | None:
+    """*url*'s body; None ONLY when the index says "not found" (*absent*).
+
+    ``_get`` returns None for every failure, and the package probes read that
+    as "absent": one dropped request to Fedora's mdapi on 2026-10-09 became a
+    STALE row for a package Fedora ships -- and a STALE row blocks a release.
+    A failure that is not a 404 is retried, then raised as ``Unreachable``.
+    """
+    reason = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=_TIMEOUT) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            e.close()       # an error is a response too; 3.14 warns when one is left open
+            if e.code in absent:
+                return None
+            reason = f"HTTP {e.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            reason = f"{type(e).__name__}: {e}"
+        if attempt < attempts:
+            time.sleep(2 * attempt)
+    raise Unreachable(f"{url} did not answer ({reason})")
 
 
 def in_arch(pkg: str) -> str | None:
     """Repo name if Arch ships *pkg* officially, else None."""
-    body = _get(f"https://archlinux.org/packages/search/json/?name={pkg}")
+    body = _fetch(f"https://archlinux.org/packages/search/json/?name={pkg}")
     if not body:
         return None
     try:
@@ -226,7 +320,9 @@ def in_arch(pkg: str) -> str | None:
 
 
 def in_fedora(pkg: str) -> str | None:
-    body = _get(f"https://mdapi.fedoraproject.org/{_FEDORA_RELEASE}/pkg/{pkg}")
+    # mdapi answers "400 Bad Request" for a package it does not have.
+    body = _fetch(f"https://mdapi.fedoraproject.org/{_FEDORA_RELEASE}/pkg/{pkg}",
+                  absent=(400, 404))
     if not body:
         return None
     try:
@@ -245,7 +341,7 @@ def in_ubuntu(pkg: str) -> str | None:
     stay green over #221 -- a bug the reporter found by hand. One wrong archive
     is the whole failure.
     """
-    body = _get(
+    body = _fetch(
         "https://api.launchpad.net/1.0/ubuntu/+archive/primary"
         "?ws.op=getPublishedBinaries&exact_match=true&status=Published"
         f"&binary_name={pkg}"
@@ -270,7 +366,7 @@ def in_debian(pkg: str) -> str | None:
     checker was blind to precisely the component our NVIDIA advice lives in,
     so it blessed whatever was written there.  Match the prefix.
     """
-    body = _get(
+    body = _fetch(
         f"https://api.ftp-master.debian.org/madison?package={pkg}&f=json"
     )
     if not body:
@@ -316,9 +412,17 @@ def in_debian(pkg: str) -> str | None:
 _HINT_BINARIES: dict[str, tuple[str, ...]] = {
     "ffmpeg": ("ffmpeg", "ffprobe"),
     "7z": ("7z",),
+    "sensors-detect": ("sensors-detect",),
     "python": (),
     "pynvml": (),
 }
+
+#: hint keys that deliver a LIBRARY or a Python module, not a program: nothing
+#: lands on PATH, so what is verified is that every package the hint names
+#: EXISTS in that distro's index -- the mistake #207 was (a name advised on a
+#: distro that has no such package).  Added 2026-12-03 with the doctor's
+#: dependency lines, which had been reported as GAP since 630af3a6.
+_HINT_PACKAGES: frozenset[str] = frozenset({"dbus-gi", "hidapi", "libusb"})
 
 
 def hint_keys_in_source() -> set[str]:
@@ -342,10 +446,29 @@ def package_from_hint(hint: str) -> str | None:
     generic fallback naming no command, and ``pip install`` -- a Python package,
     which no distro repo can be asked about.
     """
-    if not hint or hint.startswith(("Install ", "pip install")):
-        return None
-    pkg = hint.split()[-1]
-    return pkg.rsplit("nixpkgs.", 1)[-1]        # nix-env -iA nixpkgs.<pkg>
+    packages = packages_from_hint(hint)
+    return packages[-1] if packages else None
+
+
+#: The word after which a rendered hint lists its packages, per manager.
+_INSTALL_VERBS = frozenset({"install", "add", "-S", "-iA", "xbps-install"})
+
+
+def packages_from_hint(hint: str) -> list[str]:
+    """Every package a rendered hint names, in order -- [] when it names none.
+
+    The words after the install verb, up to a ``&&`` (rpm-ostree's line ends
+    "&& systemctl reboot"): a hint can name two packages ("sudo apt install
+    python3-dbus python3-gi"), and reading only the last word checked one.
+    """
+    if not hint or hint.startswith(("Install ", "install ", "pip install")):
+        return []
+    words = hint.split("&&", 1)[0].split()
+    verbs = [i for i, word in enumerate(words) if word in _INSTALL_VERBS]
+    if not verbs:
+        return []
+    return [w.rsplit("nixpkgs.", 1)[-1]           # nix-env -iA nixpkgs.<pkg>
+            for w in words[verbs[-1] + 1:]]
 
 
 # ── per-channel file lists: what does this package actually install? ────
@@ -357,7 +480,7 @@ def package_from_hint(hint: str) -> str | None:
 # ── the channels ──────────────────────────────────────────────────────────
 #
 # Five parallel free functions dispatched through a ``dict[str, tuple[str,
-# object]]`` and invoked as ``probe(pkg)  # type: ignore[operator]``.  The
+# object]]`` and invoked as ``probe(pkg)`` behind a ``# type: ignore[operator]``.  The
 # ignore was the tell: a callable stored as ``object`` is a table that has
 # stopped describing itself.  Adding the EL, SUSE, Alpine, Void, Nix and BSD
 # channels would have made it thirteen of them.
@@ -526,7 +649,10 @@ class DebianChannel(Channel):
         for dep in dict.fromkeys(re.findall(r'href="/trixie/amd64/([\w.+-]+)"', page)):
             if dep != pkg:
                 out += self.binaries(dep, _depth + 1) or []
-        return out or None
+        # No program, but a package -- a library, say -- is [], not None: the
+        # filelist URL answers a page for any name, a missing one included
+        # (measured 2026-12-03), so madison says whether it exists.
+        return out if out or in_debian(pkg) is not None else None
 
     def provenance(self, pkg: str) -> str | None:
         """main / contrib / non-free — madison appends the component.
@@ -584,7 +710,9 @@ class RpmRepoChannel(Channel):
                 capture_output=True, text=True, timeout=240, check=False).stdout
         except (OSError, subprocess.SubprocessError):
             return []
-        return [ln.strip() for ln in out.splitlines() if "/bin/" in ln]
+        # /sbin too: EL and openSUSE install sensors-detect in /usr/sbin.
+        return [ln.strip() for ln in out.splitlines()
+                if "/bin/" in ln or "/sbin/" in ln]
 
     def binaries(self, pkg: str) -> list[str] | None:
         """Binaries *pkg* ships, from the first repo that carries it."""
@@ -596,7 +724,10 @@ class RpmRepoChannel(Channel):
             for name in names:
                 out += [f.rsplit("/", 1)[-1]
                         for f in self._files(repo, url, name)]
-            return sorted(set(out)) or None
+            # A provider was found, so the package exists: [] when it ships no
+            # program (a library), never None -- the contract above.  `or None`
+            # read openSUSE's libusb-1_0-0 as absent (2026-12-03).
+            return sorted(set(out))
         return None
 
     def provenance(self, pkg: str) -> str | None:
@@ -937,6 +1068,11 @@ class VoidChannel(Channel):
                 for c in (record.get("provides") or []) if c.startswith("cmd:")]
         if cmds:
             return sorted(set(cmds))
+        # The index's cmd: list is not complete: lm_sensors lists none and
+        # ships /usr/bin/sensors-detect (measured 2026-10-14).  Read the
+        # package's own file list before calling it a dummy.
+        if shipped := self._package_binaries(found[0], record):
+            return shipped
         # Transitional dummy: follow what it depends on, bounded.
         if _depth < 2:
             for dep in (record.get("run_depends") or []):
@@ -944,6 +1080,26 @@ class VoidChannel(Channel):
                 if found:
                     return found
         return []
+
+    def _package_binaries(self, repo: str, record: dict) -> list[str]:
+        """The executables the package itself installs: its archive's file
+        list, read in memory and never extracted."""
+        base = self.REPOS[repo].rsplit("/", 1)[0]
+        url = (f"{base}/{record.get('pkgver')}."
+               f"{record.get('architecture', 'x86_64')}.xbps")
+        try:
+            with urllib.request.urlopen(url, timeout=180) as r:
+                blob = r.read()
+            raw = subprocess.run(["zstd", "-d", "-c"], input=blob,
+                                 capture_output=True, timeout=180,
+                                 check=False).stdout
+            with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+                names = tar.getnames()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
+                OSError, subprocess.SubprocessError, tarfile.TarError):
+            return []
+        return sorted({n.rsplit("/", 1)[-1] for n in names
+                       if "/bin/" in n or "/sbin/" in n})
 
     def provenance(self, pkg: str) -> str | None:
         """current / nonfree / multilib — which index answered."""
@@ -965,7 +1121,9 @@ class HomebrewChannel(Channel):
         if not body:
             return None
         try:
-            return list(json.loads(body).get("executables") or []) or None
+            # [] for a formula with no executable (a library): it exists.  A
+            # missing formula is a 404, which _get already answered as None.
+            return list(json.loads(body).get("executables") or [])
         except json.JSONDecodeError:
             return None
 
@@ -1104,6 +1262,15 @@ class WingetChannel(Channel):
         for suffix in ("installer", "locale.en-US", ""):
             name = f"{package_id}.{suffix}.yaml" if suffix else f"{package_id}.yaml"
             text += _get(f"{base}/{newest}/{name}") or ""
+        # winget-pkgs manifests are CRLF.  Normalise ONCE here rather than
+        # teaching every pattern below to tolerate it: the PortableCommandAlias
+        # regex happens to survive \r because \S+ stops at it, the Commands
+        # regex did not -- it anchors on a bare \n -- so every package that
+        # declares Commands (the MSI/EXE installers, i.e. most of them) parsed
+        # as "no binaries", which this tool reports as "no such package".
+        # 7zip.7zip read STALE on that basis while its manifest plainly says
+        # "Commands:\r\n- 7z".  A false STALE blocks a release by our own rule.
+        text = text.replace("\r\n", "\n")
         cmds = re.findall(r"^\s*PortableCommandAlias:\s*(\S+)", text, re.M)
         block = re.search(r"^Commands:\n((?:\s*-\s*\S+\n)+)", text, re.M)
         if block:
@@ -1198,6 +1365,18 @@ _CHANNEL_CASES: list[
      "transitional dummy depending on ffmpeg6 — both Void hints work"),
     ("void", "p7zip-unrar", ("7z",), (), "nonfree",
      "positive control — proves the nonfree index loaded, not just current"),
+    # winget had ZERO cases here, and that is how a false STALE shipped: the
+    # gate re-proved every channel EXCEPT the one whose verdict was wrong.
+    # These two are chosen to separate the two manifest shapes, because only
+    # one of them was broken.
+    ("winget", "7zip.7zip", ("7z",), (), "",
+     "declares Commands: — the shape that parsed as absent while the manifest "
+     "plainly listed 7z, because winget-pkgs is CRLF and the pattern anchored "
+     "on a bare newline.  A false STALE blocks a release by our own rule"),
+    ("winget", "Gyan.FFmpeg", ("ffmpeg", "ffprobe"), (), "",
+     "declares PortableCommandAlias: — the shape that always worked, because "
+     "\\S+ happens to stop at the \\r.  Keeps the two shapes separable, so a "
+     "regression in one cannot hide behind the other"),
 ]
 
 
@@ -1216,9 +1395,14 @@ def gate() -> int:
             failures.append(f"{label}: no channel registered")
             print(f"  [FAIL] {label:9} {pkg:8} no such channel")
             continue
-        got = channel.binaries(pkg)
+        try:
+            got = channel.binaries(pkg)
+            where = channel.provenance(pkg)
+        except Unreachable as e:
+            failures.append(f"{label}/{pkg}: did not answer ({e})")
+            print(f"  [FAIL] {label:9} {pkg:16} -> no answer — {e}")
+            continue
         shipped = set(got or ())
-        where = channel.provenance(pkg)
         ok = (all(b in shipped for b in must)
               and not any(b in shipped for b in must_not)
               and (not prov or where == prov))
@@ -1253,7 +1437,7 @@ _NO_CHANNEL_REASON: dict[str, str] = {
 }
 
 
-def _os_instances() -> list[tuple[str, object]]:
+def _os_instances() -> list[tuple[str, Platform]]:
     """(label, OS) for every hint-rendering target, built not just detected.
 
     The Linux families are injected rather than probed: this tool must be able
@@ -1271,7 +1455,7 @@ def _os_instances() -> list[tuple[str, object]]:
     labels = {"dnf": "DnfLinux", "apt": "AptLinux", "pacman": "PacmanLinux",
               "zypper": "ZypperLinux", "xbps-install": "XbpsLinux",
               "apk": "ApkLinux", "nix-env": "NixLinux"}
-    out: list[tuple[str, object]] = [
+    out: list[tuple[str, Platform]] = [
         (labels[f.manager], LinuxOS(f)) for f in _FAMILIES
     ]
     out.append(("GenericLinux", LinuxOS(_GENERIC_FAMILY)))
@@ -1299,11 +1483,12 @@ def check_install_hints() -> list[Finding]:
     """Does every hint we print actually deliver the binary the app probes for?"""
     findings: list[Finding] = []
 
-    for key in sorted(hint_keys_in_source() - set(_HINT_BINARIES)):
+    for key in sorted(hint_keys_in_source() - set(_HINT_BINARIES) - _HINT_PACKAGES):
         findings.append(Finding(
             "GAP", key,
-            f"software_install_hint({key!r}) is called in src but is not in "
-            f"_HINT_BINARIES — nothing verifies what that hint delivers"))
+            f"software_install_hint({key!r}) is called in src but is in neither "
+            f"_HINT_BINARIES nor _HINT_PACKAGES — nothing verifies what that "
+            f"hint delivers"))
 
     print(f"{'os':16} {'tool':8} {'hint':44} {'delivers':22}")
     print("-" * 94)
@@ -1326,7 +1511,13 @@ def check_install_hints() -> list[Finding]:
                     f"{'/'.join(needed)}"))
                 continue
             label = channel.LABEL
-            shipped = channel.binaries(pkg)
+            try:
+                shipped = channel.binaries(pkg)
+            except Unreachable as e:
+                print(f"  {name:14} {tool:8} {hint[:42]:44} {'(no answer)':22}")
+                findings.append(Finding("UNVERIFIED", f"{name}/{tool}",
+                                        f"not checked this run — {e}; rerun"))
+                continue
             if shipped is None:
                 print(f"  {name:14} {tool:8} {hint[:42]:44} {'— absent':22}")
                 findings.append(Finding(
@@ -1369,7 +1560,7 @@ def check_install_hints() -> list[Finding]:
             # how the row printed "ffmpeg(MISSING)" for a hint that satisfied
             # the check.  Name the alias that satisfied it, so a NetBSD row
             # reads ffmpeg7 rather than a bare ffmpeg the box does not have.
-            def _shown(binary: str) -> str:
+            def _shown(binary: str, shipped: list[str] = shipped) -> str:
                 for alias in _aliases_of(binary):
                     if alias in shipped:
                         return alias if alias == binary else f"{alias}={binary}"
@@ -1383,6 +1574,47 @@ def check_install_hints() -> list[Finding]:
                     f"{label}: {hint!r} installs {pkg!r}, which does NOT ship "
                     f"{'/'.join(missing)} — the check that printed this hint "
                     f"will still fail after the user runs it"))
+    findings += check_package_hints()
+    return findings
+
+
+def check_package_hints() -> list[Finding]:
+    """Does every package a library hint names exist on the distro it is printed for?
+
+    ``binaries`` answering None is "no such package" -- never "ships no
+    program", which is an empty list -- so it is the existence test, asked of
+    the same channel that verifies the program hints.
+    """
+    findings: list[Finding] = []
+    for name, os_obj in _os_instances():
+        channel = _VERIFIABLE_CHANNELS.get(name)
+        for tool in sorted(_HINT_PACKAGES):
+            hint = os_obj.software_install_hint(tool)
+            packages = packages_from_hint(hint)
+            if not packages:
+                print(f"  {name:14} {tool:8} {hint[:42]:44} {'(no package)':22}")
+                continue
+            if channel is None:
+                print(f"  {name:14} {tool:8} {hint[:42]:44} {'UNVERIFIED':22}")
+                findings.append(Finding(
+                    "GAP", f"{name}/{tool}",
+                    f"{_NO_CHANNEL_REASON.get(name, 'no channel')} — {hint!r} "
+                    f"is unverified; confirm by hand that {', '.join(packages)} exist"))
+                continue
+            try:
+                absent = [pkg for pkg in packages if channel.binaries(pkg) is None]
+            except Unreachable as e:
+                print(f"  {name:14} {tool:8} {hint[:42]:44} {'(no answer)':22}")
+                findings.append(Finding("UNVERIFIED", f"{name}/{tool}",
+                                        f"not checked this run — {e}; rerun"))
+                continue
+            print(f"  {name:14} {tool:8} {hint[:42]:44} "
+                  f"{'exists' if not absent else 'ABSENT ' + ','.join(absent):22}")
+            if absent:
+                findings.append(Finding(
+                    "STALE", f"{name}/{tool}",
+                    f"{channel.LABEL} has no package {', '.join(absent)} — we "
+                    f"print {hint!r}"))
     return findings
 
 
@@ -1452,12 +1684,19 @@ def check() -> list[Finding]:
             print(f"  {dep:16} {'(unmapped)':22}")
             continue
         a_name, f_name, d_name = names
-        a, f = in_arch(a_name), in_fedora(f_name)
-        # The deb targets Ubuntu 24.04+ AND Debian 13+ — two archives with
-        # different package sets.  Available in EITHER means the deb can and
-        # must declare it.  Checking Debian alone read python3-pynvml as
-        # 'absent', skipped the assertion, and stayed green over #221.
-        d_ubuntu, d_debian = in_ubuntu(d_name), in_debian(d_name)
+        try:
+            a, f = in_arch(a_name), in_fedora(f_name)
+            # The deb targets Ubuntu 24.04+ AND Debian 13+ — two archives
+            # with different package sets.  Available in EITHER means the deb
+            # can and must declare it.  Checking Debian alone read
+            # python3-pynvml as 'absent', skipped the assertion, and stayed
+            # green over #221.
+            d_ubuntu, d_debian = in_ubuntu(d_name), in_debian(d_name)
+        except Unreachable as e:
+            findings.append(Finding(
+                "UNVERIFIED", dep, f"not checked this run — {e}; rerun"))
+            print(f"  {dep:16} {'(an index did not answer)':22}")
+            continue
         d = d_ubuntu or d_debian
         d_src = "ubuntu" if d_ubuntu and not d_debian else ("debian" if d_debian else "")
         d_cell = f"{d} [{d_src}]" if d and d_src else (d or "— absent")
@@ -1480,7 +1719,9 @@ def check() -> list[Finding]:
                 f"ARCH_UNAVAILABLE and add `depend = {a_name}`"))
 
         # 3. A hard dep Arch ships but we never declare.
-        if a and a_name not in declared and a_name not in ARCH_UNAVAILABLE:
+        optional = dep in DELIBERATELY_OPTIONAL      # on record, with why
+        if (a and a_name not in declared and a_name not in ARCH_UNAVAILABLE
+                and not optional):
             findings.append(Finding(
                 "GAP", dep,
                 f"Arch ships {a_name} in [{a}] but release.yml does not "
@@ -1499,13 +1740,14 @@ def check() -> list[Finding]:
         #    --no-install-recommends) and a reporter found it by hand (#221),
         #    the day after the identical Arch `optdepend` bug (#207). One distro
         #    checked is not the class checked.
-        if d and d_name not in deb_declared:
+        if d and d_name not in deb_declared and not optional:
             findings.append(Finding(
                 "GAP", dep,
                 f"Debian/Ubuntu ships {d_name} ({d}) but the deb does not "
                 f"`Depends:` it — apt may skip it and the feature goes silently "
                 f"missing"))
-        if f and f_name not in rpm_declared and dep not in _RPM_VENDORED_OK:
+        if (f and f_name not in rpm_declared and dep not in _RPM_VENDORED_OK
+                and not optional):
             findings.append(Finding(
                 "GAP", dep,
                 f"Fedora ships {f_name} ({f}) but the RPM does not `Requires:` "
@@ -1547,24 +1789,46 @@ def check_pip_resolved_targets() -> list[Finding]:
     return findings
 
 
-def report_matrix() -> None:
-    """Every hard dep x every target that can drift."""
-    deps = pyproject_runtime_deps(include_win32=True)
+def matrix_rows() -> list[tuple[str, str, str, str]]:
+    """Every mapped hard dep x every hand-declared target -- offline.
+
+    Each cell is ``yes`` (declared), ``vendor`` (bundled or unavailable, on
+    record), ``optional`` (not declared on purpose -- ``DELIBERATELY_OPTIONAL``
+    says why) or ``NO``.  A ``NO`` is a package that installs without a
+    dependency the app needs: ``python-multipart`` sat at NO for the rpm and
+    deb while nothing ran this, and ``trcc api`` could not start on a fresh
+    Fedora (2026-09-29).  ``tests/test_packaging_entrypoints.py`` fails on any.
+    """
     arch, deb, rpm = arch_declared_depends(), deb_declared_depends(), rpm_declared_requires()
-    print(f"{'dependency':18} {'arch':10} {'deb':10} {'rpm':10}  (hand-declared targets)")
-    print("-" * 62)
-    for dep in deps:
-        names = _PKG_NAMES.get(dep)
-        if names is None:
-            print(f"  {dep:16} {'(win32/unmapped — pip-resolved targets only)'}")
+
+    def cell(declared: bool, vendored: bool, dep: str) -> str:
+        if declared:
+            return "yes"
+        if vendored:
+            return "vendor"
+        return "optional" if dep in DELIBERATELY_OPTIONAL else "NO"
+
+    rows = []
+    for dep in pyproject_runtime_deps(include_other_os=True):
+        if (names := _PKG_NAMES.get(dep)) is None:
             continue
         a, f, d = names
-        cells = (
-            "yes" if a in arch else ("vendor" if a in ARCH_UNAVAILABLE else "NO"),
-            "yes" if d in deb else "NO",
-            "yes" if f in rpm else ("vendor" if dep in FEDORA_VENDORED else "NO"),
-        )
-        print(f"  {dep:16} {cells[0]:10} {cells[1]:10} {cells[2]:10}")
+        rows.append((dep, cell(a in arch, a in ARCH_UNAVAILABLE, dep),
+                     cell(d in deb, dep in DEB_VENDORED, dep),
+                     cell(f in rpm, dep in FEDORA_VENDORED, dep)))
+    return rows
+
+
+def report_matrix() -> None:
+    """Every hard dep x every target that can drift."""
+    rows = {row[0]: row[1:] for row in matrix_rows()}
+    print(f"{'dependency':18} {'arch':10} {'deb':10} {'rpm':10}  (hand-declared targets)")
+    print("-" * 62)
+    for dep in pyproject_runtime_deps(include_other_os=True):
+        if dep not in rows:
+            print(f"  {dep:16} {'(other OS/unmapped — pip-resolved targets only)'}")
+            continue
+        print(f"  {dep:16} " + " ".join(f"{c:10}" for c in rows[dep]))
     print()
     print("pip-resolved targets (deps come from the wheel — cannot drift):")
     for name in pip_resolved_targets():
@@ -1580,14 +1844,21 @@ def main() -> int:
     findings = check() + check_pip_resolved_targets()
     print()
     print("Install hints — does the command we print deliver the binary?\n")
-    findings += check_install_hints()
+    try:
+        findings += check_install_hints()
+    except Unreachable as e:
+        findings.append(Finding("UNVERIFIED", "install hints",
+                                f"not checked this run — {e}; rerun"))
     print()
     if not findings:
         print("All packaging claims still hold.")
         return 0
     for f in findings:
         print(f"  [{f.severity}] {f.dep}: {f.message}")
-    print(f"\n{len(findings)} claim(s) need attention.")
+    unverified = sum(f.severity == "UNVERIFIED" for f in findings)
+    print(f"\n{len(findings)} claim(s) need attention"
+          + (f" — {unverified} only because an index did not answer: rerun "
+             "before reading them as findings" if unverified else "") + ".")
     return 1
 
 

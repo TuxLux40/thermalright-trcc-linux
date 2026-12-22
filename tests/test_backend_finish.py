@@ -4,6 +4,8 @@ loop service + Command.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from trcc.adapters.repo.github_releases import GitHubReleases
@@ -56,8 +58,11 @@ class _FakeHttp(HttpFetcher):
         self.responses = responses
         self.calls: list[str] = []
 
-    def fetch(self, url: str, timeout_s: float = 30.0) -> bytes:
-        del timeout_s
+    def fetch(
+        self, url: str, timeout_s: float = 30.0, max_bytes: int | None = None,
+        allow: Callable[[str], bool] | None = None,
+    ) -> bytes:
+        del timeout_s, max_bytes
         self.calls.append(url)
         if url in self.responses:
             return self.responses[url]
@@ -150,20 +155,26 @@ def _trcc_app(fake_platform):
     return App(fake_platform)
 
 
-def test_check_for_update_with_canned_http(_trcc_app) -> None:
-    """Replace App.http via the public github_releases attribute."""
-    from trcc.adapters.repo.github_releases import GitHubReleases
+def _app_answering(fake_platform, responses: dict[str, bytes]):
+    """An App whose one fetcher -- the platform's -- serves *responses*."""
+    from trcc.app import App
+    fake_platform.http = _FakeHttp(responses)
+    return App(fake_platform)
+
+
+def test_check_for_update_with_canned_http(fake_platform) -> None:
+    """The release check asks the platform's fetcher, like every App download."""
     from trcc.core.commands import CheckForUpdate
 
     payload = b'{"tag_name": "v99.0.0", "html_url": "https://x"}'
-    _trcc_app.github_releases = GitHubReleases(http=_FakeHttp({_LATEST_URL: payload}))
-    result = _trcc_app.dispatch(CheckForUpdate())
+    app = _app_answering(fake_platform, {_LATEST_URL: payload})
+    result = app.dispatch(CheckForUpdate())
     assert result.ok is True
     assert result.update_available is True
     assert result.latest_version == "99.0.0"
 
 
-def test_check_for_update_reports_the_running_version(_trcc_app) -> None:
+def test_check_for_update_reports_the_running_version(fake_platform) -> None:
     """local_version must be the real version, never the "0.0.0" fallback.
 
     Regression: `from trcc import __version__` yields the version STRING
@@ -171,18 +182,18 @@ def test_check_for_update_reports_the_running_version(_trcc_app) -> None:
     `getattr(mod, "__version__", "0.0.0")` always fell through to "0.0.0".
     """
     import trcc
-    from trcc.adapters.repo.github_releases import GitHubReleases
     from trcc.core.commands import CheckForUpdate
 
-    _trcc_app.github_releases = GitHubReleases(
-        http=_FakeHttp({_LATEST_URL: b'{"tag_name": "v99.0.0", "html_url": "https://x"}'})
+    app = _app_answering(
+        fake_platform,
+        {_LATEST_URL: b'{"tag_name": "v99.0.0", "html_url": "https://x"}'},
     )
-    result = _trcc_app.dispatch(CheckForUpdate())
+    result = app.dispatch(CheckForUpdate())
     assert result.local_version == trcc.__version__
     assert result.local_version != "0.0.0"
 
 
-def test_check_for_update_on_newest_release_offers_nothing(_trcc_app) -> None:
+def test_check_for_update_on_newest_release_offers_nothing(fake_platform) -> None:
     """Being ON the latest release must NOT offer an update.
 
     The canned-http test above pins the remote at v99.0.0, which reports
@@ -190,25 +201,23 @@ def test_check_for_update_on_newest_release_offers_nothing(_trcc_app) -> None:
     while every user on the newest build was told to upgrade forever.
     """
     import trcc
-    from trcc.adapters.repo.github_releases import GitHubReleases
     from trcc.core.commands import CheckForUpdate
 
     payload = (
         f'{{"tag_name": "v{trcc.__version__}", "html_url": "https://x"}}'
     ).encode()
-    _trcc_app.github_releases = GitHubReleases(http=_FakeHttp({_LATEST_URL: payload}))
-    result = _trcc_app.dispatch(CheckForUpdate())
+    app = _app_answering(fake_platform, {_LATEST_URL: payload})
+    result = app.dispatch(CheckForUpdate())
     assert result.ok is True
     assert result.update_available is False
     assert result.local_version == trcc.__version__
 
 
-def test_check_for_update_network_failure(_trcc_app) -> None:
-    from trcc.adapters.repo.github_releases import GitHubReleases
+def test_check_for_update_network_failure(fake_platform) -> None:
     from trcc.core.commands import CheckForUpdate
 
-    _trcc_app.github_releases = GitHubReleases(http=_FakeHttp({}))
-    result = _trcc_app.dispatch(CheckForUpdate())
+    app = _app_answering(fake_platform, {})
+    result = app.dispatch(CheckForUpdate())
     assert result.ok is False
     assert "failed" in result.message.lower()
 
@@ -216,14 +225,11 @@ def test_check_for_update_network_failure(_trcc_app) -> None:
 def test_run_upgrade_dry_run_returns_command(_trcc_app) -> None:
     from trcc.core.commands import RunUpgrade
 
-    result = _trcc_app.dispatch(RunUpgrade(dry_run=True))
-    # On a system with a detected pm, command is populated; otherwise
-    # we get a structured no-pm error.  Either is a valid pass.
-    if result.ok:
-        assert result.command
-        assert result.command[0] == "sudo"
-    else:
-        assert "package manager" in result.message.lower()
+    result = _trcc_app.dispatch(RunUpgrade())
+    # Nothing to run, ever: the answer is the command for the user.
+    assert result.ok
+    assert result.command == []
+    assert result.message.startswith("To upgrade TRCC")
 
 
 def test_set_slideshow_persists_state(_trcc_app) -> None:
@@ -265,8 +271,11 @@ def test_keepalive_loop_without_cached_frame(_trcc_app) -> None:
     from trcc.core.commands import KeepAliveLoop
 
     r = _trcc_app.dispatch(KeepAliveLoop(key="0402:3922", count=1))
-    assert r.ok is False
-    assert "no cached frame" in r.message.lower()
+    # Nothing cached now means "show the saved display first"; with no theme
+    # installed at all, that restore's reason is the honest answer (#267).
+    assert (r.ok, r.message) == (
+        False, "No theme available for this device — install themes or load "
+               "a theme first")
 
 
 def test_keepalive_loop_negative_count_rejected(_trcc_app) -> None:

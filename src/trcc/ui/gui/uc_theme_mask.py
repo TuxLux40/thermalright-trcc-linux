@@ -17,15 +17,15 @@ from PySide6.QtWidgets import QMenu
 
 from ...core.commands import ListMasks
 from ...core.models import MaskItem
-from .base import BaseThumbnail, DownloadableThemeBrowser
+from .base import DownloadableThemeBrowser, GuiThumbnail
 
 if TYPE_CHECKING:
-    from ...app import App
+    from ...core.ports import CommandBus
 
 log = logging.getLogger(__name__)
 
 
-class MaskThumbnail(BaseThumbnail):
+class MaskThumbnail(GuiThumbnail):
     """Mask thumbnail with non-local (dashed border) state."""
 
     def __init__(self, mask_info: MaskItem, parent=None):
@@ -49,7 +49,7 @@ class UCThemeMask(DownloadableThemeBrowser):
 
     mask_selected = Signal(object)
 
-    def __init__(self, parent=None, app: App | None = None):
+    def __init__(self, parent=None, app: CommandBus | None = None):
         self.mask_directory = None
         self._resolution = ""
         self._device_key = ""
@@ -146,10 +146,14 @@ class UCThemeMask(DownloadableThemeBrowser):
         ``ListMasks`` resolves the per-SKU cloud library from this key, so a
         cooler with its own artwork sees its own masks.  Without it the panel
         could only name a resolution, and two coolers sharing a panel size would
-        show each other's libraries.
+        show each other's libraries.  A new key re-lists them: two panels of
+        one size share the folder, so nothing else would.
         """
-        log.debug("set_device_key: %s", key)
+        log.debug("set_device_key: %s -> %s", self._device_key, key)
+        changed = key != self._device_key
         self._device_key = key
+        if changed and self.mask_directory is not None:
+            self.refresh_masks()
 
     def set_resolution(self, resolution: str):
         """Set resolution for cloud downloads."""
@@ -220,6 +224,3 @@ class UCThemeMask(DownloadableThemeBrowser):
         self.mask_selected.emit(item_info)
         self.theme_selected.emit(item_info)
         self.invoke_delegate(self.CMD_MASK_SELECTED, item_info)
-
-    def get_selected_mask(self):
-        return self.selected_item

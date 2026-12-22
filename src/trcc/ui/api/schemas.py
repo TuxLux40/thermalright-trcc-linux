@@ -5,17 +5,24 @@ not domain concerns.  Core ports stay framework-blind.
 """
 from __future__ import annotations
 
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel
 
 from ...core.models import (
+    CUTTER_DEFAULT_FPS,
+    DEFAULT_REFRESH_INTERVAL_S,
     MAX_REFRESH_INTERVAL_S,
     MIN_REFRESH_INTERVAL_S,
+    MODULE_KEY,
+    MODULE_REF,
     OVERLAY_DEFAULT_CLOCK_SOURCE,
     OVERLAY_DEFAULT_COLOR,
     OVERLAY_DEFAULT_FORMAT,
     OVERLAY_DEFAULT_SIZE,
+    FitMode,
+    InsetCorner,
+    InsetSize,
 )
 from ...core.results import ConnectionIssuesResult, ConnectResult
 
@@ -103,15 +110,16 @@ class ThemeResponse(ResultBase):
 # ── Control-center settings ──────────────────────────────────────────
 
 
-class ImportConfigResponse(ResultBase):
-    """Deliberately narrower than ``ImportConfigResult``: ``input_path`` is a
-    server-side absolute path and is not disclosed over HTTP."""
-    key: str = ""
-
-
 # =========================================================================
 # Request bodies
 # =========================================================================
+
+
+class DispatchRequest(BaseModel):
+    """Any Command by name, as the App's socket takes it."""
+    command: str = Field(..., min_length=1, max_length=80,
+                         pattern=r"^[A-Z][A-Za-z0-9]*$")
+    kwargs: dict[str, Any] = Field(default_factory=dict)
 
 
 class OrientationRequest(BaseModel):
@@ -198,11 +206,6 @@ class LedSelectZoneRequest(BaseModel):
     zone: int = Field(..., ge=0)
 
 
-class LedToggleSegmentRequest(BaseModel):
-    index: int = Field(..., ge=0)
-    on: bool
-
-
 # Tier-2 request/response shapes
 class ClockFormatRequest(BaseModel):
     is_24h: bool
@@ -252,15 +255,9 @@ class BackgroundFileRequest(BaseModel):
     path: str
 
 
-class SendImageRequest(BaseModel):
-    """An image to show once, without staging it as a theme."""
-    path: str
-
-
 class RenderDcRequest(BaseModel):
     """Render a .dc standalone — no device, so the size is explicit."""
     dc_path: str
-    output_path: str
     width: int = Field(..., gt=0)
     height: int = Field(..., gt=0)
 
@@ -269,18 +266,11 @@ class ExportOverlayRequest(BaseModel):
     """Copy a theme's overlay config file out."""
     key: str
     theme_name: str
-    output_path: str
 
 
 class ZoneSyncZonesRequest(BaseModel):
     """Which zones take part in the zone-sync carousel."""
     zones: list[bool]
-
-
-class SlideshowDriveRequest(BaseModel):
-    """Start or stop the slideshow DRIVER — distinct from enabling the
-    slideshow, which only persists the setting."""
-    drive: bool = True
 
 
 class BackgroundModeRequest(BaseModel):
@@ -298,10 +288,6 @@ class PauseVideoRequest(BaseModel):
 
 class SeekVideoRequest(BaseModel):
     frame: int = Field(..., ge=0)
-
-
-class LoopVideoRequest(BaseModel):
-    loop: bool
 
 
 class MaskUploadRequest(BaseModel):
@@ -322,6 +308,8 @@ class OverlayElementSchema(BaseModel):
     y: int = 0
     color: str = OVERLAY_DEFAULT_COLOR
     size: int = OVERLAY_DEFAULT_SIZE
+    #: Font family; "" keeps the theme default (OverlayElement.font).
+    font: str = ""
     bold: bool = False
     italic: bool = False
     text: str = ""
@@ -329,14 +317,19 @@ class OverlayElementSchema(BaseModel):
     format: str = OVERLAY_DEFAULT_FORMAT
     show_unit: bool = True
     source: str = OVERLAY_DEFAULT_CLOCK_SOURCE
+    ref: str = Field("", pattern=f"^({MODULE_REF.pattern})?$")
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
 
 
 class OverlayElementAddRequest(BaseModel):
-    type: str = Field(..., pattern="^(text|metric|clock)$")
+    type: str = Field(..., pattern="^(text|metric|clock|module)$")
     x: int = 0
     y: int = 0
     color: str = OVERLAY_DEFAULT_COLOR
     size: int = Field(OVERLAY_DEFAULT_SIZE, ge=1)
+    #: Font family; "" keeps the theme default (OverlayElement.font).
+    font: str = ""
     bold: bool = False
     italic: bool = False
     text: str = ""
@@ -344,6 +337,9 @@ class OverlayElementAddRequest(BaseModel):
     format: str = OVERLAY_DEFAULT_FORMAT
     show_unit: bool = True
     source: str = OVERLAY_DEFAULT_CLOCK_SOURCE
+    ref: str = Field("", pattern=f"^({MODULE_REF.pattern})?$")
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
     element_id: str = ""
 
 
@@ -352,6 +348,8 @@ class OverlayElementUpdateRequest(BaseModel):
     y: int | None = None
     color: str | None = None
     size: int | None = Field(None, ge=1)
+    #: Font family; ``None`` leaves the element's current typeface alone.
+    font: str | None = None
     bold: bool | None = None
     italic: bool | None = None
     text: str | None = None
@@ -359,10 +357,9 @@ class OverlayElementUpdateRequest(BaseModel):
     format: str | None = None
     show_unit: bool | None = None
     source: str | None = None
-
-
-class OverlayFlashRequest(BaseModel):
-    duration_ms: int = Field(1500, ge=100, le=10000)
+    ref: str | None = Field(None, pattern=f"^{MODULE_REF.pattern}$")
+    width: int | None = Field(None, ge=0)
+    height: int | None = Field(None, ge=0)
 
 
 class OverlayConfigRequest(BaseModel):
@@ -396,19 +393,17 @@ class CloudThemeDownloadRequest(BaseModel):
 
 
 class ThemeDcExportRequest(BaseModel):
-    """Server-side path to write the legacy DC file to.
+    """Which device's copy of the theme to export; the DC comes back as bytes.
 
     ``key`` is required — the device's resolution scopes the source
     lookup and the device's user-overlay elements are layered into the
     exported DC.
     """
     key: str = Field(..., min_length=1)
-    output_path: str
 
 
 # Diagnostics
 class DebugReportRequest(BaseModel):
-    output_path: str | None = None
     log_tail_lines: int = Field(1000, ge=0, le=100_000)
 
 
@@ -430,14 +425,15 @@ class SlideshowConfigureRequest(BaseModel):
 class KeepaliveRequest(BaseModel):
     """Keepalive-loop parameters.
 
-    * ``count`` — ``0`` means run until interrupted (legacy parity);
-      ``>=1`` runs that many iterations.
+    * ``count`` — how many iterations, at least 1.  The CLI's ``0`` (run until
+      Ctrl-C) cannot exist here: nothing interrupts an HTTP request, so it
+      held a server worker forever.
     * ``interval_s`` — fast-resend cadence.  Default 0.150 s is below
       the 2-3 s firmware-revert threshold on Bulk/LY devices.
     * ``metric_interval_s`` — how often to re-render the overlay so
       sensor values stay current.  Set to 0 to disable refresh.
     """
-    count: int = Field(0, ge=0)
+    count: int = Field(1, ge=1)
     interval_s: float = Field(0.150, ge=0.05)
     metric_interval_s: float = Field(1.0, ge=0.0)
 
@@ -454,12 +450,38 @@ class FitModeRequest(BaseModel):
     mode: str = Field(..., pattern="^(width|height|stretch)$")
 
 
+class PlaceModuleRequest(BaseModel):
+    """What a module draws on the panel now, in a rectangle of its layout
+    (``PlaceModule``)."""
+    module: str = Field("", pattern=f"^({MODULE_KEY.pattern})?$")
+    x: int = 0
+    y: int = 0
+    width: int = Field(0, ge=0)
+    height: int = Field(0, ge=0)
+
+
+class InsetRequest(BaseModel):
+    """A module's picture in a box over the theme (``SetInset``)."""
+    module: str = Field(..., pattern=f"^{MODULE_KEY.pattern}$")
+    corner: str = Field(InsetCorner.BOTTOM_RIGHT.value,
+                        pattern="^(" + "|".join(c.value for c in InsetCorner) + ")$")
+    size: str = Field(InsetSize.MEDIUM.value,
+                      pattern="^(" + "|".join(z.value for z in InsetSize) + ")$")
+    over_metrics: bool = False
+
+
 class OverlayRequest(BaseModel):
     enabled: bool
 
 
 class SplitModeRequest(BaseModel):
     mode: int = Field(..., ge=0, le=3)
+
+
+class GameModeRequest(BaseModel):
+    """Either half alone, or both; the threshold is the C#'s two digits."""
+    enabled: bool | None = None
+    threshold: int | None = Field(None, ge=0, le=99)
 
 
 class MaskApplyRequest(BaseModel):
@@ -481,27 +503,11 @@ class ThemeSaveRequest(BaseModel):
     """Save the device's active theme under a new name (basename only)."""
     key: str = Field(..., min_length=1)
     name: str = Field(..., min_length=1)
-
-
-class ThemeExportRequest(BaseModel):
-    """Export an existing theme by name to a server-side archive path.
-
-    ``key`` scopes the lookup to the device's resolution dir.
-    """
-    key: str = Field(..., min_length=1)
-    theme_name: str = Field(..., min_length=1)
-    archive_path: str = Field(..., min_length=1)
-
-
-class ThemeImportRequest(BaseModel):
-    """Import a theme from a server-side archive path.
-
-    ``key`` scopes the target to the device's resolution dir.
-    ``name`` defaults to the archive filename stem when blank.
-    """
-    key: str = Field(..., min_length=1)
-    archive_path: str = Field(..., min_length=1)
-    name: str = ""
+    #: Replace an existing theme of that name.  The save stages and swaps, so
+    #: an overwrite that fails leaves the previous theme intact -- which
+    #: delete-then-save, the only workaround a client had before this field,
+    #: does not.
+    overwrite: bool = False
 
 
 class DeleteThemeRequest(BaseModel):
@@ -525,6 +531,11 @@ class CreateThemeResponse(ResultBase):
     key: str = ""
     animated: bool = False
     resolution: str = ""
+    #: The theme it was saved as; "" when it was only shown.  Its path is
+    #: server-side and stays off the wire, as for ``ThemeResponse``.
+    theme_name: str = ""
+    #: The save was refused only because a theme of that name exists (409).
+    target_exists: bool = False
 
 
 class AutostartRequest(BaseModel):
@@ -560,7 +571,7 @@ class AppStatusResponse(ResultBase):
     language: str = ""
     temp_unit: str = "C"
     hdd_enabled: bool = False
-    refresh_interval_s: float = 2.0
+    refresh_interval_s: float = DEFAULT_REFRESH_INTERVAL_S
     active_gpu: str | None = None
     autostart_enabled: bool = False
     lcd_devices: list[AppStatusEntry] = []
@@ -585,18 +596,32 @@ class DaemonStatusResponse(ResultBase):
 
 
 class ScreencastStartRequest(BaseModel):
-    """Body for ``POST /devices/{key}/display/screencast/start``."""
-    x: int = Field(..., ge=0)
-    y: int = Field(..., ge=0)
-    w: int = Field(..., gt=0)
-    h: int = Field(..., gt=0)
+    """Body for ``POST /devices/{key}/display/screencast/start``.
+
+    No region (all 0, the default) casts the device's stored one.
+    """
+    x: int = Field(0, ge=0)
+    y: int = Field(0, ge=0)
+    w: int = Field(0, ge=0)
+    h: int = Field(0, ge=0)
     audio: bool = False
+
+
+class ScreencastRegionRequest(BaseModel):
+    """Body for ``POST /devices/{key}/display/screencast/region``."""
+    x: int = Field(..., ge=0, le=9999)
+    y: int = Field(..., ge=0, le=9999)
+    w: int = Field(..., ge=0, le=9999)
+    h: int = Field(..., ge=0, le=9999)
+    hide_border: bool | None = Field(
+        None, description="Hide the on-screen border; null leaves it as it is.")
 
 
 class MediaPlayerRequest(BaseModel):
     """Body for ``POST /devices/{key}/display/media-player``."""
     uri: str = Field(
-        "", description="A local file path, or a web URL/stream. '' clears.",
+        "", description=("A local file path, or an http/https/rtsp URL played "
+                         "live. '' clears."),
     )
 
 
@@ -606,7 +631,7 @@ class VideoStatusResponse(ResultBase):
     ``playing`` is False when there is no active playback for the
     device; the other fields are zero / empty in that case.  Read-only —
     state-changing routes are :class:`PlayVideo` / :class:`StopVideo` /
-    :class:`PauseVideo` / :class:`SeekVideo` / :class:`LoopVideo`.
+    :class:`PauseVideo` / :class:`SeekVideo`.  A video always loops.
     """
     key: str = ""
     playing: bool = False
@@ -614,7 +639,6 @@ class VideoStatusResponse(ResultBase):
     cursor: int = 0
     frame_count: int = 0
     fps: int = 0
-    loop: bool = False
 
 
 class BootAnimationRequest(BaseModel):
@@ -655,6 +679,14 @@ class ExportVideoRequest(BaseModel):
     #: ``None`` means "to the end of the source", probed server-side.
     end_ms: int | None = Field(None, ge=1)
     rotation: int = Field(0)
+    #: ``None`` is the auto fit -- scale inside the panel, never crop.
+    #: ``width`` / ``height`` pin that axis and crop the overflow (the C#
+    #: buttonTPJCW / buttonTPJCH arms); ``stretch`` fills both.  A ``.zt`` is
+    #: encoded AT canvas size, so this choice is baked in and the device's
+    #: render-time ``fit_mode`` cannot recover it afterwards.
+    fit_mode: FitMode | None = None
+    #: Frames per second: 15 (the Windows app's default) or 24.
+    fps: int = Field(CUTTER_DEFAULT_FPS)
 
 
 # ── Control-center settings ──────────────────────────────────────────
@@ -686,6 +718,19 @@ class TimeFormatRequest(BaseModel):
 class DateFormatRequest(BaseModel):
     fmt: str = Field(..., min_length=1)
     key: str | None = None
+
+
+class ModuleSwitchRequest(BaseModel):
+    """Body for ``POST /system/modules/{key}``."""
+    enabled: bool
+
+
+class ModuleInstallRequest(BaseModel):
+    """Body for ``POST /system/modules/{key}/install``: what the user accepted
+    -- exactly what ``GET /system/modules/available`` lists for it."""
+    capabilities: list[str] = Field(default_factory=list)
+    network_hosts: list[str] = Field(default_factory=list)
+    devices: list[str] = Field(default_factory=list)
 
 
 class DiskDeviceRequest(BaseModel):

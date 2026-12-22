@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from trcc.adapters.render.qt import QtRenderer
@@ -18,6 +19,7 @@ from trcc.app import App
 from trcc.core.commands import ConnectDevice
 from trcc.core.models import Theme
 
+from .conftest import loopback_client
 from .mock_platform import MockPlatform
 
 _SPEC = {"type": "lcd", "vid": "87ad", "pid": "70db",
@@ -32,14 +34,16 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
     from trcc.ui.api.main import build_app
 
     trcc = App(MockPlatform([_SPEC], tmp_path), renderer=QtRenderer())
-    trcc.attach(0x87AD, 0x70DB)
+    trcc.connections.attach(0x87AD, 0x70DB)
     assert trcc.dispatch(ConnectDevice(key=_KEY)).ok
-    with TestClient(build_app(trcc=trcc)) as c:
+    with loopback_client(build_app(trcc=trcc)) as c:
         yield c
 
 
 def _load_theme(client: TestClient, tmp_path: Path) -> None:
-    client.app.state.trcc.active_themes[_KEY] = Theme(   # type: ignore[attr-defined]
+    api = client.app
+    assert isinstance(api, FastAPI)
+    api.state.trcc.active_themes[_KEY] = Theme(
         path=tmp_path / "theme", name="t",
         resolution=(854, 480), config={"elements": []},
     )

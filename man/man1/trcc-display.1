@@ -1,4 +1,4 @@
-.TH "TRCC\-DISPLAY" "1" "" "trcc\-linux 9.10.0" "TRCC Manual"
+.TH "TRCC\-DISPLAY" "1" "" "trcc\-linux 9.12.9" "TRCC Manual"
 .SH NAME
 trcc\-display \- Configure device display (theme / orientation / brightness)
 .SH SYNOPSIS
@@ -97,6 +97,25 @@ Dwell time per frame in deciseconds (10 = 1.0 s, max 25 = 2.5 s)
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
+.SS clear\-inset
+.PP
+\fBtrcc display clear\-inset\fR \fIKEY\fR
+.PP
+Take the box away; the theme under it is untouched.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS color
 .PP
 \fBtrcc display color\fR \fIKEY\fR \fIHEX_COLOR\fR
@@ -148,7 +167,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc display export\-video\fR \fIKEY\fR \fIPATH\fR [\fIOPTIONS\fR]
 .PP
-Encode a clip into a loose Theme.zt sized for the device's panel. Distinct from load\-video, which stages a whole theme directory and applies it. This gives you the .zt file itself  \-  to set as a background, to keep, or to hand to set\-background. The encode runs in the background and reports on the event bus, so \-\-wait follows it and \-\-no\-wait returns immediately with the token. Under TRCC_DAEMON=1 the work happens in the daemon and this terminal is simply watching it, which is why the progress can be followed from a process that is not doing the encoding.
+Encode a clip into a loose Theme.zt sized for the device's panel. Distinct from load\-video, which stages a whole theme directory and applies it. This gives you the .zt file itself  \-  to set as a background, to keep, or to hand to set\-background. The encode runs in the background and reports on the event bus, so \-\-wait follows it and \-\-no\-wait returns immediately with the token. The work happens in the shared App and this terminal only watches it, which is why the progress can be followed from a process that is not doing the encoding.
 .PP
 Arguments:
 .RS 4
@@ -172,8 +191,39 @@ Clip end in milliseconds (default: the whole clip).
 \fB\-\-rotation, \-r \fIROTATION\fR\fR
 Rotation in degrees: 0 / 90 / 180 / 270.
 .TP
+\fB\-\-fit, \-f \fIFIT\fR\fR
+Fit the clip to the panel: 'width' / 'height' pin that axis and crop the overflow, 'stretch' fills both. Omit for the auto fit \-\- scale inside the panel, never crop. A .zt is encoded AT canvas size, so this is baked in.
+.TP
+\fB\-\-fps \fIFPS\fR\fR
+Frames per second: 15 (default, as the Windows app) or 24.
+.TP
 \fB\-\-wait\fR
 Follow progress until the encode finishes (default), or print the token and return.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS game
+.PP
+\fBtrcc display game\fR \fIKEY\fR [\fISTATE\fR] [\fIOPTIONS\fR]
+.PP
+Game mode: while CPU usage stays above the threshold for 11 seconds, the panel shows only its overlay, on black, until it falls back.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.TP
+\fBSTATE\fR
+\&'on' / 'off'; omit to change only the threshold
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-threshold \fITHRESHOLD\fR\fR
+CPU usage % above which game mode takes the panel (0\-99)
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -276,7 +326,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc display load\-video\fR \fIKEY\fR \fIPATH\fR [\fIOPTIONS\fR]
 .PP
-Play a video on the LCD as a single\-video theme. Transcodes the source to a Theme.zt matching the device's native resolution (.zt inputs are copied as\-is), stages a one\-file theme, then dispatches LoadTheme. Device must be attached so we know the target resolution.
+Play a video on the LCD as a single\-video theme. The file plays as it is, with the device's fit (display set\-fit\-mode) applied live. Any of \-\-start / \-\-end / \-\-rotation cuts it instead: that clip is baked into a Theme.zt at the panel's size and the current fit, as the Windows trimmer does (.zt inputs always go in as they are). Device must be attached so we know the panel's size.
 .PP
 Arguments:
 .RS 4
@@ -292,35 +342,13 @@ Options:
 .RS 4
 .TP
 \fB\-\-start, \-s \fISTART_MS\fR\fR
-Clip start in milliseconds (default: 0).
+Cut from here, in milliseconds (default: 0).
 .TP
 \fB\-\-end, \-e \fIEND_MS\fR\fR
-Clip end in milliseconds (default: probe duration, fallback 10s).
+Cut to here, in milliseconds (default: the file's end).
 .TP
 \fB\-\-rotation, \-r \fIROTATION\fR\fR
 Rotation in degrees: 0 / 90 / 180 / 270.
-.TP
-\fB\-\-help\fR
-Show this command's help and exit.
-.RE
-.SS loop\-video
-.PP
-\fBtrcc display loop\-video\fR \fIKEY\fR \fISTATE\fR
-.PP
-Toggle whether video wraps at the end or sticks at the last frame.
-.PP
-Arguments:
-.RS 4
-.TP
-\fBKEY\fR
-Device key
-.TP
-\fBSTATE\fR
-\&'on' (loop) or 'off' (single\-pass)
-.RE
-.PP
-Options:
-.RS 4
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -376,7 +404,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc display media\-player\fR \fIKEY\fR [\fIURI\fR]
 .PP
-Set the media\-player source  \-  a local file or a web URL/stream. Wraps SetMediaPlayer: a local file plays through the video pipeline; a web URL is referenced (persisted so theme save captures it). An empty URI clears the source.
+Set the media\-player source  \-  a local file or a web URL/stream. Wraps SetMediaPlayer: a local file plays through the video pipeline; a web URL (http, https, rtsp) plays as a live stream. An empty URI clears the source.
 .PP
 Arguments:
 .RS 4
@@ -429,7 +457,7 @@ Arguments:
 Device key, e.g. 0402:3922
 .TP
 \fBTYPE_\fR
-\&'text' / 'metric' / 'clock'
+\&'text' / 'metric' / 'clock' / 'module'
 .RE
 .PP
 Options:
@@ -459,6 +487,9 @@ Clock source: time / weekday / date
 \fB\-\-size \fISIZE\fR\fR
 (no description)
 .TP
+\fB\-\-font \fIFONT\fR\fR
+Font family, e.g. 'Microsoft YaHei' (list them with trcc system list\-fonts); empty keeps the theme default
+.TP
 \fB\-\-bold\fR
 (no description)
 .TP
@@ -467,6 +498,15 @@ Clock source: time / weekday / date
 .TP
 \fB\-\-show\-unit\fR
 Draw the metric's unit ( degC/%/MHz/RPM) after the number, or the bare number when the unit is baked into the theme art
+.TP
+\fB\-\-ref \fIREF\fR\fR
+What a module draws (type=module): <folder>/<id>
+.TP
+\fB\-\-width \fIWIDTH\fR\fR
+The module picture's width (type=module)
+.TP
+\fB\-\-height \fIHEIGHT\fR\fR
+Its height (type=module)
 .TP
 \fB\-\-id \fIELEMENT_ID\fR\fR
 Explicit element id (default: auto\-generated UUID)
@@ -518,27 +558,21 @@ Options:
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
-.SS overlay\-flash
+.SS overlay\-list
 .PP
-\fBtrcc display overlay\-flash\fR \fIKEY\fR \fIELEMENT_ID\fR [\fIOPTIONS\fR]
+\fBtrcc display overlay\-list\fR \fIKEY\fR
 .PP
-Briefly highlight an overlay element in the GUI.
+Show what is currently drawn on the device's screen. The read half of overlay. overlay\-update / overlay\-delete / overlay\-flash all take an element id, and until this existed the only source of one was the line overlay\-add printed when you created it  \-  so the ids were unrecoverable the moment the terminal scrolled.
 .PP
 Arguments:
 .RS 4
 .TP
 \fBKEY\fR
-(no description)
-.TP
-\fBELEMENT_ID\fR
-(no description)
+Device key, e.g. 0402:3922
 .RE
 .PP
 Options:
 .RS 4
-.TP
-\fB\-\-duration, \-d \fIDURATION_MS\fR\fR
-Flash duration in milliseconds
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -602,6 +636,9 @@ Options:
 \fB\-\-size \fISIZE\fR\fR
 (no description)
 .TP
+\fB\-\-font \fIFONT\fR\fR
+Font family, e.g. 'Microsoft YaHei' (list them with trcc system list\-fonts); omit to leave the typeface alone
+.TP
 \fB\-\-text \fITEXT\fR\fR
 (no description)
 .TP
@@ -622,6 +659,15 @@ Options:
 .TP
 \fB\-\-show\-unit\fR
 Draw the metric's unit ( degC/%/MHz/RPM) after the number, or the bare number when the unit is baked into the theme art
+.TP
+\fB\-\-ref \fIREF\fR\fR
+(no description)
+.TP
+\fB\-\-width \fIWIDTH\fR\fR
+(no description)
+.TP
+\fB\-\-height \fIHEIGHT\fR\fR
+(no description)
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -644,6 +690,40 @@ Device key
 .PP
 Options:
 .RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS place\-module
+.PP
+\fBtrcc display place\-module\fR \fIKEY\fR [\fIMODULE\fR] [\fIOPTIONS\fR]
+.PP
+Put what a module draws on the panel now in a rectangle of its layout.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.TP
+\fBMODULE\fR
+The module whose picture the layout gets (default: the one drawing on the panel now)
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-x \fIX\fR\fR
+Left edge
+.TP
+\fB\-\-y \fIY\fR\fR
+Top edge
+.TP
+\fB\-\-width \fIWIDTH\fR\fR
+Width (0: the rest of the panel from x, y)
+.TP
+\fB\-\-height \fIHEIGHT\fR\fR
+Height (0: the rest of the panel from x, y)
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -699,7 +779,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc display restore\-theme\fR \fIKEY\fR
 .PP
-Reload the device's persisted theme  \-  convenience after restart.
+Restore the device's saved display (theme + background; Theme1 if none).
 .PP
 Arguments:
 .RS 4
@@ -731,9 +811,9 @@ Show this command's help and exit.
 .RE
 .SS screencast
 .PP
-\fBtrcc display screencast\fR \fIKEY\fR \fIX\fR \fIY\fR \fIW\fR \fIH\fR [\fIOPTIONS\fR]
+\fBtrcc display screencast\fR \fIKEY\fR [\fIX\fR] [\fIY\fR] [\fIW\fR] [\fIH\fR] [\fIOPTIONS\fR]
 .PP
-Stream a screen region to the LCD until interrupted. Wraps StartScreencast  \-  the GUI ScreencastHandler subscriber drives the per\-frame Qt capture timer. Ctrl\-C calls StopScreencast for clean teardown.
+Stream a screen region to the LCD until interrupted. Wraps StartScreencast, which starts capturing. Ctrl\-C calls StopScreencast for clean teardown. Without a region it casts the device's stored one (screencast\-region, or the loaded theme's); a given region is stored as the device's.
 .PP
 Arguments:
 .RS 4
@@ -742,13 +822,13 @@ Arguments:
 Device key, e.g. 0402:3922
 .TP
 \fBX\fR
-Top\-left X coordinate of capture region (px)
+Top\-left X of the capture region (px)
 .TP
 \fBY\fR
-Top\-left Y coordinate of capture region (px)
+Top\-left Y of the capture region (px)
 .TP
 \fBW\fR
-Capture region width (px)
+Capture region width (px); 0 0 0 0 casts the stored region
 .TP
 \fBH\fR
 Capture region height (px)
@@ -759,6 +839,40 @@ Options:
 .TP
 \fB\-\-audio\fR
 Pipe system audio alongside the video feed (Linux: PipeWire)
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS screencast\-region
+.PP
+\fBtrcc display screencast\-region\fR \fIKEY\fR \fIX\fR \fIY\fR \fIW\fR \fIH\fR [\fIOPTIONS\fR]
+.PP
+Set the device's screen\-cast region; a running cast follows it.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.TP
+\fBX\fR
+Top\-left X on screen (px)
+.TP
+\fBY\fR
+Top\-left Y on screen (px)
+.TP
+\fBW\fR
+Region width (px)
+.TP
+\fBH\fR
+Region height (px)
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-hide\-border\fR
+Hide the on\-screen border around the region (default: unchanged)
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -851,6 +965,37 @@ Options:
 \fB\-\-help\fR
 Show this command's help and exit.
 .RE
+.SS set\-inset
+.PP
+\fBtrcc display set\-inset\fR \fIKEY\fR \fIMODULE\fR [\fIOPTIONS\fR]
+.PP
+Put a module's picture in a box over the panel's theme.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.TP
+\fBMODULE\fR
+The module whose picture goes in the box
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-corner \fICORNER\fR\fR
+Corner: top\-left, top\-right, bottom\-left, bottom\-right
+.TP
+\fB\-\-size \fISIZE\fR\fR
+Size: small, medium, large, full
+.TP
+\fB\-\-over\-metrics\fR
+Draw the box over the metrics instead of under them
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
 .SS set\-orientation
 .PP
 \fBtrcc display set\-orientation\fR \fIKEY\fR \fIDEGREES\fR
@@ -877,7 +1022,7 @@ Show this command's help and exit.
 .PP
 \fBtrcc display sleep\fR \fIKEY\fR
 .PP
-Blank the panel so it goes dark (the shutdown / turn\-off action). Sends a solid\-black frame (LCD) or an all\-off payload (LED)  \-  the same Command the GUI + daemon fire at PC shutdown so the screen doesn't hold its last image lit. Idempotent; auto\-connects in a fresh process.
+Blank the panel until trcc display restore\-theme turns it back on. Sends a solid\-black frame (LCD) or an all\-off payload (LED)  \-  the same Command the GUI + daemon fire at PC shutdown so the screen doesn't hold its last image lit. The black frame holds the panel, so brightness alone does not wake it; restore\-theme does, and on an LED device any LED setting does (#334). Idempotent; auto\-connects in a fresh process.
 .PP
 Arguments:
 .RS 4
@@ -910,53 +1055,6 @@ Device key, e.g. 0402:3922
 .PP
 Options:
 .RS 4
-.TP
-\fB\-\-help\fR
-Show this command's help and exit.
-.RE
-.SS slideshow\-drive
-.PP
-\fBtrcc display slideshow\-drive\fR \fIKEY\fR [\fIOPTIONS\fR]
-.PP
-Actually rotate the configured slideshow, until stopped. slideshow on and configure\-slideshow only PERSIST the slideshow. Nothing advanced it outside the gui  \-  the gui runs its own timer, so a slideshow set up here was saved, reported back correctly, and never switched a theme. This registers the driver that rotates it. Unlike slideshow\-run (a foreground demo loop over a directory), this uses the persisted config and returns immediately; the rotation continues in the background for as long as the app or daemon is alive.
-.PP
-Arguments:
-.RS 4
-.TP
-\fBKEY\fR
-Device key, e.g. 0402:3922
-.RE
-.PP
-Options:
-.RS 4
-.TP
-\fB\-\-stop\fR
-Stop driving instead of starting
-.TP
-\fB\-\-help\fR
-Show this command's help and exit.
-.RE
-.SS slideshow\-run
-.PP
-\fBtrcc display slideshow\-run\fR \fIKEY\fR \fITHEMES_DIR\fR [\fIOPTIONS\fR]
-.PP
-Foreground slideshow over a directory of themes. Different from slideshow / configure\-slideshow (which persist state). This is a one\-shot loop: blocks until Ctrl\-C, swaps to the next theme each tick. Useful for demos + smoke tests; the persisted flow is what production users want.
-.PP
-Arguments:
-.RS 4
-.TP
-\fBKEY\fR
-Device key, e.g. 0402:3922
-.TP
-\fBTHEMES_DIR\fR
-Directory containing theme subdirectories
-.RE
-.PP
-Options:
-.RS 4
-.TP
-\fB\-\-interval, \-i \fIINTERVAL\fR\fR
-Seconds between theme switches (default: 30.0)
 .TP
 \fB\-\-help\fR
 Show this command's help and exit.
@@ -1151,13 +1249,151 @@ Show this command's help and exit.
 .PP
 \fBtrcc display video\-status\fR \fIKEY\fR
 .PP
-Report what the device's video playback is doing (read\-only). Answers "is a video loaded, where is it, how fast" without rendering a frame  \-  the query half of the video surface, alongside play\-video / stop\-video / pause\-video / seek\-video / loop\-video.
+Report what the device's video playback is doing (read\-only). Answers "is a video loaded, where is it, how fast" without rendering a frame  \-  the query half of the video surface, alongside play\-video / stop\-video / pause\-video / seek\-video.
 .PP
 Arguments:
 .RS 4
 .TP
 \fBKEY\fR
 Device key, e.g. 0402:3922
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS visual
+.PP
+\fBtrcc display visual\fR \fIKEY\fR [\fINAME\fR] [\fIOPTIONS\fR]
+.PP
+Draw the panel's background from what is playing, with an audio visual \-\- or stop it.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.TP
+\fBNAME\fR
+The audio visual (see trcc display visuals); '' stops it.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-preset \fIPRESET\fR\fR
+A preset file, for a visual that draws presets.
+.TP
+\fB\-\-set \fISETTING\fR\fR
+NAME=VALUE for one slider; repeat for more.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS visual\-center
+.PP
+\fBtrcc display visual\-center\fR [\fIPATH\fR]
+.PP
+The picture in the middle of the audio visuals that show one.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBPATH\fR
+Any picture for the middle of a visual; '' for none.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS visual\-picture
+.PP
+\fBtrcc display visual\-picture\fR [\fISHOWN\fR] [\fIOPTIONS\fR]
+.PP
+Switch the centre picture on or off (it is kept while off) and set its fire.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBSHOWN\fR
+on or off \-\- '' leaves it as it is.
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-fire \fIFIRE\fR\fR
+How hot the picture burns, 0 to 1.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS visual\-set
+.PP
+\fBtrcc display visual\-set\fR \fIKEY\fR [\fIOPTIONS\fR]
+.PP
+Move the playing audio visual's sliders \-\- live, it keeps playing.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+Device key, e.g. 0402:3922
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-set \fISETTING\fR\fR
+NAME=VALUE for one slider; repeat for more.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS visual\-tile
+.PP
+\fBtrcc display visual\-tile\fR \fINAME\fR [\fIOPTIONS\fR]
+.PP
+Save a visual's gallery tile: what it draws for noise.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBNAME\fR
+The audio visual (see trcc display visuals).
+.RE
+.PP
+Options:
+.RS 4
+.TP
+\fB\-\-output, \-o \fIOUTPUT\fR\fR
+Where to write the PNG.
+.TP
+\fB\-\-preset \fIPRESET\fR\fR
+A preset, for a visual that draws presets.
+.TP
+\fB\-\-size \fISIZE\fR\fR
+Pixels a side.
+.TP
+\fB\-\-help\fR
+Show this command's help and exit.
+.RE
+.SS visuals
+.PP
+\fBtrcc display visuals\fR [\fIKEY\fR]
+.PP
+List the audio visuals this computer can draw, and their presets.
+.PP
+Arguments:
+.RS 4
+.TP
+\fBKEY\fR
+A device key: also show what it plays.
 .RE
 .PP
 Options:

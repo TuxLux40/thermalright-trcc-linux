@@ -58,6 +58,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.theme.filesystem import FileContentStore
 from trcc.core.models import Kind, ProductInfo, Theme, Wire
 from trcc.core.ports import Paths
@@ -147,7 +148,7 @@ class _FixedMedia(MediaService):
     """
 
     def __init__(self, playbacks: dict[str, Playback]) -> None:
-        super().__init__()
+        super().__init__(video_tool=FfmpegTool())
         log.debug("_FixedMedia: %d preloaded playback(s)", len(playbacks))
         self._fixed = playbacks
 
@@ -165,7 +166,9 @@ def _png(path: Path, size: tuple[int, int], value: int) -> None:
     from PySide6.QtGui import QColor, QImage, QPainter
 
     log.debug("_png: %s %dx%d value=%d", path.name, *size, value)
-    img = QImage(size[0], size[1], QImage.Format.Format_ARGB32)
+    # Any, as src's renderer surfaces are: PySide6's stub types save()'s format
+    # as bytes, and the runtime raises ValueError on bytes (6.11 and 6.12).
+    img: Any = QImage(size[0], size[1], QImage.Format.Format_ARGB32)
     img.fill(QColor(value & 0xFF, (value >> 8) & 0xFF, 0x40, 0xFF))
     painter = QPainter(img)
     painter.fillRect(0, 0, size[0] // 4, size[1] // 8, QColor(255, 255, 0))
@@ -208,7 +211,7 @@ def _jpeg(size: tuple[int, int], value: int) -> bytes:
     from PySide6.QtCore import QBuffer, QByteArray
     from PySide6.QtGui import QColor, QImage, QPainter
 
-    img = QImage(size[0], size[1], QImage.Format.Format_RGB888)
+    img: Any = QImage(size[0], size[1], QImage.Format.Format_RGB888)
     img.fill(QColor(value & 0xFF, (value >> 8) & 0xFF, 0x60))
     painter = QPainter(img)
     painter.fillRect(0, 0, size[0] // 4, size[1] // 8, QColor(255, 255, 0))
@@ -218,7 +221,7 @@ def _jpeg(size: tuple[int, int], value: int) -> bytes:
     buf.open(QBuffer.OpenModeFlag.WriteOnly)
     img.save(buf, "JPEG", 92)
     buf.close()
-    return bytes(ba)
+    return bytes(ba.data())
 
 
 def _info(fbl: int, resolution: tuple[int, int]) -> ProductInfo:
@@ -309,6 +312,11 @@ def _render_all(root: Path, *, tweak: dict[str, Any] | None = None,
         s.mask_position = (7, 11)
         s.brightness = int(tweak.get("brightness", 100))
         s.overlay_enabled = not tweak.get("disable_overlay")
+        # Pinned, not defaulted: every fixture element sits at x=20, inside the
+        # Dynamic Island's 0..104 strip, so once the App's default became
+        # style 2 the island covered them on 1600x720 and "overlay off" moved
+        # nothing there.  Each arm must change ONE input.
+        s.split_mode = 0
 
         theme = themes[origin]
         if tweak.get("other_background"):

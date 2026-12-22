@@ -23,26 +23,42 @@ import inspect
 import logging
 import logging.handlers
 import os
+import re
 import sys
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 from ...core.logs import PER_FRAME_ROOT, levels_for
+from ...core.logs import per_frame as _per_frame
+
+if TYPE_CHECKING:
+    from ...core.ports import Platform
 
 log = logging.getLogger(__name__)
+#: Per-line reading of the log (``OwnLines.owns``): the -vvv rung only.
+frame_log = _per_frame(__name__)
 
 _HANDLER_TAG = "_trcc_handler"
 # ``name`` is the module logger; ``classname`` is injected by
 # ClassContextFilter; ``funcName``/``lineno`` come free on every record.
-# Result per line: ``trcc.core.commands.device:SetBrightness.execute:208``
+# Result per line: ``trcc.core.commands.panel:SetBrightness.execute:208``
 # — so any log line (including a bare error) pins the exact class +
 # method + line that emitted it, with no per-method annotation.
+# ``[pid]``: the App and every UI write the SAME file, and without it a
+# report could not say which process a line came from -- two connects racing
+# at start-up read as one (2026-10-18).  It sits AFTER the level, which
+# ``_log_level_of`` reads as the second token.  Milliseconds join the time
+# in the FIRST token (``...T17:56:10.123``): whole seconds could not order a
+# handshake's poll, init and the USB reset the driver issues after it, and
+# the panel that went black on 2026-10-19 left no other witness.
 _LOG_FORMAT = (
-    "%(asctime)s %(levelname)-7s "
+    "%(asctime)s.%(msecs)03d %(levelname)-7s [%(process)d] "
     "%(name)s:%(classname)s%(funcName)s:%(lineno)d: %(message)s"
 )
 _LOG_DATEFMT = "%Y-%m-%dT%H:%M:%S"
@@ -168,11 +184,11 @@ class _SharedRotatingFileHandler(RenderOnceRotatingFileHandler, ABC):
     #: run is as unverifiable as the bug it fixes.
     _keep_open: ClassVar[bool] = True
 
-    def __init__(self, filename: Path, **kwargs: object) -> None:
-        if not self._keep_open:
-            # Nothing should hold the file between records, including the gap
-            # between construction and the first one.
-            kwargs.setdefault("delay", True)
+    def __init__(self, filename: Path, *, maxBytes: int = 0,
+                 backupCount: int = 0, encoding: str | None = None) -> None:
+        # A handler that may not hold the file between records must not hold
+        # it in the gap between construction and the first one either.
+        delay = not self._keep_open
         # Both before super().__init__: FileHandler opens the stream during it,
         # which calls our _open, which needs these to already exist.
         self._inode: int | None = None
@@ -181,7 +197,8 @@ class _SharedRotatingFileHandler(RenderOnceRotatingFileHandler, ABC):
         self._lock_fd = os.open(
             f"{filename}{LOCK_SUFFIX}", os.O_CREAT | os.O_RDWR, 0o644,
         )
-        super().__init__(filename, **kwargs)  # type: ignore[arg-type]
+        super().__init__(filename, maxBytes=maxBytes, backupCount=backupCount,
+                         encoding=encoding, delay=delay)
         # Prove the lock works HERE rather than discovering it per record on a
         # filesystem that cannot lock (some NFS mounts).  configure_logging
         # catches the OSError and falls back with a warning naming the cost.
@@ -233,11 +250,10 @@ class _SharedRotatingFileHandler(RenderOnceRotatingFileHandler, ABC):
         # be taken propagated out of ``log.info(...)`` into whatever called it.
         # Measured: ``BlockingIOError`` escaped a plain ``lg.info(...)``.
         #
-        # Not hypothetical on Windows.  ``msvcrt.locking(LK_LOCK)`` retries at
-        # one-second intervals, ten times, and then RAISES ``OSError`` — so
-        # sustained contention turns an ordinary log line into an exception
-        # about ten seconds in.  ``flock`` blocks indefinitely instead, which
-        # is why POSIX never showed it.
+        # It was not hypothetical on Windows: ``msvcrt.locking(LK_LOCK)``
+        # retried at one-second intervals, ten times, then RAISED ``OSError``.
+        # ``LockFileEx`` and ``flock`` block until the lock is free instead,
+        # but a lock call that fails for any other reason lands here too.
         try:
             self._acquire()
             try:
@@ -253,7 +269,7 @@ class _SharedRotatingFileHandler(RenderOnceRotatingFileHandler, ABC):
                     # itself leaves it None under ``delay=True`` and CPython's own
                     # ``doRollover`` assigns None here.  The stub is wrong, not
                     # the assignment.
-                    self.stream = None  # pyright: ignore[reportAttributeAccessIssue]
+                    self.stream = None
                 self._release()
         except Exception:
             self.handleError(record)
@@ -286,7 +302,7 @@ class _SharedRotatingFileHandler(RenderOnceRotatingFileHandler, ABC):
         # retention.  Re-open onto the current file instead.
         if self.stream:
             self.stream.close()
-            self.stream = None  # pyright: ignore[reportAttributeAccessIssue]
+            self.stream = None
         try:
             rotated_by_peer = self._base_path.stat().st_ino != self._inode
         except FileNotFoundError:
@@ -325,13 +341,15 @@ class _SharedRotatingFileHandler(RenderOnceRotatingFileHandler, ABC):
 class PosixSharedLogHandler(_SharedRotatingFileHandler):
     """Linux / macOS / BSD — ``fcntl.flock`` advisory locking."""
 
-    def __init__(self, filename: Path, **kwargs: object) -> None:
+    def __init__(self, filename: Path, *, maxBytes: int = 0,
+                 backupCount: int = 0, encoding: str | None = None) -> None:
         import fcntl
         log.debug("PosixSharedLogHandler: locking %s with fcntl.flock", filename)
         self._flock = fcntl.flock
         self._lock_ex = fcntl.LOCK_EX
         self._lock_un = fcntl.LOCK_UN
-        super().__init__(filename, **kwargs)
+        super().__init__(filename, maxBytes=maxBytes, backupCount=backupCount,
+                         encoding=encoding)
 
     def _acquire(self) -> None:
         self._flock(self._lock_fd, self._lock_ex)
@@ -346,14 +364,62 @@ class PosixSharedLogHandler(_SharedRotatingFileHandler):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-class WindowsSharedLogHandler(_SharedRotatingFileHandler):
-    """Windows — ``msvcrt.locking`` byte-range locking, file closed between writes.
+#: ``LockFileEx`` flags: exclusive, and NOT ``LOCKFILE_FAIL_IMMEDIATELY`` (1),
+#: so the call waits in the kernel and returns the moment the byte is free.
+_LOCKFILE_EXCLUSIVE_LOCK = 0x2
 
-    ``msvcrt`` locks a range starting at the CURRENT file position, so each
-    call seeks to 0 first; one byte is enough, and every process locks the
-    same one.  ``LK_LOCK`` blocks (retrying for ~10s) rather than failing, so
-    it is the ``LOCK_EX`` equivalent.  Same primitive ``ipc._msvcrt_acquire``
-    already uses for single-instance.
+
+class _LockFileApi(NamedTuple):
+    """``LockFileEx`` / ``UnlockFileEx`` with their types declared, built once."""
+
+    lock: Any
+    unlock: Any
+    overlapped: type
+    os_handle: Any
+    last_error: Any
+
+
+def _lockfile_api() -> _LockFileApi:
+    """kernel32's byte-range lock calls, typed -- undeclared, ctypes passes a
+    64-bit HANDLE as a 32-bit int (``hard_exit`` met exactly that)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    log.debug("_lockfile_api: binding LockFileEx / UnlockFileEx")
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+    lock, unlock = k32.LockFileEx, k32.UnlockFileEx
+    lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                     wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    unlock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.POINTER(_Overlapped)]
+    lock.restype = unlock.restype = wintypes.BOOL
+    return _LockFileApi(lock, unlock, _Overlapped,
+                        msvcrt.get_osfhandle,  # pyright: ignore[reportAttributeAccessIssue]
+                        ctypes.get_last_error)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class WindowsSharedLogHandler(_SharedRotatingFileHandler):
+    """Windows — ``LockFileEx`` on byte 0 of the lock file, file closed between writes.
+
+    It was ``msvcrt.locking(LK_LOCK)``, which only IMITATES a blocking lock:
+    the C runtime tries, sleeps ONE SECOND, and tries again, ten times.  So a
+    record that met a peer's lock waited a whole second however briefly the
+    peer held it.  On the win11 VM (2026-10-20) 42 of the GUI's 48 pauses over
+    0.3 s were 1.0 s; every command the window sent waited ~1 s on top of the
+    App's work (SetMaskVisible: 15 ms of work, 1031 ms waited); and a
+    screencast's error flood froze the window outright.
+    ``LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)`` waits in the kernel and returns
+    when the byte is free -- the ``flock(LOCK_EX)`` equivalent, and what
+    ``portalocker`` (behind concurrent-log-handler) uses on Windows.  It is the
+    same byte-range lock ``msvcrt`` takes, so a process from an older build
+    still excludes this one during an upgrade.
 
     Also the OS that cannot rotate a file a peer holds open — see
     :attr:`_SharedRotatingFileHandler._keep_open`.
@@ -361,26 +427,28 @@ class WindowsSharedLogHandler(_SharedRotatingFileHandler):
 
     _keep_open: ClassVar[bool] = False
 
-    def __init__(self, filename: Path, **kwargs: object) -> None:
-        import msvcrt  # pyright: ignore[reportMissingImports]
-        self._locking = msvcrt.locking  # pyright: ignore[reportAttributeAccessIssue]
-        self._lk_lock = msvcrt.LK_LOCK  # pyright: ignore[reportAttributeAccessIssue]
-        self._lk_unlck = msvcrt.LK_UNLCK  # pyright: ignore[reportAttributeAccessIssue]
-        log.debug("WindowsSharedLogHandler: locking %s with msvcrt.locking",
-                  filename)
-        super().__init__(filename, **kwargs)
+    def __init__(self, filename: Path, *, maxBytes: int = 0,
+                 backupCount: int = 0, encoding: str | None = None) -> None:
+        self._api = _lockfile_api()
+        log.debug("WindowsSharedLogHandler: locking %s with LockFileEx", filename)
+        super().__init__(filename, maxBytes=maxBytes, backupCount=backupCount,
+                         encoding=encoding)
 
     def _acquire(self) -> None:
-        os.lseek(self._lock_fd, 0, os.SEEK_SET)
-        self._locking(self._lock_fd, self._lk_lock, 1)
+        api = self._api
+        # A fresh OVERLAPPED: offset 0, the one byte every process locks.
+        if not api.lock(api.os_handle(self._lock_fd), _LOCKFILE_EXCLUSIVE_LOCK,
+                        0, 1, 0, api.overlapped()):
+            raise OSError(api.last_error(), "LockFileEx failed")
 
     def _release(self) -> None:
-        os.lseek(self._lock_fd, 0, os.SEEK_SET)
-        self._locking(self._lock_fd, self._lk_unlck, 1)
+        api = self._api
+        if not api.unlock(api.os_handle(self._lock_fd), 0, 1, 0, api.overlapped()):
+            raise OSError(api.last_error(), "UnlockFileEx failed")
 
     @staticmethod
     def _claim_run(fd: int) -> None:
-        import msvcrt  # pyright: ignore[reportMissingImports]
+        import msvcrt
         log.debug("WindowsSharedLogHandler._claim_run: trying fd=%d", fd)
         os.lseek(fd, 0, os.SEEK_SET)
         # LK_NBLCK is the non-blocking exclusive lock; msvcrt has no shared
@@ -544,6 +612,78 @@ class ClassContextFilter(logging.Filter):
         return True
 
 
+def _drop_our_handlers(root: logging.Logger) -> None:
+    """Drop the handlers a previous configure installed -- leave foreign
+    handlers (pytest's capture handler, e.g.) untouched.
+
+    CLOSED, not merely detached.  Removing a FileHandler from the logger
+    drops the last reference to it, and the OS file descriptor lives until
+    the GC finalises the object — surfacing as
+    ``PytestUnraisableExceptionWarning: Exception ignored in <_io.FileIO
+    name='.../trcc.log' mode='ab'>`` at whatever unrelated moment that
+    happens to be.  Every reconfigure leaked two descriptors (the rotating
+    log and ``latest``), which matters for the daemon this loop exists to
+    support: a daemon reconfigures without piling up duplicate handlers.
+
+    Safe for all three of ours, verified rather than assumed:
+    ``StreamHandler.close()`` does NOT close the underlying stream, so the
+    stderr handler leaves stderr writable; ``Handler.close()`` is idempotent,
+    so the test fixture that also closes them cannot double-free; and all
+    three are attached to ``root`` alone, so nothing else is still using one.
+    """
+    ours = [h for h in root.handlers if getattr(h, _HANDLER_TAG, False)]
+    log.debug("_drop_our_handlers: closing %d", len(ours))
+    for handler in ours:
+        root.removeHandler(handler)
+        handler.close()
+
+
+def _attach(root: logging.Logger, handler: logging.Handler, level: int,
+            formatter: logging.Formatter, context: logging.Filter) -> None:
+    """*handler* on *root* at *level*, in TRCC's format, tagged as ours so
+    the next configure can find and close it."""
+    log.debug("_attach: %s at %s", type(handler).__name__,
+              logging.getLevelName(level))
+    handler.setLevel(level)
+    handler.setFormatter(formatter)
+    handler.addFilter(context)
+    setattr(handler, _HANDLER_TAG, True)
+    root.addHandler(handler)
+
+
+def _start_run_log(log_file: Path) -> tuple[Path, OSError | None]:
+    """The per-run log beside *log_file* -- a SECOND file holding THIS run
+    alone -- emptied when this process owns the run, and why it could not
+    be emptied, if it could not.
+
+    ``configure_logging`` runs once per process (CLI root callback / launch
+    entry point), so the truncate happens exactly once per app init.
+
+    The truncate is done HERE, explicitly, and not via ``mode="w"``:
+    ``RotatingFileHandler`` SILENTLY discards the mode whenever
+    ``maxBytes > 0`` (CPython forces ``"a"`` so a rollover has something to
+    append to).  Passing ``mode="w"`` looked right and did nothing, so the
+    per-run file was append-only and spanned days.  Reading a stale window
+    as if it were the current run caused three separate misdiagnoses — the
+    file said what you expected because a PREVIOUS run had put it there.
+
+    Truncate only if no LIVE peer is already writing this run.  Truncating
+    unconditionally is what the flip turns into a defect: a client starting
+    while the daemon runs would wipe the daemon's session out from under it,
+    leaving a file that is part one run and part another — the exact stale
+    window the per-run log was introduced to remove.
+    """
+    latest_file = log_file.with_name(f"{log_file.stem}.latest{log_file.suffix}")
+    log.debug("_start_run_log: %s", latest_file)
+    latest_file.parent.mkdir(parents=True, exist_ok=True)
+    if _RUN_OWNERSHIP.claim(latest_file):
+        try:
+            latest_file.write_bytes(b"")
+        except OSError as e:  # read-only dir / permissions — keep logging
+            return latest_file, e
+    return latest_file, None
+
+
 def configure_logging(
     log_file: Path,
     *,
@@ -585,87 +725,24 @@ def configure_logging(
         logging.DEBUG if per_frame else logging.WARNING,
     )
 
-    # Drop any handlers we installed previously — leave foreign handlers
-    # (pytest's capture handler, e.g.) untouched.
-    #
-    # CLOSED, not merely detached.  Removing a FileHandler from the logger
-    # drops the last reference to it, and the OS file descriptor lives until
-    # the GC finalises the object — surfacing as
-    # ``PytestUnraisableExceptionWarning: Exception ignored in <_io.FileIO
-    # name='.../trcc.log' mode='ab'>`` at whatever unrelated moment that
-    # happens to be.  Every reconfigure leaked two descriptors (the rotating
-    # log and ``latest``), which matters for the daemon this loop exists to
-    # support: the comment above says it is here so a daemon can reconfigure
-    # without piling up duplicate handlers.
-    #
-    # Safe for all three of ours, verified rather than assumed:
-    # ``StreamHandler.close()`` does NOT close the underlying stream, so the
-    # stderr handler leaves stderr writable; ``Handler.close()`` is idempotent,
-    # so the test fixture that also closes them cannot double-free; and all
-    # three are attached to ``root`` alone, so nothing else is still using one.
-    for handler in list(root.handlers):
-        if getattr(handler, _HANDLER_TAG, False):
-            root.removeHandler(handler)
-            handler.close()
-
+    _drop_our_handlers(root)
     # Before ANY new handler is attached — see _detach_early_logging.
     early_records = _detach_early_logging(root)
 
     formatter = logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT)
-    context_filter = ClassContextFilter()
-
-    file_handler = _make_file_handler(
-        log_file, max_bytes=max_bytes, backup_count=backup_count,
-    )
-    file_handler.setLevel(level)
-    file_handler.setFormatter(formatter)
-    file_handler.addFilter(context_filter)
-    setattr(file_handler, _HANDLER_TAG, True)
-    root.addHandler(file_handler)
-
-    # Per-run log: a SECOND file holding THIS run alone.
-    # ``configure_logging`` runs once per process (CLI root callback /
-    # launch entry point), so the truncate happens exactly once per app
-    # init.  Still a RotatingFileHandler so a long-lived ``-v`` session
-    # (video DEBUG can emit ~30–90 lines/s) can't grow the file without
-    # bound — it rolls at ``latest_max_bytes`` keeping one backup (worst
-    # case 2× the cap on disk).
-    #
-    # The truncate is done HERE, explicitly, and not via ``mode="w"``:
-    # ``RotatingFileHandler`` SILENTLY discards the mode whenever
-    # ``maxBytes > 0`` (CPython forces ``"a"`` so a rollover has something to
-    # append to).  Passing ``mode="w"`` looked right and did nothing, so the
-    # per-run file was append-only and spanned days.  Reading a stale window
-    # as if it were the current run caused three separate misdiagnoses — the
-    # file said what you expected because a PREVIOUS run had put it there.
-    latest_file = log_file.with_name(f"{log_file.stem}.latest{log_file.suffix}")
-    truncate_error: OSError | None = None
-    latest_file.parent.mkdir(parents=True, exist_ok=True)
-    # Truncate only if no LIVE peer is already writing this run.  Truncating
-    # unconditionally is what the flip turns into a defect: a client starting
-    # while the daemon runs would wipe the daemon's session out from under it,
-    # leaving a file that is part one run and part another — the exact stale
-    # window the per-run log was introduced to remove.
-    if _RUN_OWNERSHIP.claim(latest_file):
-        try:
-            latest_file.write_bytes(b"")
-        except OSError as e:  # read-only dir / permissions — keep logging
-            truncate_error = e
-    latest_handler = _make_file_handler(
-        latest_file, max_bytes=latest_max_bytes, backup_count=1,
-    )
-    latest_handler.setLevel(level)
-    latest_handler.setFormatter(formatter)
-    latest_handler.addFilter(context_filter)
-    setattr(latest_handler, _HANDLER_TAG, True)
-    root.addHandler(latest_handler)
-
-    stderr_handler = logging.StreamHandler(stream=sys.stderr)
-    stderr_handler.setLevel(stderr_level)
-    stderr_handler.setFormatter(formatter)
-    stderr_handler.addFilter(context_filter)
-    setattr(stderr_handler, _HANDLER_TAG, True)
-    root.addHandler(stderr_handler)
+    context = ClassContextFilter()
+    _attach(root, _make_file_handler(log_file, max_bytes=max_bytes,
+                                     backup_count=backup_count),
+            level, formatter, context)
+    # Still a RotatingFileHandler, so a long-lived ``-v`` session (video
+    # DEBUG can emit ~30–90 lines/s) can't grow it without bound — it rolls
+    # at ``latest_max_bytes`` keeping one backup (worst case 2× the cap).
+    latest_file, truncate_error = _start_run_log(log_file)
+    _attach(root, _make_file_handler(latest_file, max_bytes=latest_max_bytes,
+                                     backup_count=1),
+            level, formatter, context)
+    _attach(root, logging.StreamHandler(stream=sys.stderr),
+            stderr_level, formatter, context)
 
     _replay_early_logging(root, early_records)
     log.info(
@@ -745,17 +822,65 @@ def _stream_chain(log_file: Path) -> Iterator[tuple[bool, str]]:
             log.warning("_stream_chain: could not read %s — %s", segment, e)
 
 
-def tail_log(log_file: Path, n_lines: int = 1000) -> list[str]:
-    """Return the last *n_lines* of *log_file*'s rotation set.
+@dataclass(frozen=True, slots=True)
+class OwnLines:
+    """What the report itself logs while it reads the log: process *pid*'s
+    records from *since* (a record's first token) on.
+
+    ``trcc report`` reads the same file it writes to.  #330's attachment held
+    688 lines of the report talking to itself and five of the App's -- the
+    evidence it exists to carry, crowded out.  Its own process from the moment
+    it began is exact for every UI that asks: the lines a window wrote BEFORE
+    the click stay, they may be the bug."""
+    pid: int
+    since: str
+
+    @classmethod
+    def from_now(cls) -> OwnLines:
+        """This process, from this moment -- as ``_LOG_FORMAT`` stamps it."""
+        now = datetime.now()
+        own = cls(os.getpid(), f"{now.strftime(_LOG_DATEFMT)}.{now.microsecond // 1000:03d}")
+        log.info("OwnLines.from_now: pid %d since %s", own.pid, own.since)
+        return own
+
+    def owns(self, record: str) -> bool:
+        """Whether *record* (a record's first line) is one of these."""
+        parts = record.split(maxsplit=3)
+        mine = len(parts) >= 3 and parts[2] == f"[{self.pid}]" and parts[0] >= self.since
+        frame_log.debug("OwnLines.owns: %s", mine)
+        return mine
+
+
+def _records(log_file: Path, skip: OwnLines | None = None,
+             ) -> Iterator[tuple[bool, str | None, str]]:
+    """Every line of the rotation set, oldest first, as ``(is_first, level,
+    line)`` -- *level* None for a continuation (a traceback body) -- with
+    *skip*'s records left out whole, continuations included."""
+    log.debug("_records: base=%s skip=%s", log_file, skip)
+    dropping = False
+    for first, line in _stream_chain(log_file):
+        if first:
+            dropping = False        # a record never spans a rollover
+        level = _log_level_of(line)
+        if level is not None:
+            dropping = skip is not None and skip.owns(line)
+        if not dropping:
+            yield first, level, line
+
+
+def tail_log(log_file: Path, n_lines: int = 1000,
+             skip: OwnLines | None = None) -> list[str]:
+    """Return the last *n_lines* of *log_file*'s rotation set, *skip*'s
+    lines left out.
 
     Streams the chain with a bounded ``deque`` rather than reading it whole:
     the set is up to ``max_bytes x (backup_count + 1)`` — 6 MB at the shipped
     1 MB x 5 — so slicing a single ``read_text`` would hold all of it in memory
     to keep a thousand lines.  Same shape as :func:`tail_log_actions`.
     """
-    log.info("tail_log: file=%s n_lines=%d", log_file, n_lines)
+    log.info("tail_log: file=%s n_lines=%d skip=%s", log_file, n_lines, skip)
     kept: deque[str] = deque(maxlen=n_lines)
-    for _first, line in _stream_chain(log_file):
+    for _first, _level, line in _records(log_file, skip):
         kept.append(line)
     log.info("tail_log: kept %d line(s)", len(kept))
     return list(kept)
@@ -777,7 +902,8 @@ def _log_level_of(line: str) -> str | None:
     return None
 
 
-def tail_log_actions(log_file: Path, n_lines: int = 500) -> list[str]:
+def tail_log_actions(log_file: Path, n_lines: int = 500,
+                     skip: OwnLines | None = None) -> list[str]:
     """The last *n_lines* non-DEBUG records from the WHOLE log.
 
     ``tail_log`` selects by recency, which is the wrong axis for a bug
@@ -799,8 +925,8 @@ def tail_log_actions(log_file: Path, n_lines: int = 500) -> list[str]:
     a 6 MB chain.  Reading the head alone was what capped its reach: the
     docstring above promises tens of thousands of lines back, and a rollover
     silently cut that to whatever the live segment held — measured at **424 of
-    5,300** significant records.  Same shape as ``_scrape_handshake_lines``,
-    which solved this for one line type after the tail window ate it.
+    5,300** significant records.  Same shape as ``_scrape_connect_lines``,
+    which solved this for the connect lines after the tail window ate them.
 
     The default is deliberately HALF the tail's budget, not a tenth.  The
     ratio of DEBUG to significant lines swings enormously with what the app
@@ -812,14 +938,13 @@ def tail_log_actions(log_file: Path, n_lines: int = 500) -> list[str]:
     in the worst case, while still reaching tens of thousands of raw lines
     back in the render-loop case, and keeps the pasted report a sane size.
     """
-    log.info("tail_log_actions: file=%s n_lines=%d", log_file, n_lines)
+    log.info("tail_log_actions: file=%s n_lines=%d skip=%s", log_file, n_lines, skip)
     kept: deque[str] = deque(maxlen=n_lines)
     keeping_record = False
-    for first_of_segment, line in _stream_chain(log_file):
+    for first_of_segment, level, line in _records(log_file, skip):
         if first_of_segment:
             # A record never spans a rollover, so nothing carries across.
             keeping_record = False
-        level = _log_level_of(line)
         if level is None:
             # Continuation — rides along iff its record was kept.
             if keeping_record:
@@ -830,6 +955,113 @@ def tail_log_actions(log_file: Path, n_lines: int = 500) -> list[str]:
             kept.append(line)
     log.info("tail_log_actions: kept %d significant line(s)", len(kept))
     return list(kept)
+
+
+#: The levels the Errors section is built around.
+_PROBLEM_LEVELS = frozenset({"WARNING", "ERROR", "CRITICAL"})
+
+
+def _repeat_key(record: str) -> str:
+    """What makes two warnings "the same one": the record without its time,
+    level and process, its numbers blanked -- attempt 1/3 and 2/3 are one."""
+    parts = record.split(maxsplit=3)
+    key = re.sub(r"\d+", "#", parts[3] if len(parts) > 3 else record)
+    log.debug("_repeat_key: %s", key[:80])
+    return key
+
+
+@dataclass(slots=True)
+class _Block:
+    """A run of the log around one or more warnings: its line numbers in the
+    chain, its lines, and the warnings in it (by :func:`_repeat_key`)."""
+    start: int
+    end: int
+    lines: list[str] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)
+
+
+def log_problems(log_file: Path, *, before: int = 40, after: int = 15,
+                 max_lines: int = 3000, skip: OwnLines | None = None) -> list[str]:
+    """Every WARNING and ERROR in the WHOLE log, each with the *before* lines
+    that led to it and the *after* lines that followed -- every level, every
+    process but *skip*'s.
+
+    A warning on its own says what went wrong and never why: #330's three
+    ``handshake attempt N/3 failed`` lines meant nothing without the open,
+    the write and the read around them.  Blocks that touch merge.  A warning
+    that keeps coming back (a reconnect retrying every few seconds) shows its
+    first and its latest occurrence whole; the blocks between are counted,
+    not shown.  Over *max_lines*, the newest blocks are kept."""
+    log.info("log_problems: file=%s before=%d after=%d max=%d skip=%s",
+             log_file, before, after, max_lines, skip)
+    blocks: list[_Block] = []
+    recent: deque[tuple[int, str]] = deque(maxlen=before)
+    block: _Block | None = None
+    left = 0
+    problem = False
+    for n, (_first, level, line) in enumerate(_records(log_file, skip)):
+        if level is not None:
+            problem = level in _PROBLEM_LEVELS
+        if problem:
+            if block is None:
+                block = _Block(start=recent[0][0] if recent else n, end=n,
+                               lines=[kept for _n, kept in recent])
+                blocks.append(block)
+                recent.clear()
+            block.lines.append(line)
+            block.end = n
+            if level is not None:
+                block.keys.append(_repeat_key(line))
+            left = after
+        elif block is not None and left > 0:
+            block.lines.append(line)
+            block.end = n
+            left -= 1
+        else:
+            block = None
+            recent.append((n, line))
+    lines = _render_problems(blocks, max_lines)
+    log.info("log_problems: %d warning(s) in %d block(s) -> %d line(s)",
+             sum(len(b.keys) for b in blocks), len(blocks), len(lines))
+    return lines
+
+
+def _render_problems(blocks: list[_Block], max_lines: int) -> list[str]:
+    """*blocks* as lines: repeats between a warning's first and latest
+    occurrence counted not shown, a gap line between blocks, the oldest
+    blocks dropped over *max_lines*."""
+    log.debug("_render_problems: %d block(s), max %d", len(blocks), max_lines)
+    total = Counter(key for b in blocks for key in b.keys)
+    seen: Counter[str] = Counter()
+    shown: list[tuple[_Block, int]] = []          # (block, repeats left out before it)
+    repeats = 0
+    for b in blocks:
+        ends = False
+        for key in b.keys:
+            seen[key] += 1
+            ends = ends or seen[key] in (1, total[key])
+        if ends:
+            shown.append((b, repeats))
+            repeats = 0
+        else:
+            repeats += len(b.keys)
+    dropped = 0
+    while shown and sum(len(b.lines) + 1 for b, _r in shown) > max_lines:
+        shown.pop(0)
+        dropped += 1
+    out: list[str] = []
+    if dropped:
+        out.append(f"⋯ {dropped} older block(s) left out -- over the {max_lines}-line cap")
+    previous: _Block | None = None
+    for b, left_out in shown:
+        gap = b.start - previous.end - 1 if previous is not None else 0
+        if gap > 0:
+            out.append(f"⋯ {gap} line(s) between" + (
+                f", among them {left_out} repeated warning(s) shown before and after"
+                if left_out else ""))
+        out.extend(b.lines)
+        previous = b
+    return out
 
 
 #: Where logging goes when the platform layer cannot say — see
@@ -920,17 +1152,28 @@ def _detach_early_logging(root: logging.Logger) -> list[logging.LogRecord]:
 def _replay_early_logging(
     root: logging.Logger, records: list[logging.LogRecord],
 ) -> None:
-    """Write the startup records through the now-real handlers, oldest first."""
+    """Write the startup records through the now-real handlers, oldest first
+    -- each only if its logger would take it NOW.
+
+    A record buffered before ``configure_logging`` was made while every
+    logger let everything through; the per-frame family is turned down only
+    by the configuration.  Replayed on the handler's level alone, 73 per-frame
+    lines reached the file on every start with the log saying "per-frame
+    logging OFF".  Asking the logger applies whatever the configuration set."""
     if not records:
         return
-    log.debug("_replay_early_logging: replaying %d record(s)", len(records))
-    for record in records:
+    kept = [r for r in records
+            if logging.getLogger(r.name).isEnabledFor(r.levelno)]
+    log.debug("_replay_early_logging: replaying %d of %d record(s)",
+              len(kept), len(records))
+    for record in kept:
         for handler in root.handlers:
             if record.levelno >= handler.level:
                 handler.handle(record)
 
 
-def ensure_configured(verbose: int = 0, *, force: bool = False) -> bool:
+def ensure_configured(verbose: int = 0, *, force: bool = False,
+                      platform: Platform | None = None) -> bool:
     """Configure logging unless this process already did.  Returns True if it did.
 
     The CLI root callback owns verbosity and always configures (``force``).
@@ -946,6 +1189,12 @@ def ensure_configured(verbose: int = 0, *, force: bool = False) -> bool:
     moment the GUI actually started, the root logger had **0 handlers, level
     WARNING, and no file** — a whole launch path that produced no diagnostics
     at all, and a ``trcc report`` with nothing in it.
+
+    *platform* is where the log lives: the one the caller builds its App on.
+    ``None`` is the host's, which is every production caller.  The CLI passes
+    its override, so ``dev/mock_cli.py`` logs into the mock's tree -- it used to
+    write the user's real ``~/.trcc`` log, and truncate ``latest`` when no
+    TRCC was running.
     """
     root = logging.getLogger()
     if not force and any(getattr(h, _HANDLER_TAG, False) for h in root.handlers):
@@ -961,8 +1210,10 @@ def ensure_configured(verbose: int = 0, *, force: bool = False) -> bool:
     # import is the one outcome worth guarding against.
     platform_error: Exception | None = None
     try:
-        from ..system import current_platform
-        platform = current_platform()
+        if platform is None:
+            from ..system import current_platform
+            platform = current_platform()
+        log.debug("ensure_configured: logging for %s", type(platform).__name__)
         # Windows consoles default to cp1252 and crash on non-ASCII log output
         # — wrap stdout/stderr UTF-8 BEFORE the StreamHandler is attached.
         platform.configure_stdout()

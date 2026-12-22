@@ -1,6 +1,7 @@
 """XdgDesktopAutostart — per-user XDG .desktop file lifecycle (Linux + BSD)."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -136,8 +137,21 @@ def test_enable_writes_the_chosen_target(tmp_home: Path, target: str) -> None:
         line for line in mgr.path.read_text(encoding="utf-8").splitlines()
         if line.startswith("Exec=")
     )
-    assert exec_line.split()[1] == target, exec_line
+    assert exec_line.removeprefix("Exec=").split()[:4] == [
+        sys.executable, "-m", "trcc", target], exec_line
     assert mgr.installed_target() == target
+
+
+def test_the_entry_runs_this_install_never_a_trcc_on_path(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stray launcher first on PATH was baked into a reporter's user
+    service (#332), and a shell's active venv into the maintainer's
+    (2026-11-04).  The running interpreter is this install, wherever the
+    shell looks.  MUTATION CHECK: prefer ``shutil.which("trcc")`` again."""
+    from trcc.adapters.system import _autostart
+
+    monkeypatch.setattr(_autostart.shutil, "which", lambda name: "/stray/bin/trcc")
+    assert _autostart.launch_argv("daemon") == [sys.executable, "-m", "trcc", "daemon"]
 
 
 def test_refresh_preserves_the_installed_target(tmp_home: Path) -> None:
@@ -228,3 +242,209 @@ def test_a_quoted_program_does_not_shift_the_target_position(
 def test_what_we_write_parses_back_to_what_we_wrote(target: str) -> None:
     """Round trip — the property the whole design rests on."""
     assert target_from_argv(autostart_argv(target)) == target
+
+
+# ── Entries earlier versions wrote under other names ─────────────────────
+
+def _entry(exec_cmd: str, *, gnome_key: bool = True) -> str:
+    return ("[Desktop Entry]\nType=Application\nName=TRCC Linux\n"
+            f"Exec={exec_cmd}\n"
+            + ("X-GNOME-Autostart-enabled=true\n" if gnome_key else ""))
+
+
+_OURS = [
+    ("trcc-linux.desktop", "/usr/bin/trcc gui --resume"),
+    ("trcc-linux.desktop", "env PYTHONPATH=/src /usr/bin/python3 -m trcc.cli gui --resume"),
+    ("trcc-linux.desktop", "/usr/bin/trcc --last-one"),
+    ("trcc-next.desktop", "/home/u/.local/bin/trcc-next gui"),
+    ("trcc-next.desktop", "/usr/bin/python3 -m trcc.next gui"),
+]
+
+
+@pytest.mark.parametrize("action", ["enable", "disable", "refresh"])
+@pytest.mark.parametrize(("name", "exec_cmd"), _OURS,
+                         ids=[f"{n}:{e.split()[0].rsplit('/', 1)[-1]}-{i}"
+                              for i, (n, e) in enumerate(_OURS)])
+def test_an_old_entry_trcc_wrote_is_removed(
+    tmp_path: Path, name: str, exec_cmd: str, action: str,
+) -> None:
+    """An upgraded user kept a second login entry that turning autostart
+    off could not remove -- nothing looked for these names.
+
+    MUTATION CHECK: skip the retirement and the old file stays.
+    """
+    auto = XdgDesktopAutostart(config_home=tmp_path)
+    old = tmp_path / "autostart" / name
+    old.parent.mkdir(parents=True)
+    old.write_text(_entry(exec_cmd), encoding="utf-8")
+
+    getattr(auto, action)()
+
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("entry", [
+    _entry("/usr/bin/trcc gui --resume", gnome_key=False),   # a tweak tool's copy
+    _entry("/opt/other/app"),                                # someone else's program
+], ids=["no_gnome_key", "not_trcc"])
+def test_an_old_name_that_is_not_ours_is_left_alone(tmp_path: Path, entry: str) -> None:
+    auto = XdgDesktopAutostart(config_home=tmp_path)
+    old = tmp_path / "autostart" / "trcc-linux.desktop"
+    old.parent.mkdir(parents=True)
+    old.write_text(entry, encoding="utf-8")
+
+    auto.refresh()
+
+    assert old.read_text(encoding="utf-8") == entry
+
+
+def test_refresh_removes_an_old_entry_without_turning_autostart_on(
+    tmp_path: Path,
+) -> None:
+    """No current entry means the user's latest choice is OFF; carrying the
+    old one over would switch it back on."""
+    auto = XdgDesktopAutostart(config_home=tmp_path)
+    old = tmp_path / "autostart" / "trcc-linux.desktop"
+    old.parent.mkdir(parents=True)
+    old.write_text(_entry("/usr/bin/trcc gui --resume"), encoding="utf-8")
+
+    auto.refresh()
+
+    assert not old.exists()
+    assert not auto.is_enabled()
+
+
+# ── #311: the App as the user's systemd service ─────────────────────
+
+def _service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+             answers: list[int] | None = None):
+    from trcc.adapters.system import _autostart
+
+    monkeypatch.setattr(_autostart, "launch_argv",
+                        lambda sub, *a: ["/opt/my trcc/bin/trcc", sub, *a])
+    calls: list[tuple[str, ...]] = []
+    replies = iter(answers or [0, 0])
+
+    def systemctl(*args: str) -> int:
+        calls.append(args)
+        return next(replies)
+    return _autostart.SystemdUserService(tmp_path, systemctl), calls
+
+
+def test_the_unit_runs_this_install_and_outlives_the_desktop_session(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#311: a unit PartOf graphical-session.target was stopped by the logout
+    into Gamescope.  MUTATION CHECK: bind it to graphical-session.target."""
+    service, _calls = _service(tmp_path, monkeypatch)
+    text = service.render()
+    assert 'ExecStart="/opt/my trcc/bin/trcc" daemon\n' in text
+    assert "WantedBy=default.target\n" in text
+    assert "graphical-session" not in text
+
+
+def test_systemd_never_restarts_a_daemon_that_found_an_app_serving(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refusal is not a crash.  MUTATION CHECK: drop the line."""
+    from trcc.core.models import APP_ALREADY_SERVING_EXIT
+
+    service, _calls = _service(tmp_path, monkeypatch)
+    assert f"RestartPreventExitStatus={APP_ALREADY_SERVING_EXIT}\n" in service.render()
+
+
+@pytest.mark.parametrize(("unit", "enabled", "ours"), [
+    (None, 0, False),
+    ('ExecStart=/usr/bin/other -m trcc daemon\n', 0, False),
+    ("THIS", 1, False),
+    ("THIS", 0, True),
+], ids=["none", "another-install", "disabled", "this-install"])
+def test_the_service_runs_this_install_only_when_its_unit_says_so(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        unit: str | None, enabled: int, ours: bool) -> None:
+    """Another install's unit would start other code; a unit the user
+    switched off is theirs to keep off.  MUTATION CHECK: skip the
+    ExecStart comparison."""
+    service, calls = _service(tmp_path, monkeypatch, answers=[enabled])
+    if unit is not None:
+        service.path.parent.mkdir(parents=True, exist_ok=True)
+        service.path.write_text(service.render() if unit == "THIS" else unit,
+                                encoding="utf-8")
+    assert service.runs_this_install() is ours
+    assert calls == ([("is-enabled", "--quiet", "trccd.service")]
+                     if unit == "THIS" else [])
+
+
+def test_install_writes_enables_and_starts_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service, calls = _service(tmp_path, monkeypatch)
+    assert service.install() is True
+    assert service.path == tmp_path / "systemd" / "user" / "trccd.service"
+    assert service.path.read_text() == service.render()
+    assert calls == [("daemon-reload",), ("enable", "--now", "trccd.service")]
+
+
+def test_install_says_when_systemd_would_not_start_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    service, calls = _service(tmp_path, monkeypatch, answers=[0, 1])
+    assert service.install() is False
+    assert len(calls) == 2
+
+
+def test_setup_as_root_leaves_the_users_service_alone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A per-user service written as root would land in root's home."""
+    from trcc.adapters.system import linux
+
+    monkeypatch.setattr(linux.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(linux, "SystemdUserService",
+                        lambda: pytest.fail("installed as root"))
+    linux._install_user_service()
+
+
+def test_the_shipped_units_are_not_tied_to_the_desktop_session() -> None:
+    root = Path(__file__).resolve().parents[1] / "packaging" / "systemd"
+    for unit in ("trccd.service", "trcc-display.service"):
+        lines = (root / unit).read_text().splitlines()
+        assert not [ln for ln in lines if ln.startswith(("PartOf=", "After="))
+                    and "graphical-session" in ln], unit
+
+
+@pytest.mark.parametrize(("env", "shown", "adopted"), [
+    # Started by systemd at boot: nothing here, the desktop's in the manager.
+    ({}, "WAYLAND_DISPLAY=wayland-0\nXDG_SESSION_TYPE=wayland\nHOME=/h\n",
+     ["WAYLAND_DISPLAY", "XDG_SESSION_TYPE"]),
+    # Started by a window: it already has a display -- nothing changes.
+    ({"DISPLAY": ":0"}, "WAYLAND_DISPLAY=wayland-0\n", []),
+    # No desktop logged in yet, or no systemd.
+    ({}, "", []),
+])
+def test_a_boot_started_app_learns_the_desktop_from_the_user_manager(
+        monkeypatch: pytest.MonkeyPatch, env: dict[str, str], shown: str,
+        adopted: list[str]) -> None:
+    """MUTATION CHECK: skip the adoption in LinuxOS._build_screen_capture --
+    a service-started App casts nothing; here, return [] always."""
+    from trcc.adapters.system import linux
+
+    for name in linux._SESSION_VARS:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert linux.adopt_user_session_environment(lambda: shown) == adopted
+    assert all(linux.os.environ[n] for n in adopted)
+    assert "HOME" not in adopted
+
+
+def test_the_capture_is_built_after_the_desktop_is_adopted(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The join: adoption is worthless unless the capture chain is built
+    after it.  MUTATION CHECK: drop the ``adopt_session`` call in
+    ``BaseOS._build_screen_capture``."""
+    from trcc.adapters import screencast
+    from trcc.adapters.system import linux
+
+    order: list[str] = []
+    monkeypatch.setattr(linux.LinuxOS, "adopt_session",
+                        staticmethod(lambda: order.append("adopt") or []))
+    monkeypatch.setattr(screencast, "build_screen_capture",
+                        lambda session, config: order.append("build"))
+    linux.LinuxOS()._build_screen_capture()
+    assert order == ["adopt", "build"]

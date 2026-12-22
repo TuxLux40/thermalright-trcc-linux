@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import logging
+import sys
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 
@@ -19,6 +22,7 @@ from ...core.commands import (
     GetPaths,
     GetPlatformInfo,
     GetSensorDashboard,
+    InstallFullFfmpeg,
     ListDisks,
     ListDiskSensors,
     ListFans,
@@ -37,13 +41,20 @@ from ...core.commands import (
     SetHddEnabled,
     SetSensorDashboard,
 )
-from ...core.models import AUTOSTART_TARGETS
-from ._ctx import emit_json, get_app
+from ...core.models import AUTOSTART_TARGETS, PanelConfig, SensorBinding
+from . import module
+from ._ctx import DeviceKey, emit_json, get_app, wait_until_interrupted
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 log = logging.getLogger(__name__)
 
 app = typer.Typer(help="System-level operations (setup, sensors, info).",
                   no_args_is_help=True)
+# The Control Center's Modules page, where every UI keeps it:
+# `trcc system modules`, as the API's /system/modules.
+app.add_typer(module.app, name="modules")
 
 
 @app.command("setup")
@@ -67,13 +78,35 @@ def setup(
     simply means "apply", which is what anyone passing it intended; there is
     no confirmation of our own to skip, and the sudo password prompt is not
     something a flag here can or should suppress.
+
+    One question IS asked, and ``--yes`` does not answer it: where this
+    system's ffmpeg cannot play Apple (HEVC) video, setup offers to install a
+    full one.  That adds a third-party repository, so it is asked of a person
+    at the terminal, defaults to No, and is never asked on ``--dry-run`` or
+    with no terminal (the install script, CI).
     """
     log.info("cli system setup: yes=%s dry_run=%s", yes, dry_run)
     result = get_app().dispatch(RunSetup(dry_run=dry_run))
     typer.echo(result.message)
     for warning in result.warnings:
         typer.echo(f"  warning: {warning}", err=True)
+    if result.full_ffmpeg and not dry_run and _at_a_terminal():
+        log.info("cli system setup: offering the full ffmpeg")
+        if typer.confirm("Install the full ffmpeg now, so Apple videos play?  This runs:\n"
+                         f"  {result.full_ffmpeg}\n", default=False):
+            installed = get_app().dispatch(InstallFullFfmpeg())
+            typer.echo(installed.message, err=not installed.ok)
+        else:
+            log.info("cli system setup: full ffmpeg declined")
     raise typer.Exit(code=result.exit_code)
+
+
+def _at_a_terminal() -> bool:
+    """Whether a person can answer a question here -- not the install script,
+    not CI, not a pipe."""
+    there = sys.stdin.isatty()
+    log.debug("_at_a_terminal: %s", there)
+    return there
 
 
 @app.command("sensors")
@@ -218,8 +251,11 @@ def dashboard(
     log.info("cli system dashboard: save_auto_map=%s", auto_map)
     result = get_app().dispatch(GetSensorDashboard())
     typer.echo(result.message)
-    for panel in result.panels:
-        typer.echo(f"  [{panel.category_id}] {panel.name}")
+    for index, panel in enumerate(result.panels):
+        # The index is what ``dashboard-delete`` / ``-rename`` / ``-bind`` / ``-label``
+        # take.  Names are NOT unique -- every added panel is called "Custom"
+        # until renamed -- so position is the only unambiguous handle.
+        typer.echo(f"  {index}  [{panel.category_id}] {panel.name}")
         for binding in panel.sensors:
             target = binding.sensor_id or "<unbound>"
             unit = f" [{binding.unit}]" if binding.unit else ""
@@ -229,6 +265,156 @@ def dashboard(
             SetSensorDashboard(panels=tuple(result.panels)),
         )
         typer.echo(written.message)
+
+
+@contextmanager
+def _dashboard_edit() -> Iterator[list[PanelConfig]]:
+    """Read the layout, let the caller edit it, write the WHOLE thing back.
+
+    ``SetSensorDashboard`` is a bulk verb, so every edit is the same three
+    steps and only the middle one differs.  A context manager rather than
+    four copies -- and the write is AFTER the ``yield``, so a
+    ``BadParameter`` raised while editing propagates and nothing is
+    persisted.
+
+    No empty-layout guard here on purpose: the Command itself refuses one,
+    and its refusal arrives as ``result.message`` plus a non-zero exit.
+    """
+    log.info("_dashboard_edit: reading layout")
+    trcc = get_app()
+    panels = list(trcc.dispatch(GetSensorDashboard()).panels)
+    yield panels
+    log.info("_dashboard_edit: writing %d panel(s)", len(panels))
+    result = trcc.dispatch(SetSensorDashboard(panels=tuple(panels)))
+    typer.echo(result.message)
+    if not result.ok:
+        raise typer.Exit(code=1)
+
+
+def _panel_at(panels: list[PanelConfig], index: int) -> PanelConfig:
+    """The panel at *index*, or a usable error naming the valid range."""
+    log.debug("_panel_at: index=%d of %d", index, len(panels))
+    if not 0 <= index < len(panels):
+        raise typer.BadParameter(
+            f"no panel {index} — the layout has {len(panels)} "
+            f"(0..{len(panels) - 1}).  Run `trcc system dashboard` to list.",
+        )
+    return panels[index]
+
+
+def _row_at(panel: PanelConfig, row: int) -> SensorBinding:
+    """The binding at *row* of *panel*, or a usable error naming the range."""
+    log.debug("_row_at: panel=%r row=%d of %d", panel.name, row,
+              len(panel.sensors))
+    if not 0 <= row < len(panel.sensors):
+        raise typer.BadParameter(
+            f"no row {row} in {panel.name!r} — it has "
+            f"{len(panel.sensors)} (0..{len(panel.sensors) - 1})",
+        )
+    return panel.sensors[row]
+
+
+@app.command("dashboard-add")
+def dashboard_add(
+    name: str = typer.Option("Custom", "--name", help="Panel name."),
+) -> None:
+    """Add an empty custom panel to the sensor dashboard.
+
+    Four unbound rows, ready for ``dashboard-bind``.  What a new panel IS
+    lives on the model, so this, the GUI and qtgui all add the same thing.
+    """
+    log.info("cli system dashboard-add: name=%r", name)
+    with _dashboard_edit() as panels:
+        panels.append(PanelConfig.custom(name))
+
+
+@app.command("dashboard-delete")
+def dashboard_delete(
+    index: int = typer.Argument(..., help="Panel index from `dashboard`."),
+) -> None:
+    """Delete a panel from the sensor dashboard.
+
+    Deleting the only panel is refused — an empty layout would make the next
+    read fall back to defaults, a wipe dressed up as a write.
+    """
+    log.info("cli system dashboard-delete: index=%d", index)
+    with _dashboard_edit() as panels:
+        removed = _panel_at(panels, index)
+        panels.remove(removed)
+        typer.echo(f"Removed [{removed.category_id}] {removed.name}")
+
+
+@app.command("dashboard-rename")
+def dashboard_rename(
+    index: int = typer.Argument(..., help="Panel index from `dashboard`."),
+    name: str = typer.Argument(..., help="The new panel name."),
+) -> None:
+    """Rename a sensor-dashboard panel."""
+    log.info("cli system dashboard-rename: index=%d name=%r", index, name)
+    if not (name := name.strip()):
+        raise typer.BadParameter("name must not be blank")
+    with _dashboard_edit() as panels:
+        panel = _panel_at(panels, index)
+        typer.echo(f"Renamed {panel.name!r} -> {name!r}")
+        panel.name = name
+
+
+@app.command("dashboard-bind")
+def dashboard_bind(
+    index: int = typer.Argument(..., help="Panel index from `dashboard`."),
+    row: int = typer.Argument(..., help="Row within the panel (0-based)."),
+    sensor_id: str = typer.Argument(..., help="Sensor id from `list-sensors`."),
+) -> None:
+    """Bind one dashboard row to a sensor.
+
+    The sensor must exist on this machine — the GUIs bind by picking from a
+    list and cannot name one that does not, so neither can this.  The unit
+    comes from the sensor rather than the caller, for the same reason.
+    """
+    log.info("cli system dashboard-bind: index=%d row=%d sensor=%s",
+             index, row, sensor_id)
+    known = {s.sensor_id: s for s in get_app().dispatch(ListSensors()).sensors}
+    if (sensor := known.get(sensor_id)) is None:
+        raise typer.BadParameter(
+            f"no sensor {sensor_id!r} on this machine — "
+            f"run `trcc system list-sensors` for the {len(known)} available",
+        )
+    with _dashboard_edit() as panels:
+        panel = _panel_at(panels, index)
+        binding = _row_at(panel, row)
+        panel.sensors[row] = SensorBinding(
+            label=binding.label or sensor.label or sensor_id,
+            sensor_id=sensor_id,
+            unit=sensor.unit,
+        )
+        typer.echo(f"Bound {panel.name!r} row {row} -> {sensor_id}")
+
+
+@app.command("dashboard-label")
+def dashboard_label(
+    index: int = typer.Argument(..., help="Panel index from `dashboard`."),
+    row: int = typer.Argument(..., help="Row within the panel (0-based)."),
+    name: str = typer.Argument(
+        ..., help=f"The row's name, at most {SensorBinding.LABEL_MAX} "
+                  'characters; "" clears it.'),
+) -> None:
+    """Name one dashboard row — the text beside its value (#223).
+
+    The Windows app gives every row a 12-character text box; this is that
+    box.  A blank name is allowed, as there.
+    """
+    log.info("cli system dashboard-label: index=%d row=%d name=%r",
+             index, row, name)
+    if len(name) > SensorBinding.LABEL_MAX:
+        raise typer.BadParameter(
+            f"{name!r} is {len(name)} characters — a row name is at most "
+            f"{SensorBinding.LABEL_MAX}",
+        )
+    with _dashboard_edit() as panels:
+        panel = _panel_at(panels, index)
+        binding = _row_at(panel, row)
+        typer.echo(f"Named {panel.name!r} row {row}: {binding.label!r} -> {name!r}")
+        binding.label = name
 
 
 @app.command("list-languages")
@@ -270,13 +456,27 @@ def doctor() -> None:
     raise typer.Exit(code=result.exit_code)
 
 
+def _to_a_terminal() -> bool:
+    """Whether this command's output is read on a terminal, not redirected."""
+    tty = sys.stdout.isatty()
+    log.debug("_to_a_terminal: %s", tty)
+    return tty
+
+
+#: ``-o -``: print the report instead, for a pipe.  Without ``-o`` it is a
+#: file the reporter attaches whole (``Paths.report_file``, the home folder):
+#: printed to the terminal it was cut by the scrollback -- #330's attachment
+#: began mid-log, every section above lost.
+_STDOUT = Path("-")
+
+
 @app.command("debug-report")
 def debug_report(
     output: Path | None = typer.Option(
         None, "--output", "-o",
         help=(
-            "Write the report to this path instead of stdout.  "
-            "Recommended when filing a GitHub issue — attach the file."
+            "Where to write the report (default trcc-report.txt in your home "
+            "folder) -- attach that file to a GitHub issue.  '-' prints it instead."
         ),
     ),
     log_lines: int = typer.Option(
@@ -284,18 +484,29 @@ def debug_report(
         help="How many trailing log lines to include (default 1000).",
     ),
 ) -> None:
-    """Generate a debug report bundle for GitHub issues."""
-    log.info(
-        "cli system debug-report: output=%s log_lines=%s", output, log_lines,
-    )
+    """Generate a debug report file to attach to a GitHub issue."""
+    log.info("cli system debug-report: output=%s log_lines=%s", output, log_lines)
+    to_terminal = output == _STDOUT
     result = get_app().dispatch(GenerateDebugReport(
-        output_path=output, log_tail_lines=log_lines,
+        output_path=None if to_terminal else output, log_tail_lines=log_lines,
+        to_report_file=not to_terminal,
     ))
-    if output is None:
+    if to_terminal:
         typer.echo(result.rendered_text)
+    elif result.ok:
+        typer.echo(f"{result.message}\nAttach that file to your GitHub issue.")
+        if not _to_a_terminal():
+            # #333: ``trcc report > file`` -- that file held these two lines
+            # and was attached as the report.  Said in it, and on stderr,
+            # which ``>`` leaves on the terminal.
+            notice = f"This output is not the report: attach {result.output_path}."
+            log.info("cli system debug-report: output redirected -- %s", notice)
+            typer.echo(notice)
+            typer.echo(f"trcc report: {notice}", err=True)
     else:
         typer.echo(result.message)
     if not result.ok:
+        log.warning("cli system debug-report: %s", result.message)
         raise typer.Exit(code=1)
 
 
@@ -315,27 +526,19 @@ def check_update() -> None:
 def upgrade(
     yes: bool = typer.Option(
         False, "--yes", "-y",
-        help="Skip confirmation and run the upgrade subprocess.",
+        help="Accepted for older scripts; nothing is run.",
     ),
     dry_run: bool = typer.Option(
         False, "--dry-run",
-        help="Print the command that would run, don't execute it.",
+        help="Accepted for older scripts; nothing is run.",
     ),
 ) -> None:
-    """Upgrade trcc-linux via the detected package manager."""
+    """Print the command that upgrades this TRCC install."""
     log.info("cli system upgrade: yes=%s dry_run=%s", yes, dry_run)
-    if not yes and not dry_run:
-        typer.echo("Refusing to run upgrade without --yes (sudo subprocess).")
-        typer.echo("Re-run with --dry-run to see the command, or --yes to confirm.")
-        raise typer.Exit(code=2)
-    r = get_app().dispatch(RunUpgrade(dry_run=dry_run))
+    r = get_app().dispatch(RunUpgrade())
     typer.echo(r.message)
-    if r.stdout:
-        typer.echo(r.stdout)
-    if r.stderr:
-        typer.echo(r.stderr, err=True)
     if not r.ok:
-        raise typer.Exit(code=r.exit_code or 1)
+        raise typer.Exit(code=1)
 
 
 @app.command("first-run-status")
@@ -455,7 +658,7 @@ def info(
 
 @app.command("hid-debug")
 def hid_debug(
-    key: str = typer.Argument(..., help="Device key, e.g. 0402:3922"),
+    key: DeviceKey,
 ) -> None:
     """Connect to *key* + print handshake details for a GitHub issue paste.
 
@@ -509,7 +712,6 @@ def led_debug(
     test pattern so you can confirm wire-up visually.
     """
     log.info("cli system led-debug: key=%s test_colors=%s", key, test_colors)
-    import signal
 
     from ...core.commands import ConnectDevice, EnableLedTestMode, LedSnapshot
 
@@ -542,16 +744,7 @@ def led_debug(
         typer.echo(result.message)
         if not result.ok:
             raise typer.Exit(code=1)
-        stopped = {"flag": False}
-
-        def _handle(*_args: object) -> None:
-            log.debug("_handle")
-            stopped["flag"] = True
-
-        signal.signal(signal.SIGINT, _handle)
-        signal.signal(signal.SIGTERM, _handle)
-        while not stopped["flag"]:
-            signal.pause()
+        wait_until_interrupted()
         stop = app_obj.dispatch(EnableLedTestMode(key=key, enabled=False))
         typer.echo(stop.message)
 
@@ -591,14 +784,15 @@ def list_endpoints() -> None:
     """Enumerate every HTTP route the REST API exposes.
 
     Builds the FastAPI app (no uvicorn) and walks its router so the
-    output reflects what ``trcc api`` / ``trcc serve`` would serve.
+    output reflects what ``trcc api`` / ``trcc serve`` would serve.  Routes
+    only, no App: ``build_app()`` bare found or STARTED the shared App -- USB
+    and all -- to print a list.
     """
     log.info("cli system list-endpoints")
-    from ...ui.api.main import build_app
+    from ...ui.api.main import api_routes, build_app
 
-    api_app = build_app()
     rows: list[tuple[str, str]] = []
-    for route in api_app.routes:
+    for route in api_routes(build_app(serve=False)):
         path = getattr(route, "path", "")
         methods = getattr(route, "methods", None) or set()
         for method in sorted(m for m in methods if m != "HEAD"):

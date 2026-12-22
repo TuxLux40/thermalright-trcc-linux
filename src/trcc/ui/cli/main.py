@@ -8,27 +8,71 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
+from typer.core import TyperGroup
 
-from ...core.commands import DaemonStatus, EnsureDaemon, StopDaemon
-from . import config, device, display, led, system, theme
-from ._ctx import dumps_json, get_app
+from ...core.commands import DaemonStatus, StopDaemon
+from . import config, device, display, led, module, system, theme
+from ._ctx import dumps_json, get_app, warn_blanking_panels
+
+if TYPE_CHECKING:
+    from ...core.results import ApiTlsResult
+
+from ..presentation.display_source import describe_game_mode, describe_source
 
 log = logging.getLogger(__name__)
 
+class _AsksTheApp(TyperGroup):
+    """A ``trcc`` group a module may add commands to.  Meeting a name it does
+    not have, it asks the App which modules it runs and adds their commands
+    -- an installed module is the App's to know, not this process's.  Only
+    then: a built-in command never waits on the App, so ``trcc daemon``,
+    ``kill`` and ``report`` never start or reach one."""
+
+    # Unannotated on purpose: the types come from TyperGroup.get_command, so
+    # they are Typer's own Click since 0.26 and the ``click`` package before --
+    # no annotation names both (2026-10-26: one naming ``click`` failed CI).
+    def get_command(self, ctx, cmd_name):
+        found = super().get_command(ctx, cmd_name)
+        if found is not None or ctx.resilient_parsing or cmd_name.startswith("-"):
+            return found
+        log.info("trcc %s: no %r here -- asking the App for its modules",
+                 ctx.info_name, cmd_name)
+        if not add_app_module_commands():
+            return None
+        # This group was built before they were added: find its twin in a
+        # tree built now, by the names that led here.
+        names: list[str] = []
+        at = ctx
+        while at.parent is not None:
+            names.append(str(at.info_name))
+            at = at.parent
+        group = typer.main.get_command(app)
+        # TyperGroup, not click.Group: a newer Typer (0.26, 0.27 measured)
+        # builds groups on a Click of its own, not the ``click`` package's.
+        for name in reversed(names):
+            group = group.commands.get(name) if isinstance(group, TyperGroup) else None
+        found = group.commands.get(cmd_name) if isinstance(group, TyperGroup) else None
+        log.debug("trcc %s: %r after asking -> %s", ctx.info_name, cmd_name,
+                  found is not None)
+        return found
+
+
 app = typer.Typer(
-    help="TRCC — Thermalright LCD/LED cooler control (clean-slate build).",
+    help="TRCC — Thermalright LCD/LED cooler control.",
     no_args_is_help=True,
     add_completion=False,
+    cls=_AsksTheApp,
 )
 
-app.add_typer(device.app, name="device")
-app.add_typer(display.app, name="display")
-app.add_typer(led.app, name="led")
-app.add_typer(system.app, name="system")
-app.add_typer(config.app, name="config")
-app.add_typer(theme.app, name="theme")
+app.add_typer(device.app, name="device", cls=_AsksTheApp)
+app.add_typer(display.app, name="display", cls=_AsksTheApp)
+app.add_typer(led.app, name="led", cls=_AsksTheApp)
+app.add_typer(system.app, name="system", cls=_AsksTheApp)
+app.add_typer(config.app, name="config", cls=_AsksTheApp)
+app.add_typer(theme.app, name="theme", cls=_AsksTheApp)
 
 
 @app.command("quickstart")
@@ -140,10 +184,9 @@ def qtgui(
         ),
     ),
 ) -> None:
-    """Launch the Qt-native GUI (clean-slate, layout-driven).
+    """Launch the Qt-native GUI (layout-driven).
 
-    This is the rebuild's GUI — built up over G1–G5 and used during
-    development.  See ``gui`` for the legacy Windows-style port.
+    See ``gui`` for the Windows-style one.
 
     ``--resume`` starts hidden in the tray, the same as ``gui``.  Without it
     qtgui could not be autostarted sanely: it would pop a window on every
@@ -163,6 +206,16 @@ def qtgui(
     # dies with "Failed to execute script" (#187).  SystemExit exits cleanly in
     # every context (frozen exe, console script, AND `python -m trcc qtgui`).
     raise SystemExit(launch(start_hidden=start_hidden))
+
+
+@app.command("hud")
+def hud() -> None:
+    """Launch hudgui -- the gui redesigned as a HUD: a chrome menu bar, the
+    live panel preview, and panels that drop down over it."""
+    _ensure_logging()   # same reason as gui() -- a direct entry point too
+    log.info("cli hud")
+    from .._uis import HudUI
+    raise SystemExit(HudUI.launch())
 
 
 @app.command("gui")
@@ -185,12 +238,7 @@ def gui(
         ),
     ),
 ) -> None:
-    """Launch the legacy Windows-style GUI (port in progress).
-
-    Today's shell hosts the device sidebar + a diagnostic content
-    area — enough to prove the legacy-on-next/-bus pattern end to
-    end on real hardware.  Real feature panels (LCD handler, theme
-    settings, mask, video, LED) land in subsequent passes.
+    """Launch the Windows-style GUI.
 
     ``--resume`` starts hidden in the tray (XDG autostart-on-login);
     bare ``trcc gui`` shows the window.
@@ -216,8 +264,8 @@ def gui(
     log.info("cli gui: start_hidden=%s decorated=%s", start_hidden, want_frame)
     from ..gui import launch
     # SystemExit (not typer.Exit) — see qtgui above: this is a direct entry
-    # point too (the Windows trcc-gui.exe calls gui() outside typer), so
-    # typer.Exit would escape unhandled and crash the frozen build (#187).
+    # point too (the trcc-gui / trcc-lcd console scripts call gui() outside
+    # typer), so typer.Exit would escape unhandled (#187).
     raise SystemExit(launch(start_hidden=start_hidden, decorated=want_frame))
 
 
@@ -243,6 +291,18 @@ def api(
             "token.  Requires --token."
         ),
     ),
+    tls: bool = typer.Option(
+        False, "--tls",
+        help=(
+            "Serve HTTPS with a self-signed certificate, made once and kept "
+            "in the config directory.  Its SHA-256 fingerprint is printed so "
+            "a client can pin it."
+        ),
+    ),
+    tls_cert: Path | None = typer.Option(
+        None, "--tls-cert", help="Your own certificate (PEM).  Needs --tls-key; implies --tls."),
+    tls_key: Path | None = typer.Option(
+        None, "--tls-key", help="Your own private key (PEM).  Needs --tls-cert; implies --tls."),
 ) -> None:
     """Launch the REST API (FastAPI + uvicorn).
 
@@ -262,9 +322,31 @@ def api(
         "cli api: host=%s port=%s token_set=%s pair=%s",
         host, port, token is not None, pair,
     )
+    import importlib
     import secrets
 
-    from ..api.main import configure_auth, serve, set_pairing_code
+    try:
+        from ..api.main import configure_auth, serve, set_pairing_code
+
+        # The server itself, which ``ApiUI.run`` imports only once a session
+        # is up: a broken one must stop here, before any panel is touched.
+        importlib.import_module("uvicorn")
+    except Exception as e:
+        # ``Exception``, not ``ImportError``: pydantic refuses a pydantic-core
+        # of another version with ``SystemError`` (#348).  The traceback goes
+        # to the log file, where ``trcc report`` finds it; the terminal gets
+        # the cause and where the fix is.  INFO, because the terminal prints
+        # WARNING and up: ``log.exception`` put the traceback straight back
+        # on it (caught by the test, 2026-12-06).
+        log.info("cli api: the REST API's libraries did not load",
+                 exc_info=True)
+        typer.secho(
+            f"The REST API cannot start: {type(e).__name__}: {e}\n"
+            "Run `trcc doctor` -- its api-stack line says how to fix it.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(code=1) from e
 
     is_loopback = host in {"127.0.0.1", "localhost", "::1"}
     resolved_token: str | None = token
@@ -301,12 +383,36 @@ def api(
         typer.echo(f"Pairing code: {code}  (POST /pair?code={code})")
         typer.echo("")
 
+    tls_files = _api_tls(host, tls, tls_cert, tls_key)
+    scheme = "https" if tls_files else "http"
     if host in ("0.0.0.0", "::"):
         from ...adapters.infra.network import get_lan_ip
         lan_ip = get_lan_ip()
-        typer.echo(f"API reachable at: http://{lan_ip}:{port}")
-    serve(host=host, port=port)
+        typer.echo(f"API reachable at: {scheme}://{lan_ip}:{port}")
+    if tls_files:
+        typer.echo(f"TLS certificate SHA-256: {tls_files.fingerprint}")
+    # uvicorn's own "running on" line now goes to the log like every other
+    # record, which the terminal shows only at -v — so say it here.
+    typer.echo(f"Serving on {scheme}://{host}:{port} (Ctrl-C to stop)")
+    serve(host=host, port=port, tls=tls_files)
 
+
+def _api_tls(host: str, tls: bool, cert: Path | None,
+             key: Path | None) -> ApiTlsResult | None:
+    """The TLS files ``trcc api`` serves: the user's, a self-signed pair, or none.
+
+    ``--tls-cert`` and ``--tls-key`` come together or not at all; either one
+    means TLS.  The files come from ``ProvideApiTls`` — this UI never touches
+    the certificate or the network itself.
+    """
+    log.info("_api_tls: host=%s tls=%s cert=%s key=%s", host, tls, cert, key)
+    if (cert is None) != (key is None):
+        typer.echo("ERROR: --tls-cert and --tls-key go together.", err=True)
+        raise typer.Exit(code=2)
+    if not (tls or cert):
+        return None
+    from ...core.commands import ProvideApiTls
+    return get_app().dispatch(ProvideApiTls(bind_host=host, cert=cert, key=key))
 
 @app.command("serve")
 def serve(
@@ -320,6 +426,18 @@ def serve(
         False, "--pair",
         help="Same semantics as `trcc api --pair` — see `trcc api --help`.",
     ),
+    tls: bool = typer.Option(
+        False, "--tls",
+        help=(
+            "Serve HTTPS with a self-signed certificate, made once and kept "
+            "in the config directory.  Its SHA-256 fingerprint is printed so "
+            "a client can pin it."
+        ),
+    ),
+    tls_cert: Path | None = typer.Option(
+        None, "--tls-cert", help="Your own certificate (PEM).  Needs --tls-key; implies --tls."),
+    tls_key: Path | None = typer.Option(
+        None, "--tls-key", help="Your own private key (PEM).  Needs --tls-cert; implies --tls."),
 ) -> None:
     """Alias for ``trcc api`` — launches the REST API + uvicorn.
 
@@ -330,7 +448,8 @@ def serve(
         "cli serve: host=%s port=%s token_set=%s pair=%s",
         host, port, token is not None, pair,
     )
-    api(host=host, port=port, token=token, pair=pair)
+    api(host=host, port=port, token=token, pair=pair, tls=tls,
+        tls_cert=tls_cert, tls_key=tls_key)
 
 
 @app.command("daemon")
@@ -338,35 +457,38 @@ def daemon() -> None:
     """Run the background daemon that owns USB + serves CLI/API clients.
 
     One process per user.  Binds a Unix socket at
-    ``$XDG_RUNTIME_DIR/trcc.sock`` and serves Commands until
-    SIGTERM / SIGINT or a remote ``trcc kill``.  Sets
-    ``TRCC_DAEMON=1`` to route clients through this daemon.
+    ``$XDG_RUNTIME_DIR/trcc.sock`` (``~/.cache/trcc.sock`` where that is
+    unset, e.g. macOS) and serves Commands until
+    SIGTERM / SIGINT or a remote ``trcc kill``.  This is the shared App:
+    every other trcc command and window finds it and uses it, and the first
+    one to need it starts it when none is running.
     """
     log.info("cli daemon")
     from ...daemon import run_daemon
     raise typer.Exit(code=run_daemon())
 
 
-@app.command("ensure-daemon")
-def ensure_daemon_cmd(
-    timeout: float = typer.Option(
-        10.0, "--timeout", help="Seconds to wait for a spawned daemon."),
+@app.command("service", hidden=True)
+def service(
+    foreground: bool = typer.Option(
+        False, "--foreground",
+        help="Serve in this terminal (elevated) instead of under Windows.",
+    ),
 ) -> None:
-    """Start the background daemon if it is not already running.
+    """Windows only: TRCC's SYSTEM service, which drives SCSI panels and
+    reads PawnIO for an App that is not running as administrator.
 
-    *Is the daemon up?  No — create it.  Yes — nothing to do.*  Idempotent, so
-    a script can run it unconditionally before dispatching rather than probing
-    first and racing between the probe and the spawn.
-
-    Worth doing before a batch of commands: the daemon owns USB, the sensor
-    poll and the render loop, so every client that talks to it does that work
-    zero times instead of once each.
+    The installer registers ``trcc-gui.exe service``; Windows starts it.
     """
-    log.info("cli ensure-daemon: timeout=%s", timeout)
-    result = get_app().dispatch(EnsureDaemon(timeout=timeout))
-    typer.echo(result.message)
-    if not result.ok:
-        raise typer.Exit(code=1)
+    log.info("cli service: foreground=%s", foreground)
+    from ...adapters.system.win_service import NOT_STARTED_BY_WINDOWS, run_service
+    code = run_service(foreground=foreground)
+    if code == NOT_STARTED_BY_WINDOWS:
+        typer.echo("This is the TRCC Windows service.  To test it in this "
+                   "terminal: trcc service --foreground", err=True)
+    elif code:
+        typer.echo("The TRCC service exists on Windows only.", err=True)
+    raise typer.Exit(code=code)
 
 
 @app.command("kill")
@@ -400,21 +522,37 @@ def status(
         DiscoverDevices,
         LcdSnapshot,
         LedSnapshot,
+        ListDevices,
     )
     from ...core.models import Kind
+    from ._ctx import daemon_owns_the_panels
 
     app_obj = get_app()
     app_snap = app_obj.dispatch(ControlCenterSnapshot())
-    discovery = app_obj.dispatch(DiscoverDevices())
+    if daemon_owns_the_panels(app_obj):
+        # The shared App has attached everything already.  Discovering here
+        # scanned USB -- a control transfer to every panel it was streaming
+        # to -- and announced each device to every open window.
+        attached = app_obj.dispatch(ListDevices()).devices
+        units = [(e.key, e.kind == Kind.LED.value, e.product) for e in attached]
+    else:
+        # In-process, nothing is attached until a scan, and no other process
+        # is driving the panels.  No handshake either, so the name is the
+        # catalog's guess for the USB id -- and says so (#176).
+        units = [(k, p.kind == Kind.LED, f"{p.product} (catalog)")
+                 for k, p in app_obj.dispatch(DiscoverDevices()).units()]
+    log.info("cli status: %d device(s)", len(units))
 
-    lcd_keys = [p.key for p in discovery.products if p.kind != Kind.LED]
-    led_keys = [p.key for p in discovery.products if p.kind == Kind.LED]
+    names = {k: name for k, _, name in units}
+    lcd_keys = [k for k, is_led, _ in units if not is_led]
+    led_keys = [k for k, is_led, _ in units if is_led]
     lcd_snaps = [app_obj.dispatch(LcdSnapshot(key=k)) for k in lcd_keys]
     led_snaps = [app_obj.dispatch(LedSnapshot(key=k)) for k in led_keys]
 
     if json_output:
         payload = {
             "app": dataclasses.asdict(app_snap),
+            "names": names,
             "lcd_devices": [dataclasses.asdict(s) for s in lcd_snaps],
             "led_devices": [dataclasses.asdict(s) for s in led_snaps],
         }
@@ -435,15 +573,19 @@ def status(
     for i, s in enumerate(lcd_snaps):
         typer.echo("")
         typer.echo(f"─ LCD {i} [{lcd_keys[i]}] ─────────────────────────")
+        typer.echo(f"  device:           {names[lcd_keys[i]]}")
         typer.echo(f"  orientation:      {s.orientation}")
         typer.echo(f"  brightness:       {s.brightness}%")
         typer.echo(f"  current theme:    {s.current_theme}")
         typer.echo(f"  overlay enabled:  {s.overlay_enabled}")
         typer.echo(f"  fit mode:         {s.fit_mode}")
+        typer.echo(f"  game mode:        {describe_game_mode(s.game_enabled, s.game_threshold)}")
+        typer.echo(f"  showing:          {describe_source(s.display_source, s.background_mode, s.media_player_uri, s.module_title)}")
 
     for i, s in enumerate(led_snaps):
         typer.echo("")
         typer.echo(f"─ LED {i} [{led_keys[i]}] ─────────────────────────")
+        typer.echo(f"  device:      {names[led_keys[i]]}")
         typer.echo(f"  mode:        {s.mode}")
         typer.echo(
             f"  color:       #{s.color[0]:02x}{s.color[1]:02x}{s.color[2]:02x}",
@@ -464,7 +606,7 @@ def daemon_status() -> None:
     """
     log.info("cli daemon-status")
     result = get_app().dispatch(DaemonStatus())
-    typer.echo(f"{result.message} (socket: {result.socket_path}).")
+    typer.echo(f"{result.message} ({result.socket_path}).")
     if not result.running:
         raise typer.Exit(code=1)
 
@@ -504,27 +646,67 @@ def shell() -> None:
 # =========================================================================
 
 
+@app.command("dispatch", rich_help_panel="Diagnostics")
+def _dispatch(
+    command: str = typer.Argument("", help="The Command's name, e.g. RamLighting"),
+    fields: list[str] = typer.Argument(
+        None, help="field=value -- a value is JSON when it parses (5, true, "
+                   "[1, 2]), text otherwise"),
+    as_json: bool = typer.Option(False, "--json", help="The whole Result, as JSON."),
+    listing: bool = typer.Option(False, "--list", help="List every Command."),
+) -> None:
+    """Run any Command by name -- TRCC's or any module's -- as the App's
+    socket does.  ``--list`` shows them all, with their fields."""
+    import json
+
+    from ...ipc import encode_result
+    from .. import _dispatch_door as door
+
+    log.info("cli dispatch: %s %s list=%s", command, fields, listing)
+    if listing or not command:
+        for cls in door.known().values():
+            entry = door.describe(cls)
+            args = " ".join(f"{k}=<{v}>" for k, v in entry["fields"].items())
+            typer.echo(f"{entry['command']} {args}".rstrip())
+        return
+    kwargs: dict[str, object] = {}
+    for item in fields or []:
+        name, sep, raw = item.partition("=")
+        if not sep:
+            raise typer.BadParameter(f"{item!r} is not field=value")
+        kwargs[name] = door.parse_value(raw)
+    try:
+        cmd = door.build(command, kwargs)
+    except ValueError as e:
+        raise typer.BadParameter(str(e)) from e
+    result = get_app().dispatch(cmd)
+    if as_json:
+        typer.echo(json.dumps(encode_result(result), indent=2, default=str))
+    else:
+        typer.echo(getattr(result, "message", "") or type(result).__name__)
+        for key, value in encode_result(result).items():
+            if key not in ("type", "ok", "message") and value not in (None, "", [], {}):
+                typer.echo(f"  {key}: {getattr(value, 'value', value)}")
+    if not getattr(result, "ok", True):
+        raise typer.Exit(code=1)
+
+
 @app.command("report", rich_help_panel="Diagnostics")
 def _alias_report(
     output: Path | None = typer.Option(
         None, "--output", "-o",
-        help="Write the report to this path instead of stdout.",
+        help="Where to write the report (default trcc-report.txt in your home "
+             "folder) -- attach that file to a GitHub issue.  '-' prints it instead.",
     ),
     log_lines: int = typer.Option(
         1000, "--log-lines",
         help="How many trailing log lines to include.",
     ),
 ) -> None:
-    """Alias for `trcc system debug-report` — full diagnostic dump."""
+    """Alias for `trcc system debug-report` — the report file for an issue."""
     log.info("cli report: output=%s log_lines=%s", output, log_lines)
-    from ...core.commands import GenerateDebugReport
-    result = get_app().dispatch(GenerateDebugReport(
-        output_path=output, log_tail_lines=log_lines,
-    ))
-    if output is None:
-        typer.echo(result.rendered_text)
-    else:
-        typer.echo(result.message)
+    from .system import debug_report
+    debug_report(output=output, log_lines=log_lines)
 
 
 @app.command("detect", rich_help_panel="Diagnostics")
@@ -559,6 +741,33 @@ def _version() -> None:
     typer.echo(f"trcc {__version__}")
 
 
+@app.command("thanks")
+def _thanks() -> None:
+    """Thank the open-source work TRCC is built on."""
+    log.info("cli thanks")
+    from ...core.credits import GROUPS, INSPIRATIONS, WE_LOVE, WHAT_TRCC_DOES
+    typer.echo()
+    typer.secho("  Inspired by", fg="yellow", bold=True)
+    for person in INSPIRATIONS:
+        typer.echo("    " + typer.style(person.name, bold=True) + f" -- {person.did}")
+    typer.echo()
+    typer.echo(f"  {WHAT_TRCC_DOES}")
+    typer.echo()
+    typer.secho(f"  {WE_LOVE}", bold=True)
+    for title, credits in GROUPS:
+        typer.echo()
+        typer.secho(f"  {title}", fg="yellow", bold=True)
+        for credit in credits:
+            who = ", ".join(part for part in (credit.author, credit.licence) if part)
+            typer.echo("    " + typer.style(credit.name, fg="cyan", bold=True)
+                       + (typer.style(f"  {who}", dim=True) if who else ""))
+            if credit.used_for:
+                typer.echo(f"        {credit.used_for}")
+            if credit.licence_url:
+                typer.secho(f"        {credit.licence_url}", dim=True)
+    typer.echo()
+
+
 def _version_callback(value: bool) -> None:
     """Eager ``--version`` handler — prints and exits before any subcommand.
 
@@ -583,6 +792,7 @@ def _version_callback(value: bool) -> None:
 
 @app.callback()
 def _root(
+    ctx: typer.Context,
     verbose: int = typer.Option(
         0, "--verbose", "-v", count=True,
         help="Terminal log verbosity: -v INFO (major milestones), "
@@ -622,13 +832,19 @@ def _root(
     written either way.
     """
     log.debug("_root: verbose=%s version=%s", verbose, version)
+    # One exit hook for every subcommand: the only face that stops sending
+    # after one frame is this one, so it is the one that must say so (#228).
+    ctx.call_on_close(warn_blanking_panels)
     from ...adapters.infra.logging import ensure_configured
     from ...core.logs import levels_for
 
     # ``force``: the root callback OWNS verbosity, so it always configures.
     # Every other entry point calls ``ensure_configured()`` bare and the guard
     # keeps a bare call from downgrading this one.
-    ensure_configured(verbose, force=True)
+    # The log lives with the platform the CLI builds its App on: the host's
+    # in production, the mock's under ``dev/mock_cli.py``.
+    from ._ctx import platform_override
+    ensure_configured(verbose, force=True, platform=platform_override())
     levels = levels_for(verbose)
     # Logged AFTER configuration, so it lands in every report: a reader can see
     # which rung produced the file they are holding without asking.
@@ -639,9 +855,72 @@ def _root(
     )
 
 
+#: The groups a module's commands may join, by name -- ``""`` is the top level.
+_GROUPS: dict[str, typer.Typer] = {
+    "": app, "device": device.app, "display": display.app, "led": led.app,
+    "system": system.app, "config": config.app, "theme": theme.app,
+    # ``trcc system modules``: where a module about modules adds its own.
+    "system modules": module.app,
+}
+#: The modules whose commands are in already.
+_ADDED: set[str] = set()
+
+
+def add_module_commands(keys: list[str] | None = None) -> list[str]:
+    """The commands of each module in *keys* -- by default those that ship
+    with TRCC -- into the group each names (``ui/cli/``'s ``GROUP`` and
+    ``COMMANDS``), on or off: an off module's command still runs, and the App
+    says it is off.  Each module once; a name already taken in its group is
+    refused and logged.  The modules added now, by key."""
+    from .._module_faces import contribution, installed
+
+    added: list[str] = []
+    for key in installed() if keys is None else keys:
+        if key in _ADDED:
+            continue
+        commands = contribution(key, "cli", "COMMANDS")
+        if commands is None:
+            continue
+        name = contribution(key, "cli", "GROUP")
+        group = _GROUPS.get(name) if isinstance(name, str) else None
+        if group is None:
+            log.error("module %s: no trcc group %r for its commands", key, name)
+            continue
+        taken = {c.name for c in group.registered_commands}
+        for command in commands.registered_commands:
+            if command.name in taken:
+                log.error("module %s: trcc command %r is taken -- not added",
+                          key, command.name)
+                continue
+            group.registered_commands.append(command)
+        _ADDED.add(key)
+        added.append(key)
+    log.info("add_module_commands: %s", added)
+    return added
+
+
+def add_app_module_commands() -> list[str]:
+    """The commands of every module the App runs, on or off -- asked of the
+    App, with the user's modules folder searched so they import.  The
+    modules added now, by key."""
+    from .._module_faces import listed, search_user_folder
+    from . import _ctx
+
+    search_user_folder(_ctx._platform_override)
+    added = add_module_commands(listed(get_app()))
+    log.info("add_app_module_commands: %s", added)
+    return added
+
+
+add_module_commands()
+
+
 def main() -> None:
     """Entry point for console_scripts and python -m trcc.ui.cli."""
     log.debug("main")
+    # Again, now every import has finished: one done while a module's own
+    # ``ui/cli`` was half-loaded skipped it (that module is not marked added).
+    add_module_commands()
     app()
 
 

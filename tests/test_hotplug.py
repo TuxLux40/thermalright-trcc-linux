@@ -24,6 +24,7 @@ from trcc.core.events import (
     DeviceDetached,
     EventBus,
 )
+from trcc.core.models import Theme
 
 from .conftest import FakePlatform
 
@@ -55,10 +56,10 @@ def test_app_start_hotplug_calls_platform_monitor(tmp_path: Path) -> None:
     app = App(platform=platform)
     monitor = platform.hotplug()
 
-    app.start_hotplug()
+    app.connections.start_hotplug()
     assert monitor.is_running is True
 
-    app.stop_hotplug()
+    app.connections.stop_hotplug()
     assert monitor.is_running is False
 
 
@@ -67,12 +68,12 @@ def test_app_start_hotplug_is_idempotent(tmp_path: Path) -> None:
     platform = FakePlatform(tmp_path)
     app = App(platform=platform)
 
-    app.start_hotplug()
-    app.start_hotplug()        # second call — no-op
+    app.connections.start_hotplug()
+    app.connections.start_hotplug()        # second call — no-op
 
     # Verify by looking at the App-internal flag (the FakeMonitor's is_running
     # would be True regardless; the contract is about the App layer)
-    assert app._hotplug_started is True
+    assert app.connections._hotplug_started is True
 
 
 def test_app_close_stops_hotplug(tmp_path: Path) -> None:
@@ -80,7 +81,7 @@ def test_app_close_stops_hotplug(tmp_path: Path) -> None:
     app = App(platform=platform)
     monitor = platform.hotplug()
 
-    app.start_hotplug()
+    app.connections.start_hotplug()
     app.close()
 
     assert monitor.is_running is False
@@ -247,15 +248,109 @@ def test_linux_monitor_ignores_non_addremove_actions() -> None:
 def test_linux_monitor_skips_when_pyudev_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No pyudev installed → start() logs + returns; no thread spawned."""
+    """No pyudev installed → start() logs + returns; no udev thread.
+
+    D-Bus is stubbed as well.  Without pyudev the monitor still starts the
+    logind suspend/resume listener, and unstubbed that attached to the REAL
+    system bus on any host with dbus-python and left its thread running after
+    the test -- found by the thread guard in ``conftest``.
+    """
     from trcc.adapters.system import _hotplug as hotplug_mod
 
     monkeypatch.setattr(hotplug_mod, "_import_pyudev", lambda: None)
+    monkeypatch.setattr(hotplug_mod, "_import_dbus_glib", lambda: None)
 
     monitor = LinuxHotplugMonitor()
     monitor.start(EventBus())
 
     assert monitor.is_running is False
+
+
+# ── A venv borrows the distro's dbus-python + PyGObject (2026-12-02) ──
+#
+# pip cannot build them, and ``--system-site-packages`` let pip skip PySide6
+# on Debian, so a venv looks beside the Python it was made from at run time.
+
+def test_a_venv_appends_only_new_existing_base_folders_at_the_end(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The venv's own packages stay first; a folder already on the path or
+    absent from disk is not added.  MUTATION CHECK: ``insert(0, ...)`` instead
+    of ``extend`` fails the order assertion."""
+    import sys
+
+    from trcc.adapters.system import _hotplug as hotplug_mod
+
+    dist, on_path, absent = tmp_path / "dist", tmp_path / "on_path", tmp_path / "absent"
+    dist.mkdir()
+    on_path.mkdir()
+    monkeypatch.setattr(sys, "prefix", "/home/u/venv")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(sys, "path", ["/home/u/venv/site", str(on_path)])
+    asked: list[list[str]] = []
+
+    def base_folders(prefixes: list[str]) -> list[str]:
+        asked.append(prefixes)
+        return [str(dist), str(on_path), str(absent)]
+
+    monkeypatch.setattr(hotplug_mod.site, "getsitepackages", base_folders)
+
+    assert hotplug_mod._borrow_base_site_packages() == [str(dist)]
+    assert asked == [["/usr"]]
+    assert sys.path == ["/home/u/venv/site", str(on_path), str(dist)]
+
+
+def test_outside_a_venv_nothing_is_borrowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from trcc.adapters.system import _hotplug as hotplug_mod
+
+    monkeypatch.setattr(sys, "prefix", "/usr")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(sys, "path", ["/usr/lib/python3/dist-packages"])
+
+    assert hotplug_mod._borrow_base_site_packages() == []
+    assert sys.path == ["/usr/lib/python3/dist-packages"]
+
+
+def _imports_after_a_borrow(monkeypatch: pytest.MonkeyPatch,
+                            borrowed: list[str]) -> list[str]:
+    """Stub the imports to fail once, then succeed; return the call log."""
+    from trcc.adapters.system import _hotplug as hotplug_mod
+
+    calls: list[str] = []
+
+    def imports() -> tuple[object, object, object]:
+        calls.append("import")
+        if calls.count("import") == 1:
+            raise ImportError("No module named 'dbus'")
+        return ("dbus", "GLib", "DBusGMainLoop")
+
+    def borrow() -> list[str]:
+        calls.append("borrow")
+        return borrowed
+
+    monkeypatch.setattr(hotplug_mod, "_import_dbus_glib_modules", imports)
+    monkeypatch.setattr(hotplug_mod, "_borrow_base_site_packages", borrow)
+    return calls
+
+
+def test_a_failed_import_retries_once_after_a_borrow(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from trcc.adapters.system import _hotplug as hotplug_mod
+
+    calls = _imports_after_a_borrow(monkeypatch, ["/usr/lib/python3/dist-packages"])
+    assert hotplug_mod.load_dbus_glib() == ("dbus", "GLib", "DBusGMainLoop")
+    assert calls == ["import", "borrow", "import"]
+
+
+def test_nothing_to_borrow_keeps_the_import_error(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from trcc.adapters.system import _hotplug as hotplug_mod
+
+    calls = _imports_after_a_borrow(monkeypatch, [])
+    with pytest.raises(ImportError, match="No module named 'dbus'"):
+        hotplug_mod.load_dbus_glib()
+    assert calls == ["import", "borrow"]
 
 
 # ── App reaction to hotplug events (#254, #246) ──────────────────────
@@ -348,7 +443,8 @@ def test_detach_keeps_content_so_the_panel_repaints_on_replug(
     runtime / media — otherwise the panel comes back blank (the same choice
     _on_system_resumed makes)."""
     app = _connected_app(tmp_path)
-    app.active_themes[_REPLUG_KEY] = object()
+    app.active_themes[_REPLUG_KEY] = Theme(
+        name="T", path=Path("/nonexistent"), resolution=(320, 320))
 
     _detach(app)
 

@@ -5,7 +5,7 @@ A modal :class:`QDialog` over the ``ExportVideoClip`` Command:
 * Frame preview (single ffmpeg seek per scrub).
 * Timeline with in/out handles + click-to-seek.
 * Time labels (current / duration / clip start / clip end).
-* Fit-width / fit-height / rotate / preview-play / export buttons.
+* Fit (auto / width / height / stretch), rotate, preview-play, export.
 * Progress bar fed by ``VideoExportProgress`` events.
 
 The dialog never blocks the GUI, and no longer owns a thread to
@@ -21,22 +21,22 @@ reads :meth:`output_path` to find it.  Cancel returns ``None``.
 from __future__ import annotations
 
 import logging
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QBrush,
     QColor,
     QImage,
     QPainter,
     QPen,
     QPixmap,
-    QTransform,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -47,27 +47,37 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...core.commands import ExportVideoClip, ProbeVideoDuration
+from ...core.commands import DeviceCanvas, ExportVideoClip, ProbeVideoDuration
+from ...core.logs import per_frame
 from ...core.models import (
-    ZT_FPS as EXPORT_FPS,
+    CUTTER_DEFAULT_FPS,
+    CUTTER_FPS_CHOICES,
+    FitMode,
+    VideoExportRequest,
 )
 from ...core.models import (
     ZT_MAX_DURATION_MS as MAX_DURATION_MS,
 )
+from ..presentation.clip_preview import ClipPreview
 
 if TYPE_CHECKING:
-    from ...app import App
+    from ...core.ports import CommandBus
     from ..bus_bridge import BusBridge
 
 log = logging.getLogger(__name__)
+frame_log = per_frame(__name__)
 
 
-_PREVIEW_W = 480
-_PREVIEW_H = 300
+#: The preview is sized to the PANEL's aspect (see ``_resize_preview``);
+#: these bound it.  It used to be the shape itself, so a 320x320 or a
+#: portrait 480x854 panel was previewed inside a fixed landscape rectangle.
+_PREVIEW_MAX_W = 480
+_PREVIEW_MAX_H = 300
 _TIMELINE_W = 480
 _TIMELINE_H = 22
 _HANDLE_W = 12
-_FRAME_INTERVAL_MS = int(1000 / EXPORT_FPS)
+#: How often a pending still is checked for -- the C#'s 15 ms Form1 timer.
+_STILL_POLL_MS = 15
 
 
 def _format_ms(ms: int) -> str:
@@ -137,7 +147,7 @@ class _TimelineBar(QWidget):
     # ── Painting ─────────────────────────────────────────────────────
 
     def paintEvent(self, event) -> None:
-        log.debug("paintEvent: event=%s", event)
+        frame_log.debug("paintEvent: event=%s", event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(QColor("#555"), 1))
@@ -221,7 +231,7 @@ class VideoCropDialog(QDialog):
 
     def __init__(
         self,
-        app: App,
+        app: CommandBus,
         bus: BusBridge,
         key: str,
         parent: QWidget | None = None,
@@ -233,6 +243,13 @@ class VideoCropDialog(QDialog):
 
         self._app = app
         self._bus = bus
+        self._fit_mode: FitMode | None = None
+        #: The clip's frame rate, 15 or 24 -- the C#'s originalImageHz.
+        self._fps = CUTTER_DEFAULT_FPS
+        #: The panel's NATIVE canvas, asked of the bus rather than derived
+        #: here.  ``(0, 0)`` means unknown, and the preview then falls back to
+        #: a plain contain-fit -- exactly what it did before it composed.
+        self._canvas: tuple[int, int] = (0, 0)
         self._key = key
         self._video_path: Path | None = None
         self._duration_ms = 0
@@ -245,10 +262,15 @@ class VideoCropDialog(QDialog):
         #: track a stranger's progress bar.
         self._token = ""
         self._playing = False
-        self._play_pos_ms = 0
+        # The App runs the preview's ffmpeg (ClipPreview asks it); the timer
+        # only picks up what it has ready -- frames while playing, else one still.
+        self._clip = ClipPreview(app)
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
         self._build()
+        # Before any frame: the preview is shaped by the PANEL, so it must
+        # know the panel before it draws anything.
+        self._resolve_canvas()
         # Queued: the runner publishes from its worker thread, and a Qt
         # widget may only be touched on the main one.
         self._bus.video_export_progress.connect(
@@ -276,6 +298,7 @@ class VideoCropDialog(QDialog):
             log.warning("load_video: %s — %s", path, probe.message)
             self._info.setText(f"{path.name}: {probe.message}")
             return False
+        self._clip.stop()                  # a new clip: the old preview ends
         self._target_label.setText(f"Source: {path.name}")
         self._duration_label.setText(_format_ms(self._duration_ms))
         self._timeline.set_range(self._duration_ms)
@@ -303,12 +326,48 @@ class VideoCropDialog(QDialog):
         self._play_action = QAction("Play", self)
         self._play_action.triggered.connect(self._toggle_play)
         toolbar.addAction(self._play_action)
+        toolbar.addSeparator()
+
+        # Four EXCLUSIVE actions rather than gui's two one-way buttons.  gui
+        # sets WIDTH or HEIGHT and can never get back to the auto fit, and
+        # neither skin could reach STRETCH at all -- the Command has carried
+        # all four states since #291.  QActionGroup owns the exclusivity, so
+        # there is no branch here to get wrong, and the checked action SHOWS
+        # the live mode, which momentary buttons cannot.
+        self._fit_group = QActionGroup(self)
+        self._fit_group.setExclusive(True)
+        for label, mode, tip in (
+            ("Auto", None, "Scale inside the panel — never crops"),
+            ("Fit width", FitMode.WIDTH,
+             "Pin the width to the panel; crop top/bottom overflow"),
+            ("Fit height", FitMode.HEIGHT,
+             "Pin the height to the panel; crop left/right overflow"),
+            ("Stretch", FitMode.STRETCH,
+             "Fill both axes, distorting the aspect"),
+        ):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setToolTip(tip)
+            act.setData(mode)
+            act.setChecked(mode is None)
+            self._fit_group.addAction(act)
+            toolbar.addAction(act)
+        self._fit_group.triggered.connect(self._on_fit_changed)
+
+        # The C#'s two frame-rate buttons (UCVideoCut.cs:2712-2723).  A combo
+        # in the clock row, not the toolbar: there the second rate fell into
+        # the overflow menu at the dialog's width, where nobody sees it.
+        self._fps_box = QComboBox(self)
+        for fps in CUTTER_FPS_CHOICES:
+            self._fps_box.addItem(f"{fps} fps", fps)
+        self._fps_box.setCurrentIndex(CUTTER_FPS_CHOICES.index(self._fps))
+        self._fps_box.currentIndexChanged.connect(self._on_fps_changed)
 
         self._target_label = QLabel("Target: (load a video)", self)
         self._target_label.setStyleSheet("color: #aaa;")
 
         self._preview = QLabel(self)
-        self._preview.setFixedSize(_PREVIEW_W, _PREVIEW_H)
+        self._preview.setFixedSize(_PREVIEW_MAX_W, _PREVIEW_MAX_H)
         self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._preview.setStyleSheet(
             "background-color: #000; border: 1px solid #333;",
@@ -333,6 +392,9 @@ class VideoCropDialog(QDialog):
         clock_row.addWidget(QLabel("Cursor:", self))
         clock_row.addWidget(self._current_label)
         clock_row.addStretch(1)
+        clock_row.addWidget(QLabel("Frame rate:", self))
+        clock_row.addWidget(self._fps_box)
+        clock_row.addStretch(1)
         clock_row.addWidget(QLabel("Duration:", self))
         clock_row.addWidget(self._duration_label)
 
@@ -351,6 +413,8 @@ class VideoCropDialog(QDialog):
         self._info = QLabel("", self)
         self._info.setStyleSheet("color: #aaa;")
         self._info.setWordWrap(True)
+        # Selectable: a preview that cannot play names a command to copy.
+        self._info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self._buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -378,39 +442,80 @@ class VideoCropDialog(QDialog):
 
     # ── Frame preview (ffmpeg seek) ──────────────────────────────────
 
+    def _resolve_canvas(self) -> None:
+        """Ask the bus for the panel's native pixels, once per dialog.
+
+        NOT :class:`PreviewSize`: that folds the user orientation and the
+        composed theme canvas because it answers "how big do I DRAW this",
+        while a ``.zt`` is authored at the panel's own pixels and the firmware
+        mounts it.  Sizing the preview from the drawing answer is how a
+        preview and its export come to disagree (#291).
+        """
+        result = self._app.dispatch(DeviceCanvas(key=self._key))
+        if not result.ok:
+            log.warning("_resolve_canvas: no canvas for %s — preview will "
+                        "contain-fit without composing", self._key)
+            return
+        self._canvas = (result.width, result.height)
+        log.info("_resolve_canvas: %s -> %dx%d (from %s)",
+                 self._key, result.width, result.height, result.source)
+        self._resize_preview()
+
+    def _resize_preview(self) -> None:
+        """Shape the preview to the PANEL, bounded by the max box.
+
+        A fixed 480x300 label previewed a 320x320 or a portrait 480x854 panel
+        inside a landscape rectangle, so the user could not see the shape they
+        were authoring for.
+        """
+        pw, ph = self._canvas
+        if pw <= 0 or ph <= 0:
+            return
+        scale = min(_PREVIEW_MAX_W / pw, _PREVIEW_MAX_H / ph)
+        w, h = max(1, int(pw * scale)), max(1, int(ph * scale))
+        log.debug("_resize_preview: panel %dx%d -> label %dx%d", pw, ph, w, h)
+        self._preview.setFixedSize(w, h)
+
+    def _request(self, start_ms: int, end_ms: int) -> VideoExportRequest:
+        """The clip as Export would encode it -- what the preview shows."""
+        frame_log.debug("_request: %d-%d ms", start_ms, end_ms)
+        pw, ph = self._canvas
+        return VideoExportRequest(
+            source=self._video_path or Path(), start_ms=start_ms,
+            end_ms=end_ms, target_w=pw, target_h=ph, rotation=self._rotation,
+            fit_mode=self._fit_mode, fps=self._fps)
+
+    def _box(self) -> tuple[int, int]:
+        """The preview label's size, which ffmpeg shrinks each frame into."""
+        frame_log.debug("_box: %dx%d", self._preview.width(),
+                        self._preview.height())
+        return self._preview.width(), self._preview.height()
+
     def _seek_preview(self, ms: int) -> None:
+        """Show the frame at *ms*, composed exactly as Export will encode it.
+
+        Grabbed in the background by :class:`ClipPreview`, which keeps only
+        the newest request while one is in flight.  This used to run ffmpeg
+        here, on the GUI thread, for every scrub and every play tick.
+        """
         if self._video_path is None:
             return
-        try:
-            result = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-ss", f"{ms / 1000.0}",
-                    "-i", str(self._video_path),
-                    "-vframes", "1",
-                    "-f", "image2pipe", "-vcodec", "bmp",
-                    "-v", "error", "-y", "-",
-                ],
-                capture_output=True, timeout=5, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as e:
-            log.debug("video preview seek failed: %s", e)
-            return
-        if result.returncode != 0 or not result.stdout:
-            return
-        img = QImage.fromData(result.stdout)
-        if img.isNull():
-            return
-        if self._rotation:
-            img = img.transformed(QTransform().rotate(self._rotation))
-        scaled = img.scaled(
-            _PREVIEW_W, _PREVIEW_H,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self._preview_pix = QPixmap.fromImage(scaled)
-        self._preview.setPixmap(self._preview_pix)
+        log.debug("_seek_preview: ms=%d", ms)
+        if self._playing:
+            self._stop_play()
         self._current_label.setText(_format_ms(ms))
+        self._clip.still(self._request(ms, ms + 1), self._box())
+        if not self._play_timer.isActive():
+            self._play_timer.start(_STILL_POLL_MS)
+
+    def _show_jpeg(self, data: bytes) -> None:
+        """Put one preview frame (already box-sized by ffmpeg) on screen."""
+        img = QImage.fromData(data)
+        if img.isNull():
+            log.debug("_show_jpeg: %d bytes did not decode", len(data))
+            return
+        self._preview_pix = QPixmap.fromImage(img)
+        self._preview.setPixmap(self._preview_pix)
 
     # ── Signal handlers ──────────────────────────────────────────────
 
@@ -421,6 +526,26 @@ class VideoCropDialog(QDialog):
     def _on_end_changed(self, ms: int) -> None:
         log.info("_on_end_changed: ms=%s", ms)
         self._end_label.setText(_format_ms(ms))
+
+    def _on_fps_changed(self, index: int) -> None:
+        """The clip's frame rate: what Export encodes and Play plays at."""
+        fps = self._fps_box.itemData(index)
+        log.info("_on_fps_changed: %s -> %s", self._fps, fps)
+        self._fps = fps
+        if self._playing:
+            self._start_play()
+
+    def _on_fit_changed(self, action: QAction) -> None:
+        """Re-render at the new fit so the choice is visible before Export."""
+        # QAction.setData stores a str enum as its plain string, so data()
+        # hands back 'width', not FitMode.WIDTH.  That string failed every
+        # ``is FitMode.X`` test -- the preview always took the HEIGHT arm --
+        # and ExportVideoClip refused it as an unknown fit (since 485f27b8).
+        data = action.data()
+        self._fit_mode = FitMode(data) if data else None
+        log.info("_on_fit_changed: fit_mode=%s", self._fit_mode or "auto")
+        start, _ = self._timeline.clip_ms()
+        self._seek_preview(start)
 
     def _on_rotate(self) -> None:
         log.info("_on_rotate")
@@ -436,34 +561,47 @@ class VideoCropDialog(QDialog):
             self._start_play()
 
     def _start_play(self) -> None:
-        log.debug("_start_play")
+        """Decode the trimmed range once, in the background, and play it."""
         if self._video_path is None:
             return
+        start, end = self._timeline.clip_ms()
+        log.info("_start_play: %d-%d ms at %d fps", start, end, self._fps)
         self._playing = True
         self._play_action.setText("Pause")
-        start, _ = self._timeline.clip_ms()
-        self._play_pos_ms = start
-        self._play_timer.start(_FRAME_INTERVAL_MS)
+        self._clip.play(self._request(start, end), self._box())
+        self._play_timer.start(int(1000 / self._fps))
 
     def _stop_play(self) -> None:
-        log.debug("_stop_play")
+        log.debug("_stop_play: playing=%s", self._playing)
         self._playing = False
         self._play_action.setText("Play")
         self._play_timer.stop()
+        self._clip.stop()
 
     def _on_play_tick(self) -> None:
-        log.debug("_on_play_tick")
-        start, end = self._timeline.clip_ms()
-        if self._play_pos_ms >= end:
-            self._play_pos_ms = start
-        self._seek_preview(self._play_pos_ms)
-        self._play_pos_ms += _FRAME_INTERVAL_MS
+        """Show what ClipPreview has ready: a playing frame or a still."""
+        data = self._clip.poll()
+        frame_log.debug("_on_play_tick: got=%s playing=%s", data is not None,
+                        self._playing)
+        if data is not None:
+            self._show_jpeg(data)
+            if self._playing:
+                start, _ = self._timeline.clip_ms()
+                self._current_label.setText(_format_ms(
+                    start + self._clip.shown * 1000 // self._fps))
+        if self._clip.error:
+            log.warning("_on_play_tick: %s", self._clip.error)
+            self._info.setText(self._clip.error)
+            self._stop_play()
+        elif not self._playing and not self._clip.active:
+            self._play_timer.stop()
 
     # ── Export ───────────────────────────────────────────────────────
 
     def _on_export_clicked(self) -> None:
-        log.info("_on_export_clicked: key=%s rotation=%d",
-                 self._key, self._rotation)
+        log.info("_on_export_clicked: key=%s rotation=%d fit_mode=%s fps=%d",
+                 self._key, self._rotation, self._fit_mode or "auto",
+                 self._fps)
         if self._video_path is None:
             self._info.setText("Load a video first.")
             return
@@ -478,6 +616,8 @@ class VideoCropDialog(QDialog):
             start_ms=start,
             end_ms=end,
             rotation=self._rotation,
+            fit_mode=self._fit_mode,
+            fps=self._fps,
         ))
         if not result.ok:
             # Every guard answers here, at the click, rather than arriving
@@ -507,6 +647,12 @@ class VideoCropDialog(QDialog):
         self._token = ""
         self._stop_play()
         self.reject()
+
+    def done(self, result: int) -> None:
+        """Every way the dialog closes stops its preview ffmpeg."""
+        log.debug("done: result=%d", result)
+        self._stop_play()
+        super().done(result)
 
     def _on_export_progress(self, event: object) -> None:
         token = getattr(event, "token", "")

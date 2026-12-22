@@ -4,8 +4,9 @@ Spins up an IPCServer on a real socket bound to an App built with
 FakePlatform.  AppProxy dispatches a Command through ``one_shot_request``
 and we assert the typed Result comes back across the wire.
 
-These tests live behind the ``hasattr(socket, 'AF_UNIX')`` gate so they
-skip on platforms without Unix domain sockets.
+They run wherever ``ipc.channel()`` has a channel: the Unix socket, or on
+Windows the named pipe (``adapters/infra/named_pipe.py``) -- the CI Windows
+job runs this file, so the pipe is tested by the same round trips.
 """
 from __future__ import annotations
 
@@ -26,7 +27,6 @@ from trcc.core.commands import (
     SendColor,
     SetBrightness,
 )
-from trcc.core.models import RawFrame
 from trcc.core.ports import Renderer
 from trcc.core.results import (
     BrightnessResult,
@@ -38,10 +38,8 @@ from trcc.proxy import AppProxy
 
 from .conftest import FakePlatform
 
-_HAS_AF_UNIX = hasattr(socket, "AF_UNIX")
-
 pytestmark = pytest.mark.skipif(
-    not _HAS_AF_UNIX, reason="IPC requires AF_UNIX (POSIX)",
+    ipc.channel() is None, reason="no IPC transport on this platform",
 )
 
 
@@ -79,9 +77,6 @@ class _TestRenderer(Renderer):
             return _TestRenderer._Surface(surface.h, surface.w)
         return surface
 
-    def flip_horizontal(self, surface: Any) -> Any:
-        return surface
-
     def apply_brightness(self, surface: Any, percent: int) -> Any:
         return surface
 
@@ -100,12 +95,7 @@ class _TestRenderer(Renderer):
     def from_raw_rgb24(self, frame: Any) -> Any:
         return _TestRenderer._Surface(100, 100)
 
-    def to_raw_rgb24(self, surface):
-        # The inverse the port now requires.  Test doubles carry no pixels,
-        # so this reports the surface's DIMENSIONS with blank bytes — enough
-        # for a caller that only needs a correctly-sized RawFrame.
-        w, h = self.surface_size(surface)
-        return RawFrame(data=bytes(w * h * 3), width=w, height=h)
+    from_raw_rgba = from_raw_rgb24
 
     def decode_image(self, data: bytes) -> Any:
         return _TestRenderer._Surface(100, 100)
@@ -114,16 +104,22 @@ class _TestRenderer(Renderer):
 # ── Server-lifecycle fixture ─────────────────────────────────────────
 
 
+def _private_channel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A socket of this test's own.  AF_UNIX paths are capped at ~108 bytes
+    on Linux, so pytest's tmp_path is too deep -- /tmp directly with a unique
+    suffix.  Windows already has a pipe of its own (conftest, autouse)."""
+    if hasattr(socket, "AF_UNIX"):
+        sock_path = Path(f"/tmp/trcc-test-{id(tmp_path):x}.sock")
+        monkeypatch.setattr(ipc, "socket_path", lambda: sock_path)
+
+
+
 @pytest.fixture
 def running_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[ipc.IPCServer, App]]:
     """Bind a fresh IPCServer to a unique socket + serve in a thread."""
-    # Per-test socket — AF_UNIX paths are capped at ~108 bytes on Linux,
-    # so pytest's tmp_path is too deep.  Use /tmp directly + a unique
-    # suffix and clean up in teardown.
-    sock_path = Path(f"/tmp/trcc-test-{id(tmp_path):x}.sock")
-    monkeypatch.setattr(ipc, "socket_path", lambda: sock_path)
+    _private_channel(tmp_path, monkeypatch)
 
     # Settle the post-init delay so the FakePlatform handshake doesn't sleep
     monkeypatch.setattr(
@@ -268,6 +264,60 @@ def test_kill_request_shuts_daemon_down(
             break
         time.sleep(0.05)
     assert not ipc.daemon_running()
+
+
+def test_a_listener_woken_before_it_accepts_answers_no_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kill's worker can wake the listener before the accept loop gets
+    back to it.  The App must be gone then too, not answering until shutdown
+    -- on Windows it was (CI, 2026-10-21: the kill test above failed once).
+
+    The order is forced here; the kill test leaves it to the scheduler.
+    MUTATION CHECK (Windows): drop ``_drop_pending`` from accept's entry -- the
+    pipe stays reachable."""
+    _private_channel(tmp_path, monkeypatch)
+    chan = ipc.channel()
+    assert chan is not None
+    listener = chan.listen()
+    try:
+        listener.wake()      # no probe first: a queued probe is what accept would return
+        with pytest.raises(OSError):
+            listener.accept()
+        assert not chan.reachable()
+    finally:
+        listener.close()
+        listener.remove()
+
+
+def test_a_listener_woken_after_it_handed_over_a_client_answers_no_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The order the kill test left to the scheduler, forced: a client is
+    accepted (the next instance now waits), THEN the listener is woken -- and
+    the server loop, seeing its stop flag, never calls accept again.  The App
+    must be gone at once, as a Unix socket's ``shutdown`` makes it; on Windows
+    the waiting instance answered until ``shutdown`` (CI, 2026-10-21 and
+    2026-10-24).
+
+    MUTATION CHECK (Windows): drop the ``_drop_pending`` call in ``wake`` --
+    the pipe stays reachable."""
+    _private_channel(tmp_path, monkeypatch)
+    chan = ipc.channel()
+    assert chan is not None
+    listener = chan.listen()
+    try:
+        # A client that stays until it is accepted: one that came and went
+        # first leaves the pipe's accept waiting for the next.
+        client = chan.connect(5.0)
+        stream, _ = listener.accept()
+        stream.close()
+        client.close()
+        listener.wake()
+        assert not chan.reachable()
+    finally:
+        listener.close()
+        listener.remove()
 
 
 def test_malformed_envelope_returns_typed_error(

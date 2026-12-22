@@ -20,16 +20,23 @@ class can register its own children without importing its own package (a cycle).
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from abc import abstractmethod
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import Any, ClassVar
 
-from ...core.errors import DeviceNotFoundError, HandshakeError, TransportError
+from ...core.errors import (
+    DeviceNotFoundError,
+    HandshakeError,
+    TransportError,
+    UnrecognisedReply,
+)
 from ...core.factory import Registry, Reject
-from ...core.logs import per_frame, trace
+from ...core.logs import Blob, per_frame, trace
 from ...core.models import HandshakeResult, ProductInfo, Wire
 from ...core.ports import BulkTransport, Device, T
 from ...core.protocol import DeviceProfile
@@ -56,7 +63,38 @@ DEVICES: Registry[Wire, type[Device]] = Registry(
 # settle before the init write, let the firmware answer, retry a bad exchange.
 HANDSHAKE_TIMEOUT_MS = 5000
 _HANDSHAKE_MAX_RETRIES = 3
+
+
+def read_state(path: Path) -> dict[str, Any]:
+    """A device's JSON state file, or ``{}`` when absent or unreadable.
+
+    State a device remembers across launches (the LED probe cache, the HID
+    streaming-probe answer) is a hint, never an authority: a missing or
+    corrupt file means "nothing remembered", not a failure.
+    """
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        log.debug("read_state: %s absent", path)
+        return {}
+    except (OSError, ValueError) as e:
+        log.debug("read_state: %s unreadable (%s) — starting fresh", path, e)
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def write_state(path: Path, state: dict[str, Any]) -> None:
+    """Persist *state* best-effort: a failed write is logged, never raised."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        log.debug("write_state: %s (%d entr(y/ies))", path, len(state))
+    except OSError as e:
+        log.warning("write_state: %s failed: %s: %s", path, type(e).__name__, e)
 _HANDSHAKE_RETRY_DELAY_S = 0.5
+# Resend cadence for the bulk and LY families, whose firmware reverts to the
+# logo ~2-3 s after the last frame -- the C#'s ~150 ms, which they have always had.
+FAST_REVERT_KEEPALIVE_S = 0.150
 _DELAY_PRE_INIT_S = 0.050
 _DELAY_POST_INIT_S = 0.200
 
@@ -99,6 +137,9 @@ class BaseDevice(Device[T]):
         # this in ``_do_handshake``; LED leaves it None (no canvas), which is
         # exactly what the ``Device.profile`` port contract says.
         self._profile: DeviceProfile | None = None
+        # True from the first refused send until one gets through: a producer
+        # that does not ask ``is_connected`` first refuses on EVERY frame.
+        self._refusing = False
 
     @property
     def profile(self) -> DeviceProfile | None:
@@ -149,7 +190,7 @@ class BaseDevice(Device[T]):
         there, and the logger is the SUBCLASS's module so a report still says
         which wire spoke.
         """
-        log.debug("_trace_reply: resp=%s", resp)
+        log.debug("_trace_reply: resp=%s", Blob(resp))
         trace(logging.getLogger(type(self).__module__),
               "%s raw handshake reply (%d bytes, first %d): %s",
               self.info.key, len(resp), min(len(resp), _TRACE_REPLY_BYTES),
@@ -171,15 +212,18 @@ class BaseDevice(Device[T]):
         encoding it picked, the PID variant, the LED style.  Returns a string
         that already carries its own leading space, or empty.
         """
-        log.debug("_handshake_detail: result=%s", result)
+        log.debug("_handshake_detail: result=%s raw=%s",
+                  result, Blob(result.raw_response))
         return ""
 
     def _open_transport(self) -> None:
         """Open the transport or raise — identical on every wire."""
         log.info("%s %s: opening transport", type(self).__name__, self.info.key)
         if not self._transport.open():
-            log.error("%s %s: transport open failed",
-                      type(self).__name__, self.info.key)
+            # WARNING, not ERROR: the HandshakeError below is the report, and
+            # whoever catches it says what it meant (a reconnect, a connect).
+            log.warning("%s %s: transport open failed",
+                        type(self).__name__, self.info.key)
             raise HandshakeError(
                 f"Failed to open {self.info.wire.value} transport "
                 f"for {self.info.key}"
@@ -200,9 +244,13 @@ class BaseDevice(Device[T]):
            reconnect-and-retry / consecutive-failure escalation every wire
            shares (``core.ports.Device``).
         """
-        frame_log.debug("send: payload=%s", payload)
         self._require_connected()
         frame = self._prepare_frame(payload)
+        # The FRAME, not the payload: an LED payload is a dataclass, and
+        # ``Blob`` renders bytes only — at -vvv every LED frame raised inside
+        # the logger and the record was lost.
+        frame_log.debug("send: %s -> frame=%s", type(payload).__name__,
+                        Blob(frame))
         return self._send_with_recovery(partial(self._write_frame, frame))
 
     @abstractmethod
@@ -231,9 +279,17 @@ class BaseDevice(Device[T]):
         panel was plugged in.
         """
         if self._transport.is_open:
+            self._refusing = False
             return
-        log.error("%s %s: send() called before connect()",
-                  type(self).__name__, self.info.key)
+        if self._refusing:
+            frame_log.debug("%s %s: send() refused again — transport closed",
+                            type(self).__name__, self.info.key)
+        else:
+            # Once per closed spell, not per frame: on 2026-10-06 this line,
+            # repeated, was what rotated its own cause out of the log.
+            self._refusing = True
+            log.error("%s %s: send() called before connect()",
+                      type(self).__name__, self.info.key)
         raise TransportError(
             f"{type(self).__name__} {self.info.key} not connected — "
             f"call connect() first"
@@ -298,13 +354,24 @@ class BaseBulkDevice(BaseDevice[BulkTransport]):
                 f"{type(self).__name__} handshake I/O failed: {e}"
             ) from e
 
+    def _init_exchange(self, init_packet: bytes, read_size: int) -> bytes:
+        """One handshake attempt's request and reply: settle, init-write,
+        settle, read.  A device its vendor app talks to another way overrides
+        it (HidLcd's ALi worker, #330)."""
+        log.debug("%s %s: init-write %d byte(s), then read %d",
+                  type(self).__name__, self.info.key, len(init_packet), read_size)
+        time.sleep(_DELAY_PRE_INIT_S)
+        self._transport.write(self._EP_WRITE, init_packet, HANDSHAKE_TIMEOUT_MS)
+        time.sleep(_DELAY_POST_INIT_S)
+        return self._transport.read(self._EP_READ, read_size, HANDSHAKE_TIMEOUT_MS)
+
     def _handshake_retry(
         self,
         init_packet: bytes,
         read_size: int,
         parse: Callable[[bytes], HandshakeResult],
     ) -> HandshakeResult:
-        """Init-write → settle → read → *parse*, retried up to 3 times.
+        """One :meth:`_init_exchange` → *parse*, retried up to 3 times.
 
         The report-style handshake (HID LCD + LED): the firmware may still be
         booting, or answer with a report we can't accept, so a bad exchange is
@@ -315,13 +382,7 @@ class BaseBulkDevice(BaseDevice[BulkTransport]):
         last_err: Exception | None = None
         for attempt in range(1, _HANDSHAKE_MAX_RETRIES + 1):
             try:
-                time.sleep(_DELAY_PRE_INIT_S)
-                self._transport.write(self._EP_WRITE, init_packet,
-                                      HANDSHAKE_TIMEOUT_MS)
-                time.sleep(_DELAY_POST_INIT_S)
-                resp = self._transport.read(self._EP_READ, read_size,
-                                            HANDSHAKE_TIMEOUT_MS)
-                return parse(resp)
+                return parse(self._init_exchange(init_packet, read_size))
             except Exception as e:
                 last_err = e
                 log.warning("%s handshake attempt %d/%d failed: %s",
@@ -330,7 +391,15 @@ class BaseBulkDevice(BaseDevice[BulkTransport]):
                 if attempt < _HANDSHAKE_MAX_RETRIES:
                     time.sleep(_HANDSHAKE_RETRY_DELAY_S)
 
-        raise HandshakeError(
+        # A reply that was not a panel's stays one through the retries: the
+        # failure hint offers to leave such a device alone.
+        error = (UnrecognisedReply if isinstance(last_err, UnrecognisedReply)
+                 else HandshakeError)
+        # The message is all a window, `trcc device issues` and the report
+        # show -- so it carries why the last attempt failed, not only that it
+        # did (#330: "failed after 3 attempts" was all the reporter saw).
+        reason = str(last_err) or type(last_err).__name__
+        raise error(
             f"{type(self).__name__} handshake failed after "
-            f"{_HANDSHAKE_MAX_RETRIES} attempts"
+            f"{_HANDSHAKE_MAX_RETRIES} attempts: {reason}"
         ) from last_err

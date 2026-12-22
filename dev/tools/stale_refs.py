@@ -21,7 +21,8 @@ So: STATIC.  Resolve the dotted name against the files on disk and read the
 module's AST.  No import, nothing to guard, nothing to be absent.
 
     PYTHONPATH=src python3 dev/tools/stale_refs.py           # report
-    PYTHONPATH=src python3 dev/tools/stale_refs.py --check   # exit 1 if any
+    PYTHONPATH=src python3 dev/tools/stale_refs.py --check   # exit 1 if any; quiet on a pass
+    PYTHONPATH=src python3 dev/tools/stale_refs.py --check --report   # the gate, printing everything
     PYTHONPATH=src python3 dev/tools/stale_refs.py --gate    # self-test only
 
 **Run ``--gate`` before trusting a run.**  Four hand-written versions of this
@@ -83,7 +84,13 @@ def _defines(tree: ast.Module) -> set[str]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, ast.Assign):
-            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+            # ``A, B = 1, 2`` binds both: every name stored anywhere in a
+            # target, not just a bare one -- that miss called ``HOLD`` and
+            # ``GL_FRAGMENT_SHADER`` stale while their importers ran fine.
+            names.update(n.id for target in node.targets
+                         for n in ast.walk(target)
+                         if isinstance(n, ast.Name)
+                         and isinstance(n.ctx, ast.Store))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             names.add(node.target.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -120,6 +127,26 @@ _EXPECTED_LEGACY: dict[tuple[str, str], str] = {
         "one arm of a cutover-vs-legacy comparison; the other arm is the "
         "current renderer and runs by default",
 }
+
+
+def pyright_exclude_drift() -> list[str]:
+    """Where ``[tool.pyright] exclude`` and :data:`_EXPECTED_LEGACY` disagree.
+
+    The files that import the ``legacy`` tree are the files pyright cannot
+    check on main, for the same reason -- one fact, so it lives here and the
+    pyproject list is held equal to it.  [] when they name the same files.
+    """
+    if sys.version_info < (3, 11):
+        return ["pyright's exclude not compared: tomllib needs Python 3.11+"]
+    import tomllib
+    config = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    excluded = {path for path in config["tool"]["pyright"].get("exclude", [])
+                if not path.startswith("**/")}         # the restated defaults
+    legacy = {path for path, _module in _EXPECTED_LEGACY}
+    return ([f"pyright excludes {path}, which imports no legacy module -- "
+             f"check it again" for path in sorted(excluded - legacy)]
+            + [f"{path} imports the legacy tree but pyright checks it -- add "
+               f"it to [tool.pyright] exclude" for path in sorted(legacy - excluded)])
 
 
 def expected_legacy(finding: Stale) -> str | None:
@@ -307,8 +334,10 @@ _MUST_RESOLVE = [
      "registry-dispatched: never named in src, reached via DEVICES[wire]"),
     ("trcc.adapters.system.windows", "WindowsPlatform",
      "registry-dispatched via PLATFORMS[key]"),
-    ("trcc.adapters.diagnostics.health", "package_install_hint",
-     "DEAD but present — deadness is a different question from existence"),
+    ("trcc.modules.visualizer.adapters._spectrum", "HOLD",
+     "bound by tuple assignment: HOLD, GRAVITY = 0.35, 5.0"),
+    ("trcc.modules.visualizer.adapters._gl_draw", "GL_FRAGMENT_SHADER",
+     "bound by tuple assignment beside GL_VERTEX_SHADER"),
 ]
 
 _MUST_BE_STALE = [
@@ -337,9 +366,16 @@ _ATTR_CASES: list[tuple[str, str, int, str]] = [
 ]
 
 
-def gate() -> int:
-    """Prove the detector answers the known cases before anyone trusts it."""
+def gate(verbose: bool = True) -> int:
+    """Prove the detector answers the known cases before anyone trusts it.
+
+    *verbose* prints every case; quiet (the ``--check`` run's self-proof)
+    prints only a case that failed, and the one-line verdict."""
     failures: list[str] = []
+
+    def case(ok: bool, line: str) -> None:
+        if verbose or not ok:
+            print(f"  [{'ok  ' if ok else 'FAIL'}] {line}")
 
     for module, name, why in _MUST_RESOLVE:
         defined = None
@@ -348,15 +384,13 @@ def gate() -> int:
             defined = _defines(ast.parse(path.read_text("utf-8")))
         resolves = defined is not None and (
             name in defined or _is_submodule(module, name))
-        mark = "ok  " if resolves else "FAIL"
-        print(f"  [{mark}] resolves: {module}.{name} — {why}")
+        case(resolves, f"resolves: {module}.{name} — {why}")
         if not resolves:
             failures.append(f"{module}.{name} should resolve")
 
     for module, name, why in _MUST_BE_STALE:
         stale = module_file(module) is None
-        mark = "ok  " if stale else "FAIL"
-        print(f"  [{mark}] stale:    {module}.{name} — {why}")
+        case(stale, f"stale:    {module}.{name} — {why}")
         if not stale:
             failures.append(f"{module}.{name} should be stale")
 
@@ -364,13 +398,13 @@ def gate() -> int:
     for source, label, expected, why in _ATTR_CASES:
         got = len(_attributes_in(source, "<gate>", known))
         ok = got == expected
-        mark = "ok  " if ok else "FAIL"
         verdict = "flagged" if expected else "not flagged"
-        print(f"  [{mark}] attr:     {label} — {verdict}: {why}")
+        case(ok, f"attr:     {label} — {verdict}: {why}")
         if not ok:
             failures.append(f"{label} expected {expected} finding(s), got {got}")
 
-    print()
+    if verbose:
+        print()
     if failures:
         print(f"GATE FAILED — {len(failures)}: " + "; ".join(failures))
         return 1
@@ -383,14 +417,19 @@ def gate() -> int:
 def main(argv: list[str]) -> int:
     if "--gate" in argv:
         return gate()
-    if gate() != 0:                    # never report without proving itself
+    # A --check run is a gate: it prints what is wrong and one verdict.  The
+    # self-proof's cases and the known exemptions are for a person reading a
+    # report (no flag, or --report); on every green run they were noise.
+    report = "--check" not in argv or "--report" in argv
+    if gate(verbose=report) != 0:      # never report without proving itself
         return 2
-    print()
+    if report:
+        print()
     all_found = scan() + scan_attributes()
     expected = [f for f in all_found if expected_legacy(f)]
     findings = [f for f in all_found if not expected_legacy(f)]
 
-    for f in expected:
+    for f in expected if report else ():
         print(f"  [expected] {f.where}: {f.module}")
         print(f"             {expected_legacy(f)}")
     for f in findings:
@@ -404,10 +443,16 @@ def main(argv: list[str]) -> int:
         print(f"  ORPHANED EXEMPTION {path}: {module} — no longer present; "
               f"remove it from _EXPECTED_LEGACY")
 
-    print(f"\n{len(findings)} stale reference(s), {len(expected)} expected, "
-          f"{len(orphaned)} orphaned exemption(s) "
-          f"in {'/, '.join(_SCANNED)}/")
-    if "--check" in argv and (findings or orphaned):
+    drift = pyright_exclude_drift()
+    for line in drift:
+        print(f"  PYRIGHT EXCLUDE {line}")
+
+    if report or findings or orphaned or drift:
+        print()
+    print(f"{len(findings)} stale reference(s), {len(expected)} expected, "
+          f"{len(orphaned)} orphaned exemption(s), {len(drift)} pyright "
+          f"exclude mismatch(es) in {'/, '.join(_SCANNED)}/")
+    if "--check" in argv and (findings or orphaned or drift):
         return 1
     return 0
 

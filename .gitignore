@@ -8,6 +8,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
+.coverage*
 htmlcov/
 
 # Build artifacts
@@ -100,6 +102,7 @@ src/trcc/data/ui_*.json
 /probe_*.py
 /*.sh
 !install.sh
+!install-steamos.sh
 
 # Dev tooling (root-level scratch only — dev/tools/ is tracked source)
 /tools/
@@ -116,3 +119,7 @@ doc/audit/
 # Panel pixel-gate snapshots (dev/tools/panel_snapshot.py scratch)
 dev/.panel_snapshots/
 dev/.wire_baselines/
+
+# Nix
+result-*
+result

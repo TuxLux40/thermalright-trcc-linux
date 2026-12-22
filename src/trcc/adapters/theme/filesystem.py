@@ -30,23 +30,34 @@ Rendering (turning a Theme into frame bytes) is DisplayService's job.
 from __future__ import annotations
 
 import builtins
+import filecmp
 import hashlib
 import json
 import logging
 import shutil
+import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ...core._safe import is_safe_zip_member
 from ...core.errors import ThemeError
-from ...core.logs import per_frame
-from ...core.models import DiscoveredMask, Theme, ThemeDir, WebPreviewInfo
+from ...core.logs import Blob, per_frame
+from ...core.models import (
+    MEDIA,
+    THEME_FONT,
+    DiscoveredMask,
+    MediaKind,
+    Theme,
+    ThemeDir,
+    WebPreviewInfo,
+)
 from ...core.ports import ContentStore, SingleFileTheme
 from ...services import _dc as Dc
+from ...services import _tr as Tr
 
 if TYPE_CHECKING:
     from ...core.ports import Paths
@@ -68,17 +79,20 @@ _PRE_CUTOVER_CONFIG_FILE = "trcc-next.json"
 # the legacy overlay_config dict under a ``dc`` key, plus explicit
 # ``background`` and ``mask`` path fields.  Read-only — we translate to
 # next/'s shape on load but don't write this shape back.
-# Video-background filenames TRCC actually ships.  ``td.bg`` (00.png)
-# is the static fallback rendered when no video is present; videos
-# live alongside it as ``Theme.{mp4,mov,webm}`` or ``Theme.zt`` (the
-# JPEG-sequence archive UCVideoCut writes).  No ``background.*`` —
-# that name never existed in legacy or Windows TRCC.
-_VIDEO_CANDIDATES = (
-    "Theme.mp4", "Theme.mov", "Theme.webm", ThemeDir.ZT,
-)
-# Video container extensions we ship (derived from _VIDEO_CANDIDATES so the
-# two never drift); the background allowlist is those plus the static PNG.
-_VIDEO_EXTS = frozenset(Path(c).suffix.lower() for c in _VIDEO_CANDIDATES)
+# Animated-background filenames.  ``td.bg`` (00.png) is the static
+# fallback rendered when no animation is present; an animation lives
+# alongside it as ``Theme{ext}`` -- ``Theme.zt`` being the JPEG-sequence
+# archive UCVideoCut writes, the one name the C# uses.  No ``background.*``
+# -- that name never existed in legacy or Windows TRCC.
+#
+# DERIVED from ``MEDIA``, the one authority for what a background is.  This
+# was a hand list (mp4, mov, webm, zt) while MEDIA declared seven animated
+# formats, so a .gif, .mkv or .avi background played and then failed to save
+# ("unsupported background extension"), and a .zip export wrote the raw
+# container under 00.png (#261, 2026-10-07).
+_VIDEO_EXTS = MEDIA.exts(MediaKind.ANIMATED)
+_VIDEO_CANDIDATES = tuple(ThemeDir.video(ext) for ext in sorted(_VIDEO_EXTS))
+# The background allowlist: every animated format plus the static PNG.
 _BG_EXTS = _VIDEO_EXTS | {".png"}
 
 
@@ -93,11 +107,14 @@ class FileSingleFileTheme(SingleFileTheme):
     def install(self, source: Path, filename: str) -> Path:
         """Copy *source* in as *filename*, skipping an unchanged re-run.
 
-        The size guard is what makes re-loading the same file cheap; both
-        callers had their own copy of it.
+        The guard is what makes re-loading the same file cheap; both callers
+        had their own copy of it.  It compared SIZES only, so a different
+        image or clip of the same byte count kept the old one — ``filecmp``
+        checks size first and reads the bytes only when the sizes match.
         """
         dest = self.path / filename
-        if dest.is_file() and dest.stat().st_size == source.stat().st_size:
+        self._drop_other_videos(dest)
+        if dest.is_file() and filecmp.cmp(source, dest, shallow=False):
             log.info("SingleFileTheme.install: %s unchanged — skipped", dest)
             return dest
         shutil.copy2(source, dest)
@@ -108,11 +125,26 @@ class FileSingleFileTheme(SingleFileTheme):
         """Move an already-produced file (a transcoder output) in as
         *filename*, and clear the temp directory it came from."""
         dest = self.path / filename
+        self._drop_other_videos(dest)
         shutil.move(str(produced), str(dest))
         shutil.rmtree(produced.parent, ignore_errors=True)
         log.info("SingleFileTheme.adopt: %s → %s (temp dir cleared)",
                  produced, dest)
         return dest
+
+    def _drop_other_videos(self, dest: Path) -> None:
+        """Remove an earlier payload in another container.
+
+        The directory is named by the source's stem and reused, so loading
+        ``clip.zt`` after ``clip.mp4`` would leave both -- and ``video_path``
+        picks the first candidate, which is the OLD clip.  One file in, one
+        file there.
+        """
+        for name in _VIDEO_CANDIDATES:
+            if name != dest.name and (stale := self.path / name).is_file():
+                stale.unlink()
+                log.info("SingleFileTheme: dropped %s, replaced by %s",
+                         stale.name, dest.name)
 
 
 class FileContentStore(ContentStore):
@@ -179,7 +211,7 @@ class FileContentStore(ContentStore):
         id keeps on-disk paths readable.  Identical bytes always hash to
         the same id — that is what gives the writers their auto-dedup.
         """
-        log.debug("_content_id: data=%s", data)
+        log.debug("_content_id: data=%s", Blob(data))
         return hashlib.sha256(data).hexdigest()[:16]
 
     @contextmanager
@@ -238,16 +270,19 @@ class FileContentStore(ContentStore):
         """A theme directory wrapping ONE file — an image or a video.
 
         ``LoadImage`` and ``LoadVideo`` turn an arbitrary file the user picked
-        into a minimal theme so it appears in ``theme list`` like any other and
-        the ordinary ``LoadTheme`` path can render it.  ``LoadVideo``'s own
+        into a minimal theme so the ordinary ``LoadTheme`` path can render it,
+        and a saved ``image:<name>`` resolves back to it.  It is NOT listed:
+        ``theme list`` reads the per-resolution theme folders, never
+        ``single-<kind>/`` (measured 2026-11-13).  The directory is named by
+        the source's stem, so the same file loaded again reuses it.  ``LoadVideo``'s own
         docstring called itself "conceptually parallel to LoadImage"; they had
         the same twenty lines each, and this is those lines.
 
         Yields the unit; the caller installs its one payload file.  The
         ``trcc.json`` marker is written LAST, on a clean exit — deliberately,
         because a payload that fails half-way then leaves a directory with no
-        marker, which ``_has_theme_marker`` skips, so a broken load never
-        shows up in the theme list.  An exception leaves that markerless
+        marker, which ``is_theme_dir`` refuses, so a broken load is never
+        taken for a theme.  An exception leaves that markerless
         directory behind exactly as the hand-written versions did.
         """
         if self._paths is None:
@@ -357,111 +392,152 @@ class FileContentStore(ContentStore):
                  "name" if name is not None else "content", dest_dir, ref)
         return ref
 
+    def overlay_elements(self, path: Path) -> list[dict]:
+        log.debug("overlay_elements: %s", path.name)
+        try:
+            config = json.loads(path.read_bytes())
+        except OSError as e:
+            raise ThemeError(f"cannot read overlay {path.name}: {e}") from e
+        except ValueError as e:
+            raise ThemeError(f"invalid overlay JSON: {e}") from e
+        if not isinstance(config, dict):
+            raise ThemeError("overlay JSON must be an object")
+        elements = config.get("elements", [])
+        if not isinstance(elements, list):
+            raise ThemeError(
+                "overlay JSON 'elements' must be a list of element dicts")
+        return [e for e in elements if isinstance(e, dict)]
+
     def resolve_ref(self, ref: str) -> Path | None:
         """Resolve a ref minted by a ``store_*`` method back to a path."""
         log.debug("resolve_ref: %r", ref)
         return self._resolve_asset_ref(ref)
 
-    def store_screencast(
-        self, region: tuple[int, int, int, int, bool],
-    ) -> str:
-        """Store a screencast region config in the user library; return its ref.
-
-        Writes ``{x, y, w, h, audio}`` as JSON to
-        ``user_screencast_dir()/<id>/config.json`` (``<id>`` = content hash, so
-        identical regions dedup) and returns the ref ``screencast/<id>`` that
-        :meth:`screencast_region` resolves back through ``_resolve_asset_ref``.
-        A screencast is a live capture, so it is not resolution-keyed.
-        """
-        if self._paths is None:
-            raise RuntimeError("store_screencast requires paths injection")
-        x, y, w, h, audio = region
-        blob = json.dumps(
-            {"x": x, "y": y, "w": w, "h": h, "audio": bool(audio)},
-            sort_keys=True,
-        ).encode("utf-8")
+    def _store_config(self, folder: Path, payload: dict) -> str:
+        """Write *payload* as ``folder/<id>/config.json`` -- ``<id>`` its
+        content hash, so identical configs dedup -- and return the ref
+        (``<folder name>/<id>``) that :meth:`_read_config` resolves back."""
+        blob = json.dumps(payload, sort_keys=True).encode("utf-8")
         asset_id = self._content_id(blob)
-        dest_dir = self._paths.user_screencast_dir() / asset_id
-        ref = f"screencast/{asset_id}"
+        dest_dir = folder / asset_id
+        ref = f"{folder.name}/{asset_id}"
         cfg = ThemeDir(dest_dir).legacy_json
         if cfg.exists():
-            log.info("store_screencast: dedup hit %s → %s", asset_id, dest_dir)
+            log.info("_store_config: dedup hit %s", ref)
             return ref
         dest_dir.mkdir(parents=True, exist_ok=True)
         cfg.write_bytes(blob)
-        log.info("store_screencast: wrote %s → %s (ref=%s)",
-                 region, dest_dir, ref)
+        log.info("_store_config: wrote %s -> %s", payload, ref)
         return ref
+
+    def _read_config(self, theme: Theme, field: str, folder: str) -> dict | None:
+        """The config a :meth:`_store_config` ref in *theme*'s *field* names,
+        when it points into *folder* -- else None, and a bad one is said."""
+        ref = theme.config.get(field)
+        if not (isinstance(ref, str) and ref.startswith(f"{folder}/")):
+            return None
+        resolved = self._resolve_asset_ref(ref)
+        if resolved is None:
+            log.warning("_read_config: %s %s ref %r did not resolve",
+                        theme.name, field, ref)
+            return None
+        cfg = ThemeDir(resolved).legacy_json if resolved.is_dir() else resolved
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            log.warning("_read_config: bad config %s (%s)", cfg, e)
+            return None
+        log.debug("_read_config: %s %s -> %s", theme.name, field, data)
+        return data if isinstance(data, dict) else None
+
+    def _paths_for(self, writer: str) -> Paths:
+        if self._paths is None:
+            raise RuntimeError(f"{writer} requires paths injection")
+        log.debug("_paths_for: %s", writer)
+        return self._paths
+
+    def store_screencast(
+        self, region: tuple[int, int, int, int, bool],
+    ) -> str:
+        """Store a screencast region config ``{x, y, w, h, audio}`` in the
+        user library; return its ``screencast/<id>`` ref.  A screencast is a
+        live capture, so it is not resolution-keyed."""
+        x, y, w, h, audio = region
+        log.info("store_screencast: %s", region)
+        return self._store_config(
+            self._paths_for("store_screencast").user_screencast_dir(),
+            {"x": x, "y": y, "w": w, "h": h, "audio": bool(audio)})
 
     def screencast_region(
         self, theme: Theme,
     ) -> tuple[int, int, int, int, bool] | None:
         """Resolve a theme's ``screencast`` ref → (x, y, w, h, audio), or None.
-
-        Reads the ``config.json`` written by :meth:`store_screencast`.  Used by
-        LoadTheme to resume a saved screencast.
-        """
-        ref = theme.config.get("screencast")
-        if not (isinstance(ref, str) and ref):
+        Used by LoadTheme to resume a saved screencast."""
+        d = self._read_config(theme, "screencast", "screencast")
+        if d is None:
             return None
-        resolved = self._resolve_asset_ref(ref)
-        if resolved is None:
-            log.warning("screencast_region: %s ref %r did not resolve",
-                        theme.name, ref)
-            return None
-        cfg = ThemeDir(resolved).legacy_json if resolved.is_dir() else resolved
         try:
-            d = json.loads(cfg.read_text(encoding="utf-8"))
             return (int(d["x"]), int(d["y"]), int(d["w"]),
                     int(d["h"]), bool(d["audio"]))
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            log.warning("screencast_region: bad config %s (%s)", cfg, e)
+        except (ValueError, KeyError, TypeError) as e:
+            log.warning("screencast_region: %s bad config %s (%s)", theme.name, d, e)
             return None
 
     def store_media_player(self, uri: str) -> str:
-        """Store a media-player source URI in the user library; return its ref.
-
-        Writes ``{uri}`` as JSON to ``user_media_player_dir()/<id>/config.json``
-        (``<id>`` = content hash, so identical sources dedup) and returns the
-        ref ``media_player/<id>`` that :meth:`media_player_uri` resolves back.
-        The URI may be a local path or a URL/stream — it is stored verbatim.
-        """
-        if self._paths is None:
-            raise RuntimeError("store_media_player requires paths injection")
-        blob = json.dumps({"uri": uri}, sort_keys=True).encode("utf-8")
-        asset_id = self._content_id(blob)
-        dest_dir = self._paths.user_media_player_dir() / asset_id
-        ref = f"media_player/{asset_id}"
-        cfg = ThemeDir(dest_dir).legacy_json
-        if cfg.exists():
-            log.info("store_media_player: dedup hit %s → %s", asset_id, dest_dir)
-            return ref
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        cfg.write_bytes(blob)
-        log.info("store_media_player: wrote %r → %s (ref=%s)", uri, dest_dir, ref)
-        return ref
+        """Store a media-player source URI -- a local path or a URL/stream,
+        verbatim -- in the user library; return its ``media_player/<id>`` ref."""
+        log.info("store_media_player: %r", uri)
+        return self._store_config(
+            self._paths_for("store_media_player").user_media_player_dir(),
+            {"uri": uri})
 
     def media_player_uri(self, theme: Theme) -> str | None:
         """Resolve a theme's ``media_player`` ref → its source URI, or None.
+        Used by LoadTheme to resume a saved media-player source."""
+        d = self._read_config(theme, "media_player", "media_player")
+        uri = d.get("uri") if d is not None else None
+        log.debug("media_player_uri: %s -> %r", theme.name, uri)
+        return str(uri) if uri else None
 
-        Reads the ``config.json`` written by :meth:`store_media_player`.  Used
-        by LoadTheme to resume a saved media-player source.
-        """
-        ref = theme.config.get("media_player")
-        if not (isinstance(ref, str) and ref):
-            return None
+    def store_background_config(self, prefix: str,
+                                payload: Mapping[str, Any]) -> str:
+        """Store a module background's settings -- what draws it is the
+        module's business -- in the user library; return the ``<prefix>/<id>``
+        ref a theme's ``background`` carries."""
+        log.info("store_background_config: %s %s", prefix, dict(payload))
+        return self._store_config(
+            self._paths_for("store_background_config").user_data_dir() / prefix,
+            dict(payload))
+
+    def background_config(self, ref: str) -> dict[str, Any] | None:
+        """The settings a module background *ref* names -- its folder's
+        ``config.json`` -- or None when *ref* is not one (a picture's ref is
+        a file) or it cannot be read, which is said."""
         resolved = self._resolve_asset_ref(ref)
-        if resolved is None:
-            log.warning("media_player_uri: %s ref %r did not resolve",
-                        theme.name, ref)
+        if resolved is None or not resolved.is_dir():
+            log.debug("background_config: %r is not a module background", ref)
             return None
-        cfg = ThemeDir(resolved).legacy_json if resolved.is_dir() else resolved
+        cfg = ThemeDir(resolved).legacy_json
         try:
-            uri = json.loads(cfg.read_text(encoding="utf-8"))["uri"]
-            return str(uri) if uri else None
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            log.warning("media_player_uri: bad config %s (%s)", cfg, e)
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            log.warning("background_config: bad config %s (%s)", cfg, e)
             return None
+        log.debug("background_config: %s -> %s", ref, data)
+        return data if isinstance(data, dict) else None
+
+    def module_background(self, theme: Theme) -> tuple[str, str, dict[str, Any]] | None:
+        """*theme*'s background as a module draws it -- ``(ref, prefix,
+        settings)`` -- when its ``background`` names a folder of settings
+        rather than a picture; else None."""
+        ref = theme.config.get("background")
+        if not (isinstance(ref, str) and "/" in ref):
+            log.debug("module_background: %s has no ref", theme.name)
+            return None
+        data = self.background_config(ref)
+        found = None if data is None else (ref, ref.split("/", 1)[0], data)
+        log.debug("module_background: %s -> %s", theme.name, found)
+        return found
 
     def load(self, path: Path) -> Theme:
         """Load a theme directory into a Theme dataclass.
@@ -550,6 +626,7 @@ class FileContentStore(ContentStore):
     def export_dc(
         self, theme_dir: Path, output_path: Path,
         *, elements: list[dict] | None = None,
+        flags: dict | None = None,
     ) -> Path:
         """Write *theme_dir*'s config out as legacy ``config1.dc`` to
         *output_path* — for sharing themes with Windows TRCC users.
@@ -566,9 +643,10 @@ class FileContentStore(ContentStore):
         log.info("export_dc: theme_dir=%s output_path=%s elements=%s",
                  theme_dir, output_path,
                  None if elements is None else len(elements))
-        config = self._load_config(theme_dir)
+        config = {**self._load_config(theme_dir), **(flags or {})}
         if elements is not None:
             config = {**config, "elements": elements}
+        log.debug("export_dc: flags=%s", flags)
         Dc.File(output_path).write(config)
         return output_path
 
@@ -588,6 +666,14 @@ class FileContentStore(ContentStore):
         """Write the chooser tile — see ContentStore.write_preview."""
         out = ThemeDir(theme_dir).preview
         log.info("write_preview: %d byte(s) → %s", len(png), out)
+        out.write_bytes(png)
+        return out
+
+    def write_background(self, theme_dir: Path, png: bytes) -> Path:
+        """Write the theme's own background picture -- see
+        ContentStore.write_background."""
+        out = ThemeDir(theme_dir).bg
+        log.info("write_background: %d byte(s) → %s", len(png), out)
         out.write_bytes(png)
         return out
 
@@ -635,6 +721,28 @@ class FileContentStore(ContentStore):
             raise ThemeError(f"Failed to delete {target}: {e}") from e
         return target
 
+    def user_theme_folders(self) -> builtins.list[Path]:
+        """Every ordinary ``theme{w}{h}`` folder of the user's saved themes."""
+        root = self._paths_for("user_theme_folders").user_data_dir()
+        # Resolved: a saved path to a theme (``current_theme``) is resolved.
+        found = (sorted(d.resolve() for d in root.glob("theme*")
+                        if d.is_dir() and d.name[5:].isdigit())
+                 if root.is_dir() else [])
+        log.info("user_theme_folders: %s", [d.name for d in found])
+        return found
+
+    def move_theme(self, theme_dir: Path, into: Path) -> Path:
+        """Move *theme_dir* into *into*, never over another theme."""
+        into.mkdir(parents=True, exist_ok=True)
+        name, n = theme_dir.name, 1
+        target = into / name
+        while target.exists():
+            n += 1
+            target = into / f"{name} ({n})"
+        theme_dir.rename(target)
+        log.info("move_theme: %s -> %s", theme_dir, target)
+        return target.resolve()
+
     def background_path(self, theme: Theme) -> Path | None:
         """Return the theme's background — a referenced library asset or
         the in-dir ``00.png`` / video file.
@@ -647,6 +755,16 @@ class FileContentStore(ContentStore):
         ship the thumbnail to the device).
         """
         ref = theme.config.get("background")
+        found = self._resolve_asset_ref(ref) if isinstance(ref, str) and ref else None
+        if found is not None and found.is_dir():
+            # A ref naming a FOLDER is a module's background (its settings),
+            # readable or not -- never a picture to draw.  Its picture is the
+            # theme's own still beside it (SaveTheme writes one), which an
+            # export carries and a TRCC without the module shows.
+            still = ThemeDir(theme.path).bg
+            log.debug("background_path: %s → a module's background (%s), "
+                      "still %s", theme.name, ref, still.exists())
+            return still if still.exists() else None
         if isinstance(ref, str) and ref:
             resolved = self._resolve_asset_ref(ref)
             if resolved is not None:
@@ -806,8 +924,15 @@ class FileContentStore(ContentStore):
         _scan(user_masks_dir, is_custom=True)
         return masks
 
-    def export(self, theme_path: Path, archive_path: Path) -> None:
-        """Archive a theme as a self-contained, shareable zip.
+    def export(self, theme_path: Path, archive_path: Path, *,
+               background: Path | None = None) -> None:
+        """Archive a theme as a self-contained, shareable file.
+
+        ``.tr`` writes the Windows app's own format, so a Windows user can
+        import it (#272); it holds a still background or a Theme.zt, never an
+        mp4, exactly like a Windows export.  A video reaches it as a Theme.zt
+        the caller baked and passed as *background*.  Anything else is our
+        zip, which keeps every file.
 
         A saved theme references its background/mask in the user library
         (Phase D), so a raw dir-zip would omit them.  Export DEREFERENCES:
@@ -822,7 +947,11 @@ class FileContentStore(ContentStore):
         if not theme_path.is_dir():
             raise ThemeError(f"Theme path is not a directory: {theme_path}")
 
-        members = self._export_members(self.load(theme_path), theme_path)
+        members = self._export_members(self.load(theme_path), theme_path,
+                                       background)
+        if archive_path.suffix.lower() == ".tr":
+            self._export_tr(theme_path, members, archive_path)
+            return
         try:
             with zipfile.ZipFile(archive_path, "w",
                                  compression=zipfile.ZIP_DEFLATED) as zf:
@@ -838,21 +967,82 @@ class FileContentStore(ContentStore):
         log.info("Exported %s → %s (%d member(s): %s)",
                  theme_path, archive_path, len(members), sorted(members))
 
+    def export_unsaved(
+        self, manifest: dict, archive_path: Path, *,
+        background: Path | bytes | None,
+        mask: Path | None,
+        preview: bytes | None,
+    ) -> None:
+        """Assemble live state as a throwaway theme dir, then :meth:`export` it.
+
+        The dir follows the self-contained convention :meth:`export` already
+        reads -- ``00.png`` or ``Theme.<ext>``, ``01.png``, ``Theme.png`` and
+        the manifest -- so the archive is built by the one writer every export
+        uses, and the temp dir is gone on return, success or not.
+        """
+        log.info("export_unsaved: %s (bg=%s mask=%s preview=%s)",
+                 archive_path,
+                 "png" if isinstance(background, bytes) else background,
+                 mask, preview is not None)
+        with tempfile.TemporaryDirectory(prefix="trcc-export-") as tmp:
+            theme_dir = Path(tmp) / "theme"
+            theme_dir.mkdir()
+            if isinstance(background, bytes):
+                (theme_dir / ThemeDir.BG).write_bytes(background)
+            elif background is not None:
+                # The member names ``_export_members`` gives a referenced
+                # background, so the two exporters cannot disagree.
+                ext = background.suffix.lower()
+                name = ThemeDir.video(ext) if ext in _VIDEO_EXTS else ThemeDir.BG
+                shutil.copyfile(background, theme_dir / name)
+            if mask is not None:
+                shutil.copyfile(mask, theme_dir / ThemeDir.MASK)
+            if preview is not None:
+                (theme_dir / ThemeDir.PREVIEW).write_bytes(preview)
+            self.write_manifest(theme_dir, manifest)
+            self.export(theme_dir, archive_path)
+
+    def _export_tr(self, theme_path: Path, members: dict[str, Path | bytes],
+                   archive_path: Path) -> None:
+        """Write *members* as a Windows ``.tr``: a still ``00.png`` or a
+        ``Theme.zt``, as ``FormCZTV.buttonDaoChu_Click`` writes one.  Any
+        other video has no slot and is refused by :func:`Tr.write`."""
+        def read(name: str) -> bytes | None:
+            log.debug("_export_tr.read: %s", name)
+            source = members.get(name)
+            return source.read_bytes() if isinstance(source, Path) else source
+
+        data = Tr.write(Tr.TrTheme(
+            config_dc=Dc.Writer().serialize(self._load_config(theme_path)),
+            mask_png=read(ThemeDir.MASK),
+            background_png=read(ThemeDir.BG),
+            theme_zt=read(ThemeDir.ZT),
+        ))
+        try:
+            archive_path.write_bytes(data)
+        except OSError as e:
+            raise ThemeError(f"Failed to write {archive_path}: {e}") from e
+        log.info("Exported %s → %s (Windows .tr, %d bytes)",
+                 theme_path, archive_path, len(data))
+
     def _export_members(
-        self, theme: Theme, theme_path: Path,
+        self, theme: Theme, theme_path: Path, background: Path | None = None,
     ) -> dict[str, Path | bytes]:
         """Resolve a theme into its self-contained archive members.
 
         Maps each archive entry name to a source ``Path`` (copied
         verbatim) or ``bytes`` (the rebuilt manifest).  Dereferences the
         background/mask refs to library files via Phase-B resolution, so
-        the archive carries the bytes, not the refs.
+        the archive carries the bytes, not the refs.  *background*, when
+        given, stands in for the theme's own.
         """
         members: dict[str, Path | bytes] = {}
 
-        bg = self.background_path(theme)
+        bg = background or self.background_path(theme)
+        if background is not None:
+            log.info("export: background overridden by %s", background)
         if bg is not None and bg.suffix.lower() in _VIDEO_EXTS:
-            members[f"Theme{bg.suffix.lower()}"] = bg
+            members[ThemeDir.video(bg.suffix)] = bg
             log.info("export: bundling video bg %s", bg.name)
         elif bg is not None:
             members[ThemeDir.BG] = bg
@@ -899,24 +1089,21 @@ class FileContentStore(ContentStore):
                 "(refusing to overwrite — choose a different name)",
             )
 
+        with archive_path.open("rb") as f:
+            windows = Tr.is_tr(f.read(4))
         into_dir.mkdir(parents=True)
         try:
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                skipped: list[str] = []
-                for info in zf.infolist():
-                    if not is_safe_zip_member(info.filename):
-                        skipped.append(info.filename)
-                        continue
-                    zf.extract(info, into_dir)
-                if skipped:
-                    log.warning(
-                        "FileContentStore.import_: skipped %d unsafe member(s) in %s: %s",
-                        len(skipped), archive_path, skipped,
-                    )
+            if windows:
+                self._import_tr(archive_path, into_dir)
+            else:
+                self._extract_zip(archive_path, into_dir)
+        except ThemeError:
+            shutil.rmtree(into_dir, ignore_errors=True)
+            raise
         except zipfile.BadZipFile as e:
             shutil.rmtree(into_dir, ignore_errors=True)
             raise ThemeError(
-                f"Not a valid zip archive: {archive_path}: {e}",
+                f"Not a Windows .tr theme or a zip archive: {archive_path}: {e}",
             ) from e
         except OSError as e:
             shutil.rmtree(into_dir, ignore_errors=True)
@@ -928,6 +1115,33 @@ class FileContentStore(ContentStore):
             # Archive extracted but isn't a valid theme — clean up + re-raise.
             shutil.rmtree(into_dir, ignore_errors=True)
             raise
+
+    def _import_tr(self, archive_path: Path, into_dir: Path) -> None:
+        """Unpack a Windows ``.tr`` into the theme files it carries (#272)."""
+        theme = Tr.read(archive_path.read_bytes())
+        files = {ThemeDir.DC: theme.config_dc, ThemeDir.MASK: theme.mask_png,
+                 ThemeDir.BG: theme.background_png, ThemeDir.ZT: theme.theme_zt}
+        for name, data in files.items():
+            if data is not None:
+                (into_dir / name).write_bytes(data)
+        log.info("_import_tr: %s → %s (%s)", archive_path, into_dir,
+                 sorted(n for n, d in files.items() if d is not None))
+
+    def _extract_zip(self, archive_path: Path, into_dir: Path) -> None:
+        """Extract our own zip export, refusing zip-slip members."""
+        log.info("_extract_zip: %s → %s", archive_path, into_dir)
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            skipped: list[str] = []
+            for info in zf.infolist():
+                if not is_safe_zip_member(info.filename):
+                    skipped.append(info.filename)
+                    continue
+                zf.extract(info, into_dir)
+            if skipped:
+                log.warning(
+                    "FileContentStore.import_: skipped %d unsafe member(s) in %s: %s",
+                    len(skipped), archive_path, skipped,
+                )
 
     # ── internals ─────────────────────────────────────────────────────
 
@@ -1174,7 +1388,7 @@ def _legacy_json_to_next_config(raw: dict, theme_name: str) -> dict:
     return out
 
 
-_LEGACY_FONT_DEFAULTS = {"name": "Microsoft YaHei", "size": 24, "style": "regular"}
+_LEGACY_FONT_DEFAULTS = {"name": THEME_FONT, "size": 24, "style": "regular"}
 
 
 def _legacy_entry_to_next_element(entry: dict) -> dict | None:

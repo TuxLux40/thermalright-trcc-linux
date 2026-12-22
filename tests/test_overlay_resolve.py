@@ -96,7 +96,7 @@ def test_an_unsupported_metric_says_so_instead_of_blaming_the_tick(caplog):
     from trcc.adapters.render.qt import QtRenderer
     from trcc.services.overlay import OverlayService
 
-    svc = OverlayService(QtRenderer(), unsupported=frozenset({"cpu:power"}))
+    svc = OverlayService(QtRenderer(), unsupported=lambda: frozenset({"cpu:power"}))
     surface = svc._r.create_surface(64, 64)
 
     with caplog.at_level(logging.WARNING, logger="trcc.services.overlay"):
@@ -110,13 +110,13 @@ def test_an_unsupported_metric_says_so_instead_of_blaming_the_tick(caplog):
 
 
 def test_a_supported_metric_that_missed_a_tick_says_THAT(caplog):
-    """The other half — the host CAN read it, so this one may resolve."""
+    """The other half — a backend here could supply it, so this one may resolve."""
     import logging
 
     from trcc.adapters.render.qt import QtRenderer
     from trcc.services.overlay import OverlayService
 
-    svc = OverlayService(QtRenderer(), unsupported=frozenset({"cpu:power"}))
+    svc = OverlayService(QtRenderer(), unsupported=lambda: frozenset({"cpu:power"}))
     surface = svc._r.create_surface(64, 64)
 
     with caplog.at_level(logging.WARNING, logger="trcc.services.overlay"):
@@ -126,8 +126,8 @@ def test_a_supported_metric_that_missed_a_tick_says_THAT(caplog):
         )
 
     assert "UNSUPPORTED" not in caplog.text
-    assert "this tick" in caplog.text
-    assert "CAN read it" in caplog.text
+    assert "has no reading" in caplog.text
+    assert "may supply it once it answers" in caplog.text
 
 
 def test_the_app_actually_wires_the_unsupported_set(fake_platform) -> None:
@@ -143,10 +143,10 @@ def test_the_app_actually_wires_the_unsupported_set(fake_platform) -> None:
 
     known = frozenset({"cpu:power", "disk:temp"})
     sensors = fake_platform.sensors()
-    sensors.unsupported = lambda: known          # type: ignore[method-assign]
+    sensors.unsupported = lambda: known
 
     app = App(platform=fake_platform, renderer=QtRenderer())
 
-    assert app.display._overlay._unsupported == known, (
+    assert app.display._overlay._unsupported() == known, (
         "App built an OverlayService without the host's unsupported set"
     )

@@ -31,26 +31,46 @@ import os
 import platform as py_platform
 import sys
 from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ...core.errors import HandshakeError, TransportError
-from ...core.models import Kind, ProductInfo
+from ...core.models import DeviceInfo, Kind, ModuleInfo, ProductInfo, format_device_key
 from ...core.ports import Paths, Platform
 from ...core.registry import find_product
+from ...core.variants import get_variant_override
 from ...services.settings import resolve_config_path
 from ..device import DEVICES
-from ..infra.logging import log_chain, tail_log, tail_log_actions
+from ..infra.logging import OwnLines, log_chain, log_problems, tail_log, tail_log_actions
 from .health import HealthReport, run_health_checks
 from .install import InstallInfo, collect_install_info
 
 log = logging.getLogger(__name__)
 
-# Marker for the connect-time handshake line ("BulkLcd handshake OK: PM=…",
-# "HidLcd handshake OK: …", etc.).  Scraped from the FULL log as a fallback
-# when a live probe can't run.
-_HANDSHAKE_LOG_MARKER = "handshake OK"
+# The lines that say HOW each device was reached, not only that it answered:
+# which transport opened, what the App chose for a quirked panel, what the
+# streaming probe heard, the endpoints, and the handshake itself.  Scraped from
+# the FULL log, because a connect is the oldest thing in a session and the
+# tail has long dropped it (#343: the report said "handshake OK" and nothing
+# about the path, so a blank panel could not be told from a working one).
+# Every phrase must still be in a log message under src/ -- gated by
+# tests/test_diagnostics.py, so a reworded message cannot drop out silently.
+_CONNECT_LOG_MARKERS = (
+    "handshake OK",                          # every wire: what the panel said
+    ".open_transport: wire=",                # which transport the OS opened
+    "quirk_transport=",                      # the App's attach, per try
+    "trying the ordinary transport first",
+    "retrying on HID output reports",
+    "ordinary transport failed",
+    "streaming probe",                       # firmware-4.07 probe memory
+    "streaming-firmware connect",
+    "no streaming handshake reply",
+    "volunteered nothing",
+    "streaming connect OK",
+    "Endpoints detected:",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +82,8 @@ class DebugReport:
     install: InstallInfo | None = None
     devices: list[dict[str, str]] = field(default_factory=list)
     devices_error: str = ""
+    modules: list[ModuleInfo] = field(default_factory=list)
+    modules_error: str = ""
     sensors: list[dict[str, str]] = field(default_factory=list)
     sensors_error: str = ""
     powercap: list[dict[str, str]] = field(default_factory=list)
@@ -71,7 +93,8 @@ class DebugReport:
     health: HealthReport = field(default_factory=HealthReport)
     log_tail: list[str] = field(default_factory=list)
     log_actions: list[str] = field(default_factory=list)
-    handshake_log: list[str] = field(default_factory=list)
+    log_problems: list[str] = field(default_factory=list)
+    connect_log: list[str] = field(default_factory=list)
 
     def render_text(self) -> str:
         """Render the report as a single string for clipboard/file output."""
@@ -84,16 +107,20 @@ class DebugReport:
         sections.append(_render_kv("Platform", self.platform_info))
         sections.append(_render_kv("Paths", self.paths))
         sections.append(_render_devices(self.devices, self.devices_error))
-        handshake = _render_handshake_log(self.handshake_log)
-        if handshake:
-            sections.append(handshake)
+        connect = _render_connect_log(self.connect_log)
+        if connect:
+            sections.append(connect)
+        sections.append(_render_modules(self.modules, self.modules_error))
         sections.append(_render_sensors(self.sensors, self.sensors_error))
         sections.append(_render_powercap(self.powercap))
         sections.append(_render_settings(self.settings_json, self.settings_error))
         sections.append(_render_state_files(self.state_files))
         sections.append(_render_health(self.health))
-        # Narrative before detail: what the reporter DID reaches back through
-        # the whole log, the raw tail is only the last moments before it.
+        # What went wrong, with what led up to it, before everything else in
+        # the log: it is what a report is read for.  Then the narrative --
+        # what the reporter DID reaches back through the whole log -- and the
+        # raw tail, only the last moments.
+        sections.append(_render_log_problems(self.log_problems))
         sections.append(_render_log_actions(self.log_actions))
         sections.append(_render_log_tail(self.log_tail))
         return "\n\n".join(sections) + "\n"
@@ -110,10 +137,22 @@ def build_debug_report(
     settings_path: Path | None = None,
     log_tail_lines: int = 1000,
     log_action_lines: int = 500,
+    held: Mapping[str, Mapping[str, str]] | None = None,
+    probe: bool = True,
+    modules: Sequence[ModuleInfo] = (),
+    modules_error: str = "",
 ) -> DebugReport:
-    """Collect every section into a DebugReport."""
+    """Collect every section into a DebugReport.
+
+    *held* and *probe*: see :func:`_collect_devices`.  *modules* and
+    *modules_error*: what the App that runs them said, gathered by the caller
+    -- this collects nothing of them itself.
+    """
     log.info("build_debug_report: gathering sections "
              "(log_tail=%d actions=%d)", log_tail_lines, log_action_lines)
+    # From here on this process logs about reading the log; every log
+    # section leaves those lines out (#330: 688 of 694).
+    own = OwnLines.from_now()
     timestamp = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # Best-effort like every other collector: a report from a broken install is
@@ -127,17 +166,18 @@ def build_debug_report(
 
     info = _collect_platform_info(platform)
     path_table = _collect_paths(platform)
-    devices, devices_err = _collect_devices(platform)
+    devices, devices_err = _collect_devices(platform, held=held, probe=probe)
     sensors, sensors_err = _collect_sensors(platform)
     powercap = _collect_powercap()
     live_settings = settings_path or resolve_config_path(platform.paths())
     settings_text, settings_err = _read_settings_file(live_settings)
     state_files = _collect_state_files(platform.paths(), live_settings)
-    health = run_health_checks(platform)
+    health = run_health_checks(platform, modules=modules)
     log_path = platform.paths().log_file()
-    log_lines = tail_log(log_path, n_lines=log_tail_lines)
-    action_lines = tail_log_actions(log_path, n_lines=log_action_lines)
-    handshake_log = _scrape_handshake_lines(log_path)
+    log_lines = tail_log(log_path, n_lines=log_tail_lines, skip=own)
+    action_lines = tail_log_actions(log_path, n_lines=log_action_lines, skip=own)
+    problem_lines = log_problems(log_path, skip=own)
+    connect_log = _scrape_connect_lines(log_path)
 
     return DebugReport(
         timestamp=timestamp,
@@ -146,6 +186,8 @@ def build_debug_report(
         install=install,
         devices=devices,
         devices_error=devices_err,
+        modules=list(modules),
+        modules_error=modules_error,
         sensors=sensors,
         sensors_error=sensors_err,
         powercap=powercap,
@@ -155,7 +197,8 @@ def build_debug_report(
         health=health,
         log_tail=log_lines,
         log_actions=action_lines,
-        handshake_log=handshake_log,
+        log_problems=problem_lines,
+        connect_log=connect_log,
     )
 
 
@@ -198,9 +241,19 @@ def _collect_paths(platform: Platform) -> dict[str, str]:
 
 def _collect_devices(
     platform: Platform,
+    held: Mapping[str, Mapping[str, str]] | None = None,
+    probe: bool = True,
 ) -> tuple[list[dict[str, str]], str]:
-    """Scan + enrich with product-registry metadata; return (rows, error)."""
-    log.debug("_collect_devices: called")
+    """Scan + enrich with product-registry metadata; return (rows, error).
+
+    *held* maps a device key to the handshake the running App reported for
+    it: that device is never probed, because a probe is a second handle on a
+    panel the App is driving.  *probe* False probes nothing at all -- what
+    the caller asks for when an App is running but did not answer, since it
+    may still hold every panel.
+    """
+    held = held or {}
+    log.debug("_collect_devices: held=%s probe=%s", sorted(held), probe)
     try:
         infos = platform.scan_devices()
     except (OSError, RuntimeError) as e:
@@ -232,7 +285,7 @@ def _collect_devices(
         # identical in every log we have (#150) -- and remote_wakeup explains
         # why two panels of the same product behave differently: one that
         # cannot wake the host is never autosuspended at all.
-        power = platform.usb_power_state(info.vid, info.pid)
+        power = platform.usb_power_state(info.vid, info.pid, info.unit)
         if power is not None:
             row["power"] = (
                 f"control={power.control} status={power.runtime_status} "
@@ -245,15 +298,50 @@ def _collect_devices(
         # geometry.  Without this the report only has them if the connect-time
         # log line survived in the tail, which on a long session it never does.
         if product is not None:
-            handshake = _probe_handshake(platform, product)
+            handshake = _device_handshake(platform, product, info,
+                                          held, probe)
             if handshake is not None:
                 row.update({f"hs_{k}": v for k, v in handshake.items()})
+                row["product"] = _identified_name(info, product, handshake)
         rows.append(row)
     return rows, ""
 
 
+def _device_handshake(
+    platform: Platform, product: ProductInfo, info: DeviceInfo,
+    held: Mapping[str, Mapping[str, str]], probe: bool,
+) -> dict[str, str] | None:
+    """The App's answer for a panel it holds, else a live probe if allowed."""
+    if (from_app := held.get(info.key)) is not None:
+        log.info("_device_handshake: %s held by the running App — its "
+                 "handshake, no second probe", info.key)
+        return dict(from_app)
+    if not probe:
+        log.info("_device_handshake: %s not probed — a running App did not "
+                 "answer and may hold it", info.key)
+        return None
+    return _probe_handshake(platform, product, info.unit)
+
+
+def _identified_name(info: DeviceInfo, product: ProductInfo,
+                     handshake: dict[str, str]) -> str:
+    """The cooler the handshake names, with the catalog's guess beside it.
+
+    One USB id covers many coolers, so the catalog name is often wrong -- the
+    report printed "GrandVision 360 AIO" directly above its own probe line
+    ``handshake: PM=4 SUB=5``, which identifies a Peerless Vision 360 (#272).
+    Resolved exactly as ConnectDevice resolves it: the variant override.
+    """
+    override = get_variant_override(info.vid, info.pid,
+                                    int(handshake["pm"]), int(handshake["sub"]))
+    name = override.display_name if override is not None else ""
+    log.info("_identified_name: %s pm=%s sub=%s -> %r", info.key,
+             handshake["pm"], handshake["sub"], name or product.product)
+    return f"{name} (catalog: {product.product})" if name else product.product
+
+
 def _probe_handshake(
-    platform: Platform, product: ProductInfo,
+    platform: Platform, product: ProductInfo, unit: str = "",
 ) -> dict[str, str] | None:
     """Connect the device, capture its handshake bytes, then disconnect.
 
@@ -270,7 +358,7 @@ def _probe_handshake(
     failure.  A diagnostic must never abort the report, so every failure is
     swallowed into the fallback.
     """
-    key = f"{product.vid:04x}:{product.pid:04x}"
+    key = format_device_key(product.vid, product.pid, unit)
     log.info("_probe_handshake: %s wire=%s", key, product.wire.value)
     if product.kind is not Kind.LCD:
         log.info("_probe_handshake: %s is %s, not LCD — no frame handshake",
@@ -279,7 +367,10 @@ def _probe_handshake(
     device = None
     try:
         cls = DEVICES[product.wire]
-        transport = platform.open_transport(product.wire, product.vid, product.pid)
+        # The unit's OWN port: unit-less, both of two identical coolers
+        # probed the first one and the report showed one panel twice (#287).
+        transport = platform.open_transport(product.wire, product.vid,
+                                            product.pid, unit=unit)
         device = cls(product, transport)
         result = device.connect()
     except (OSError, HandshakeError, TransportError, RuntimeError) as e:
@@ -295,7 +386,9 @@ def _probe_handshake(
         "sub": str(result.sub_byte),
         "fbl": str(result.fbl) if result.fbl is not None else "?",
         "resolution": f"{result.resolution[0]}x{result.resolution[1]}",
-        "raw": result.raw_response.hex(),
+        # The first 64 bytes, as the report's label says: a Windows poll keeps
+        # its whole 57,600-byte reply, which printed as 113 KB of hex.
+        "raw": result.raw_response[:64].hex(),
     }
     log.info("_probe_handshake: %s → PM=%s SUB=%s fbl=%s resolution=%s",
              key, handshake["pm"], handshake["sub"], handshake["fbl"],
@@ -303,14 +396,16 @@ def _probe_handshake(
     return handshake
 
 
-def _scrape_handshake_lines(log_path: Path, keep: int = 6) -> list[str]:
-    """The most recent ``handshake OK`` lines from the FULL log (not the tail).
+def _scrape_connect_lines(log_path: Path, keep: int = 30) -> list[str]:
+    """The most recent connect-path lines from the FULL log (not the tail).
 
-    The fallback for :func:`_probe_handshake`: when a live probe can't run
-    (the GUI holds the device), the connect-time handshake line may still be
-    somewhere in the log — but earlier than the tail window.  Scans the whole
-    rotation set keeping only the last *keep* matches, so it stays
-    memory-bounded even on a large log.
+    Each connect logs ~6-8 of them (``_CONNECT_LOG_MARKERS``): the transport,
+    the App's choice for a quirked panel, the streaming probe, the endpoints
+    and the handshake.  When a live probe can't run (the App holds the
+    device) they are the only record of how the panel was reached -- and they
+    are earlier than the tail window.  Scans the whole rotation set keeping
+    only the last *keep* matches, so it stays memory-bounded even on a large
+    log; 30 is the last few connects, retries included.
 
     "Full log" means the CHAIN, not the live segment.  Reaching further back
     than the tail is this function's entire purpose, and a rollover defeated it
@@ -318,18 +413,18 @@ def _scrape_handshake_lines(log_path: Path, keep: int = 6) -> list[str]:
     oldest line in a session, so it is the first one a rotation moves out of
     the file this used to read.
     """
-    log.debug("_scrape_handshake_lines: %s (keep=%d)", log_path, keep)
+    log.debug("_scrape_connect_lines: %s (keep=%d)", log_path, keep)
     recent: deque[str] = deque(maxlen=keep)
     for segment in log_chain(log_path):
         try:
             with segment.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
-                    if _HANDSHAKE_LOG_MARKER in line:
+                    if any(m in line for m in _CONNECT_LOG_MARKERS):
                         recent.append(line.rstrip("\n"))
         except OSError as e:
-            log.debug("_scrape_handshake_lines: read failed on %s: %s",
+            log.debug("_scrape_connect_lines: read failed on %s: %s",
                       segment, e)
-    log.debug("_scrape_handshake_lines: found %d line(s)", len(recent))
+    log.debug("_scrape_connect_lines: found %d line(s)", len(recent))
     return list(recent)
 
 
@@ -560,13 +655,37 @@ def _render_devices(rows: list[dict[str, str]], error: str) -> str:
     return f"## Devices ({len(rows)})\n" + "\n".join(lines)
 
 
-def _render_handshake_log(lines: list[str]) -> str:
-    """The scraped-from-log handshake fallback section (omitted when empty)."""
-    log.debug("_render_handshake_log: lines=%s", lines)
+def _render_modules(modules: list[ModuleInfo], error: str) -> str:
+    """Which modules are on, as the App that runs them said -- and why one
+    does not run.  ``trcc.json`` holds the switches; only the App knows a
+    folder copied in by hand, or a module that cannot run on this machine."""
+    log.debug("_render_modules: %s error=%s",
+              {m.key: m.enabled for m in modules}, error)
+    if error:
+        return f"## Modules\n  Not listed: {error}"
+    if not modules:
+        return "## Modules\n  (none)"
+    lines: list[str] = []
+    for m in modules:
+        by = f"  by {m.author}" if m.author else ""
+        lines.append(f"  [{'on ' if m.enabled else 'off'}] {m.key:16}  "
+                     f"version {m.version or '?'}  {m.origin}{by}")
+        if m.problem:
+            why = "cannot run here" if m.allowed else "not run"
+            lines.append(f"        {why}: {m.problem}")
+        if m.locked:
+            lines.append(f"        locked: {m.locked}")
+    on = sum(m.enabled for m in modules)
+    return f"## Modules ({on} of {len(modules)} on)\n" + "\n".join(lines)
+
+
+def _render_connect_log(lines: list[str]) -> str:
+    """How each device was reached, scraped from the log (omitted when empty)."""
+    log.debug("_render_connect_log: %d line(s)", len(lines))
     if not lines:
         return ""
     body = "\n".join(f"  {line}" for line in lines)
-    return f"## Handshake (from log — fallback)\n{body}"
+    return f"## Connect (from log)\n{body}"
 
 
 def _render_sensors(rows: list[dict[str, str]], error: str) -> str:
@@ -630,6 +749,19 @@ def _render_health(report: HealthReport) -> str:
         f"{len(report.checks)} total)"
     )
     return f"## Health {summary}\n" + "\n".join(lines)
+
+
+def _render_log_problems(lines: list[str]) -> str:
+    """Every warning and error, with the lines before and after each."""
+    log.debug("_render_log_problems: %d line(s)", len(lines))
+    if not lines:
+        return "## Errors\n  (no warnings or errors in the log)"
+    body = "\n".join(f"  {line}" for line in lines)
+    return (
+        f"## Errors ({len(lines)} lines: every warning and error in the WHOLE "
+        "log, with what led up to it and what followed)\n"
+        f"{body}"
+    )
 
 
 def _render_log_actions(lines: list[str]) -> str:

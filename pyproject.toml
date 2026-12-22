@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "trcc-linux"
-version = "9.10.0"
+version = "9.12.9"
 description = "Linux implementation of Thermalright LCD Control Center"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -23,32 +23,63 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: System :: Hardware",
     "Topic :: System :: Monitoring",
 ]
 
 dependencies = [
-    "PySide6>=6.5.0",
+    # PySide6 6.12.0 releases Py_None one time too many on every call that
+    # returns nothing (measured: -1 refcount per QImage.fill / setPixel /
+    # QPainter.setPen).  None is immortal from Python 3.12, so only 3.10 and
+    # 3.11 suffer -- and there the process aborts ("none_dealloc: deallocating
+    # None") after ~5000 such calls, i.e. seconds into rendering.  6.11.2 is
+    # clean on both.  Lift the cap once a 6.12.x is measured clean on 3.10.
+    "PySide6>=6.5.0,<6.12; python_version < '3.12'",
+    "PySide6>=6.5.0; python_version >= '3.12'",
     "numpy>=1.24.0",
     "psutil>=5.9.0",
     "pyusb>=1.2.0",
     # libusb-package bundles libusb-1.0.dll on Windows so pip-installed
     # users get a working pyusb backend out of the box. Pyocd's canonical
     # pattern (#131 — usb.core.NoBackendError on pip-install Windows).
-    # Pinned for Windows + Python <3.14 because upstream wheels only go
-    # to cp313 (verified PyPI 2026-05-14); pip install of trcc-linux on
-    # Python 3.14 Windows would otherwise fail at sdist build. Lift the
-    # python_version cap once libusb-package ships a cp314 wheel.
-    "libusb-package>=1.0.26.3; sys_platform == 'win32' and python_version < '3.14'",
+    # 1.0.30 is one py3-none wheel, so every Python 3 installs it (1.0.26
+    # stopped at cp313).  It is also the floor because Windows names a
+    # panel's socket (#287, _windows_drives) the way libusb >= 1.0.29 numbers
+    # buses; 1.0.26 numbered them by host controller instead.
+    "libusb-package>=1.0.30.0; sys_platform == 'win32'",
     "click>=7.0",
     "typer>=0.9.0",
     "fastapi>=0.100",
+    # The LAN API's opt-in TLS (`trcc api --tls`): a self-signed certificate
+    # made once and pinned by fingerprint.  Imported only under --tls.  Floor
+    # MEASURED, not guessed: the TLS tests pass on 3.4.8 (Ubuntu 22.04), 38.0.4
+    # (Debian 12), 41.0.7 (Ubuntu 24.04) and 50.
+    "cryptography>=3.4.8",
     "tzdata>=2024.1; sys_platform == 'win32'",
     "uvicorn[standard]>=0.20",
-    "python-multipart>=0.0.6",
+    # >=0.0.18, not >=0.0.6, for two reasons measured together: 0.0.13
+    # renamed the import to ``python_multipart`` and FastAPI >=0.113 probes
+    # THAT name first, falling back to ``multipart.multipart`` — an import
+    # name an unrelated PyPI project also claims, so the old floor let a
+    # resolver produce a tree where FastAPI refuses every form route at
+    # import.  0.0.18 is the floor FastAPI's own "standard" extra pins.
+    "python-multipart>=0.0.18",
     "prompt_toolkit>=3.0.0",
     "sounddevice>=0.4.6",
     "wmi>=1.5.1; sys_platform == 'win32'",
+    # Windows: the named pipe every UI reaches the shared App through
+    # (adapters/infra/named_pipe.py) -- CPython has no AF_UNIX on Windows.
+    # wmi already pulls it in; declared because TRCC imports it directly.
+    "pywin32>=306; sys_platform == 'win32'",
+    # Windows audio visuals: what is playing, by WASAPI loopback (ffmpeg has no
+    # WASAPI input).  BSD-3, pure Python over cffi (~44 KB), numpy already here.
+    "soundcard>=0.4.6; sys_platform == 'win32'",
+    # macOS audio visuals: what is playing, by a Core Audio tap (14.2+; no
+    # driver to install).  MIT; needs Python 3.11+, below that the gallery says so.
+    "catap>=0.6.0; sys_platform == 'darwin' and python_version >= '3.11'",
     "certifi>=2023.7.22",
     # Linux hotplug: live device attach/detach + boot-time coldplug.  Without
     # it the udev monitor can't start, so a device plugged in after launch (or
@@ -97,7 +128,7 @@ dev = [
     # was declared nowhere and worked only because every machine that had run
     # the suite happened to have it installed already.  The first environment
     # that did not was the Windows CI job, on its first ever run.
-    "pytest-xdist>=3.0",
+    "pytest-xdist>=3.2",          # --dist worksteal arrived in 3.2
     "ruff>=0.4.0",
     # httpx2, not httpx: starlette.testclient does `try: import httpx2 / except:
     # import httpx` + a DeprecationWarning. Pinning the old one made the suite
@@ -105,6 +136,9 @@ dev = [
     # starlette drops the fallback. Nothing of ours imports httpx directly.
     "httpx2>=2.0",
     "types-qrcode>=7.0",
+    # CLDR's locale data, read by dev/tools/cldr_weekdays.py to make the panel's
+    # weekdays in every language.  A dev tool's only: TRCC never imports it.
+    "babel>=2.12",
 ]
 all = [
     "trcc-linux[nvidia,wayland,hid,remote,dev]",
@@ -145,6 +179,11 @@ exclude = [
     # Theme/web data is downloaded on first run — never ship in wheel.
     "**/data/Theme*/**",
     "**/data/Web/**",
+    # The Audio Visualizer is an ADD-ON: a user installs it from the signed
+    # module index, so no wheel — and therefore no deb/rpm/Arch/Nix package,
+    # which are all built from this wheel — carries it.  Its source stays in
+    # the tree so pyright, every gate and the tests still read it.
+    "src/trcc/modules/visualizer/**",
 ]
 artifacts = [
     # Only GUI assets — never data/ (themes are downloaded on first run).
@@ -157,13 +196,35 @@ artifacts = [
     "**/assets/**/*.service",
     "**/assets/**/*.policy",
     "**/assets/**/*.svg",
-    # Privileged MCHBAR timing reader (no extension) — distro packages install
-    # it to /usr/bin/trcc-imc; shipped here so it's in the sdist/wheel too.
+    # Every visual's GLSL (adapters/visual/_gl.py SHADERS) -- read at runtime.
+    "**/assets/**/*.glsl",
+    # Each built-in module's manifest (adapters/modules/_catalog.py), beside
+    # its icon -- read at runtime to list a module without importing it.
+    "**/assets/modules/*/module.json",
+    # KarmaViz's palettes and presets, its licence and what we changed.
+    "**/assets/karmaviz/**/*.json",
+    "**/assets/karmaviz/LICENSE",
+    "**/assets/karmaviz/NOTICE",
+    # Privileged helpers (no extension), the polkit policy's only targets —
+    # distro packages install them to /usr/bin; shipped here so they are in
+    # the sdist/wheel too.  trcc-imc: MCHBAR timings.  trcc-dmi: DRAM slots.
+    # trcc-ram-access: the opt-in RAM-lighting grant; -off: removing it.
     "**/assets/trcc-imc",
+    "**/assets/trcc-dmi",
+    "**/assets/trcc-ram-access",
+    "**/assets/trcc-ram-access-off",
+    # trcc-module-devices: an installed module's USB devices; -off: taking them back.
+    "**/assets/trcc-module-devices",
+    "**/assets/trcc-module-devices-off",
     # SELinux policy source — `trcc system setup` builds + loads it on Fedora
     # so source/pip installs can pass the USB/SCSI ioctls (packages ship the
     # compiled .pp via the rpm).
     "**/data/trcc_usb.te",
+    # LAST, because pathspec takes the last pattern that matches: the add-on
+    # module's files are not artifacts of THIS build (see the exclude above).
+    # Hatchling's artifact patterns override ``exclude`` -- measured, the
+    # exclude alone still shipped 305 of its asset files.
+    "!src/trcc/modules/visualizer/**",
 ]
 
 [tool.pytest.ini_options]
@@ -172,7 +233,16 @@ pythonpath = ["src", "tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short -n auto"
+# --dist worksteal: an idle worker takes queued tests from a busy one.  The
+# default hands every worker its share up front, and the slow GUI tests left
+# one worker grinding while 15 sat idle.  Measured 2026-10-10 on the 3.12
+# venv, same 29,574 results either way: 211 s by default, 101 s stealing.
+addopts = "-v --tb=short -n auto --dist worksteal"
+# A test still running after this many seconds gets every thread's stack
+# printed, so a hang names itself.  Three CI runs (2026-10-09/10) sat silent
+# 21-25 minutes at 88-90% until the 45-minute job limit, with nothing in the
+# log to say which test; one hung the same way locally and took gdb to read.
+faulthandler_timeout = 300
 # pyusb 1.3.1 uses _pack_ in ctypes — deprecated in Python 3.14 (pyusb#535)
 # Remove once pyusb releases a fix with _layout_ = 'ms'
 # An unexplained warning is a defect nobody has read yet.  This was a COUNT in
@@ -182,9 +252,17 @@ addopts = "-v --tb=short -n auto"
 # finalise them.  A number you can scroll past is not a gate; an error is.
 # Filters apply in order and the LAST match wins, so the usb ignore below must
 # stay after "error".
+markers = [
+    "expects_logging_error: the test drives a handler into handleError on purpose; tests/conftest.py then REQUIRES one",
+]
 filterwarnings = [
     "error",
     "ignore::DeprecationWarning:usb.*",
+    # opentelemetry-api 1.46 deprecated ``opentelemetry._logs``, which
+    # FastAPI 0.162.5 -- the last FastAPI for Python 3.10 -- imports, so
+    # every test importing FastAPI failed on 3.10 (CI, 2026-12-06).  Newer
+    # FastAPI no longer imports it.  This one message only.
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]
@@ -315,7 +393,20 @@ exclude_lines = [
 [tool.pyright]
 pythonVersion = "3.10"
 pythonPlatform = "Linux"
-include = ["src"]
+# tests/ was outside this until 2026-10-20 and had 397 errors nobody saw.
+# dev/ until 2026-10-26: 73, three of them tools that crashed when run.
+include = ["src", "tests", "dev"]
+# Naming any exclude replaces pyright's defaults, so they are restated (the
+# hidden dev/.trcc-user holds copies of modules).  Then the files importing the
+# `legacy` branch's tree, which is not on main: `dev/tools/stale_refs.py
+# --check` holds this list equal to its _EXPECTED_LEGACY.
+exclude = [
+    "**/node_modules", "**/__pycache__", "**/.*",
+    "dev/_dc_legacy_dump.py", "dev/smoke_color_path_bytes.py",
+]
+# Tests import the dev harnesses (_mock_bootstrap, check_program_deps) the way
+# they run them: with dev/, dev/tools/ and dev/decompiler/ on sys.path.
+extraPaths = ["dev", "dev/tools", "dev/decompiler"]
 typeCheckingMode = "basic"
 reportMissingTypeStubs = false
 reportMissingImports = "warning"

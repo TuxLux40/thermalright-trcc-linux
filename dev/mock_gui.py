@@ -221,9 +221,23 @@ def _parse_args() -> tuple[bool, int, str | None, bool, dict | None, bool, bool,
             replay, check, hardware)
 
 
-def main() -> None:
+def main(ui: str = "gui") -> None:
+    """Boot *ui* (``gui`` or ``qtgui``) on the mock fleet the flags name.
+
+    One launcher for both windows, so every fleet flag -- ``device=``,
+    ``--report``/``--issue``/``--replay``, ``--hardware``, ``--check``, ``-v``
+    -- means the same in each.  ``dev/mock.py --ui qtgui`` had its own copy
+    that knew only ``--report``.  Two things stay gui-only because they belong
+    to the gui's window: ``--decorated`` and the dev console.
+    """
     (decorated, verbosity, report_path, all_devices, device_spec,
      replay, check, hardware) = _parse_args()
+    log.info("main: ui=%s report=%s all=%s device=%s replay=%s check=%s "
+             "hardware=%s", ui, report_path, all_devices, device_spec,
+             replay, check, hardware)
+    if decorated and ui != "gui":
+        log.warning("main: --decorated is the gui window's own flag -- "
+                    "ignored for %s", ui)
 
     # Bootstrap: dev paths + rotating log at dev/.trcc/trcc.log.  This is the
     # ONLY thing the mock does differently — substitute the dev platform and
@@ -241,12 +255,10 @@ def main() -> None:
     print(f"Devices: {DEVICES_JSON}")
     print("Close window or Ctrl+C to quit.\n")
 
-    # Run the SAME composition root the shipping GUI runs, with the dev seams
+    # Run the SAME composition root the shipping UI runs, with the dev seams
     # off: no single-instance lock + no IPC server (would collide with a real
     # install), and return normally instead of os._exit.  on_ready mounts the
-    # developer console once the window is built (guarded to a mock fleet).
-    from trcc.ui.gui import run_gui
-
+    # developer console once the gui's window is built (guarded to a mock fleet).
     # A ``--report`` file means "show me THIS reporter's fleet".  DevMockPlatform
     # scans to [] by dev rule, so — exactly like the ``device=`` form — nothing
     # presents unless we auto-connect it.  Resolve the reported specs (vid:pid +
@@ -259,17 +271,19 @@ def main() -> None:
         # Passing None here is what makes the plain ``dev/mock_gui.py -v``
         # present the fleet the README promises: DevMockPlatform scans to []
         # by dev rule, so without this the window boots BLANK even with three
-        # devices configured — while ``dev/mock.py --ui qtgui`` connected them,
-        # because that path already called this. Same fleet, two behaviours.
+        # devices configured.  Both windows run through here now
+        # (``dev/mock.py --ui qtgui`` included), so they boot the same fleet.
         auto_specs = load_device_specs(report_path)
 
     def _on_ready(window: Any) -> None:
         # Headless ``--check`` skips the dev console: it kicks off a full
         # theme/mask/web data prefetch (network + threads) that a batch boot
-        # check neither needs nor should wait on.
-        if not check:
+        # check neither needs nor should wait on.  It docks into the gui's
+        # device sidebar, which the qtgui window does not have.
+        if not check and ui == "gui":
             _mount_dev_console(window)
-        app = window._app
+        from _mock_bootstrap import app_behind
+        app = app_behind(window)
         # A CLI ``device=VID:PID pm=… sub=…`` means "show me THIS device" —
         # auto-connect it (the dev mock boots blank otherwise; scan_devices
         # returns []).  Mirrors the dev variant panel's click path.
@@ -279,8 +293,8 @@ def main() -> None:
             connected.append(_auto_connect(app, device_spec))
         else:
             # Same path for every device recovered from a ``--report`` file.
-            for spec in auto_specs:
-                connected.append(_auto_connect(app, spec))
+            for spec, unit in zip(auto_specs, _units_for(auto_specs), strict=True):
+                connected.append(_auto_connect(app, spec, unit))
             # ``--replay`` then re-runs the reporter's own action sequence
             # (SetOrientation / LoadTheme / ApplyMask …) through the same
             # universal Command bus, reproducing their on-screen state.
@@ -302,10 +316,14 @@ def main() -> None:
             print(f"\nCHECK {'PASS' if ok else 'FAIL'}: {Path(label).name} — "
                   f"devices={sum(bool(c) for c in connected)}/{len(connected)} "
                   f"replay_actions={replayed} replay_fail={replay_failed}")
-            from PySide6.QtCore import QTimer  # type: ignore[import-not-found]
-            from PySide6.QtWidgets import QApplication  # type: ignore[import-not-found]
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QApplication
             QTimer.singleShot(400, QApplication.quit)
 
+    if ui == "qtgui":
+        from trcc.ui.qtgui import run
+        sys.exit(run(platform, on_ready=_on_ready, force_exit=False))
+    from trcc.ui.gui import run_gui
     sys.exit(run_gui(
         cast(Any, platform), decorated=decorated,
         single_instance=False, force_exit=False,
@@ -313,7 +331,25 @@ def main() -> None:
     ))
 
 
-def _auto_connect(app: Any, spec: dict) -> bool:
+def _units_for(specs: list[dict]) -> list[str]:
+    """The unit each spec connects as — empty unless two share a vid:pid.
+
+    Every spec sits on its own simulated port and goes through the REAL
+    ``disambiguate``, as a real scan does, so two identical entries in
+    ``devices.json`` present as two coolers (``vid:pid@1-1`` / ``@1-2``) instead
+    of one connected twice under the plain key (#287).
+    """
+    from trcc.adapters.system._base import disambiguate
+    from trcc.core.models import DeviceInfo
+    infos = disambiguate([
+        DeviceInfo(vid=int(str(s["vid"]), 16), pid=int(str(s["pid"]), 16),
+                   path=f"1-{port}")
+        for port, s in enumerate(specs, start=1)])
+    log.info("mock_gui._units_for: %s", [i.key for i in infos])
+    return [i.unit for i in infos]
+
+
+def _auto_connect(app: Any, spec: dict, unit: str = "") -> bool:
     """Connect a CLI ``device=`` spec immediately — the same way the dev
     variant panel does on a click: pin the handshake reply, then
     ``ConnectDevice`` (which self-attaches via ``find_product``).  So
@@ -324,7 +360,7 @@ def _auto_connect(app: Any, spec: dict) -> bool:
         log.warning("_auto_connect: platform has no set_active_reply — skip")
         return False
     from trcc.core.commands import ConnectDevice
-    from trcc.core.models import DeviceInfo
+    from trcc.core.models import DeviceInfo, format_device_key
     from trcc.core.protocol import pm_to_fbl
     vid = int(str(spec["vid"]), 16)
     pid = int(str(spec["pid"]), 16)
@@ -332,16 +368,17 @@ def _auto_connect(app: Any, spec: dict) -> bool:
     sub = int(spec.get("sub", 0))
     fbl = int(spec.get("fbl", pm_to_fbl(pm, sub)))
     bcd = int(str(spec.get("bcd", 0)), 16)
-    key = f"{vid:04x}:{pid:04x}"
+    key = format_device_key(vid, pid, unit)
     platform.set_active_reply(vid, pid, pm=pm, sub=sub, fbl=fbl)
     # Firmware quirks are resolved from what a SCAN remembered
-    # (``App._quirks_for`` reads ``_scanned``), and the dev rule is that
+    # (``Connections._quirks_for`` reads ``_scanned``), and the dev rule is that
     # ``DevMockPlatform.scan_devices`` returns nothing so the GUI boots blank.
     # Without this the mock could never take a quirked path at all — which is
     # exactly how a quirk that broke four reporters' panels shipped unseen
     # (#244).  An explicit ``device=`` IS the statement "this device is
     # present", so remember its fingerprint before connecting.
-    app.remember_scan([DeviceInfo(vid=vid, pid=pid, bcd_device=bcd)])
+    app.connections.remember_scan([DeviceInfo(vid=vid, pid=pid, bcd_device=bcd,
+                                  path=unit or None, unit=unit)])
     result = app.dispatch(ConnectDevice(key=key))
     ok = bool(getattr(result, "ok", False))
     log.info("mock_gui._auto_connect: %s pm=%d sub=%d fbl=%d bcd=0x%04x → ok=%s",
@@ -360,7 +397,7 @@ def _replay_report_actions(app: Any, report_path: str) -> tuple[int, int]:
     localise it to the universal Command bus.  Returns
     ``(replayed, failed)`` counts for ``--check``."""
     sys.path.insert(0, str(Path(__file__).resolve().parent / 'tools'))
-    from diagnose import parse_dispatch_sequence  # type: ignore[import-not-found]
+    from diagnose import parse_dispatch_sequence
     from trcc.ipc import decode_command
 
     seq = parse_dispatch_sequence(Path(report_path).read_text(encoding="utf-8", errors="replace"))
@@ -395,7 +432,17 @@ def _mount_dev_console(window: Any) -> None:
     """
     import dev_console
     window._dev_console = dev_console.mount(window)
-    dev_console.ensure_all_data(window._app)
+    from _mock_bootstrap import app_behind
+
+    from trcc.adapters.repo.http import OfflineHttpFetcher
+    app = app_behind(window)
+    if isinstance(app.http, OfflineHttpFetcher):
+        log.info("_mount_dev_console: offline -- all-resolution data "
+                 "prefetch skipped (--online to fetch)")
+        print("Dev console: offline -- skipping the all-resolution data "
+              "prefetch (pass --online to fetch).")
+        return
+    dev_console.ensure_all_data(app)
 
 
 if __name__ == '__main__':

@@ -21,6 +21,11 @@ class Colors:
     ACCENT = '#4A6FA5'
     ACCENT_BORDER = '#6B8FC5'
 
+    # A full-window page (About, RGB Lighting, Thanks, Modules): its title
+    # bar's gold and its body's frame
+    PAGE_GOLD = '#b49653'
+    PAGE_FRAME = '#434343'
+
     # Hover
     HOVER_BG = '#3A3A3A'
     HOVER_BORDER = '#555'
@@ -103,53 +108,14 @@ class Sizes:
     PANEL_W = 732
     PANEL_H = 652
 
-    # Thumbnail
-    THUMB_W = 120
-    THUMB_H = 140
-    THUMB_IMAGE = 120
-    THUMB_NAME_H = 20
-    THUMB_NAME_MAX = 15
-    THUMB_NAME_TRUNC = 12
-
-    # Theme grid
-    GRID_COLS = 5
+    # The tiles and their grid are the shared grid's own (``ui/tile_grid``).
     GRID_SCROLL_Y = 50
     GRID_SCROLL_H = 602  # PANEL_H - GRID_SCROLL_Y
-    GRID_MARGIN = (30, 10, 0, 10)  # left, top, right, bottom
-    GRID_H_SPACE = 15   # 135 - 120
-    GRID_V_SPACE = 10   # 150 - 140
 
     # Filter buttons
     FILTER_BTN_W = 63
     FILTER_BTN_H = 18
     FILTER_BTN_Y = 29
-
-    # Overlay grid
-    OVERLAY_GRID_W = 472
-    OVERLAY_GRID_H = 430
-    OVERLAY_CELL = 60
-    OVERLAY_X0 = 5
-    OVERLAY_Y0 = 35
-    OVERLAY_DX = 67
-    OVERLAY_DY = 66
-    OVERLAY_ROWS = 6
-    OVERLAY_COLS = 7
-
-    # Color picker
-    COLOR_PANEL_W = 230
-    COLOR_PANEL_H = 374
-
-    # Add element panel
-    ADD_PANEL_W = 230
-    ADD_PANEL_H = 430
-
-    # Data table
-    DATA_TABLE_W = 230
-    DATA_TABLE_H = 54
-
-    # Display mode panels
-    DISPLAY_MODE_W = 351
-    DISPLAY_MODE_H = 100
 
     # Device buttons
     DEVICE_BTN_W = 140
@@ -163,10 +129,6 @@ class Sizes:
     VIDEO_CONTROLS_W = 500
     VIDEO_CONTROLS_H = 56
 
-    # Settings panel
-    SETTING_W = 732
-    SETTING_H = 661
-
 
 class Layout:
     """Absolute (x, y, w, h) tuples for setGeometry() calls.
@@ -178,6 +140,11 @@ class Layout:
     # Device sidebar
     SIDEBAR = (0, 0, 180, 800)
     FORM_CONTAINER = (180, 0, 1274, 800)
+
+    # A full-window page's gold title bar and framed body, in its own
+    # coordinates (``base.paint_page``)
+    PAGE_TITLE_BAR = (10, 20, 1254, 48)
+    PAGE_BODY = (12, 98, 1250, 680)
 
     # Form1-level buttons (on central, visible in sensor/home view only)
     # Windows: buttonPower at (1392, 24), buttonHelp at (1342, 24)
@@ -195,18 +162,24 @@ class Layout:
     TAB_MASK = (612, 90, 50, 38)
     TAB_CLOUD = (682, 90, 50, 38)
     TAB_SETTINGS = (882, 90, 50, 38)
+    #: Where a module's tab goes, in the order modules claim them -- the
+    #: spacing of the C#'s tabs, before Settings.  TRCC's own, not the C#'s:
+    #: the Audio Visualizer's audio-bars tab takes the first.
+    TAB_MODULE_SLOTS = ((752, 90, 50, 38), (822, 90, 50, 38))
 
     # Device fingerprint line — selectable/copyable, beneath the rotation row
     # (preview ends y=648; the bottom control row sits at y=680).
     DEVICE_INFO = (16, 712, 500, 44)
 
-    # Bottom control buttons (within form_container)
+    # Bottom control row (within form_container) -- FormCZTV 2.1.8: the
+    # brightness slider ``ucScrollB1`` (164, 680) 180x24, the theme name
+    # ``textBoxCMM`` (378, 684) 102x16, save ``buttonBCZT`` (482, 680) 24x24.
+    # 2.1.8 hid the form's export / import (y=880) and kept the pair on the
+    # local-theme panel (UCThemeLocal 441,28 / 482,28), where the gui has them.
     ROTATION_COMBO = (39, 680, 108, 24)
-    BRIGHTNESS_BTN = (157, 680, 52, 24)
-    THEME_NAME_INPUT = (278, 684, 102, 16)
-    SAVE_BTN = (383, 680, 24, 24)
-    EXPORT_BTN = (412, 680, 40, 24)
-    IMPORT_BTN = (453, 680, 40, 24)
+    BRIGHTNESS_SLIDER = (164, 680, 180, 24)
+    THEME_NAME_INPUT = (378, 684, 102, 16)
+    SAVE_BTN = (482, 680, 24, 24)
 
     # Title bar buttons (within form_container)
     HELP_BTN = (1162, 24, 40, 40)
@@ -215,14 +188,16 @@ class Layout:
     # Sensor button (within sidebar)
     SENSOR_BTN = (25, 100, 140, 50)
     ABOUT_BTN = (25, 730, 140, 50)
-    DEVICE_AREA = (0, 160, 180, 560)
+    #: Where a module's view button goes in the sidebar, above About, in the
+    #: order modules claim them -- RGB Lighting's.  TRCC's own, not the C#'s;
+    #: the device list scrolls in what is left.
+    SIDEBAR_MODULE_SLOTS = ((25, 670, 140, 50),)
+    DEVICE_AREA = (0, 160, 180, 500)
     NO_DEVICES_LABEL = (25, 10, 140, 50)
     HINT_LABEL = (15, 55, 150, 40)
 
     # UCThemeLocal filter buttons
     LOCAL_BTN_ALL = (21, 29, 63, 18)
-    LOCAL_BTN_DEFAULT = (121, 29, 63, 18)
-    LOCAL_BTN_USER = (221, 29, 63, 18)
 
     # UCThemeWeb category buttons
     WEB_CATEGORIES = [
@@ -235,54 +210,12 @@ class Layout:
         ('y',   621, 29, 63, 18),   # Aesthetic
     ]
 
-    # Scroll area (shared by all theme browsers)
-    THEME_SCROLL = (0, 50, 732, 602)
-
     # Video controls
     PLAY_BTN = (10, 26, 34, 26)
     HEIGHT_FIT_BTN = (64, 26, 34, 26)   # C# buttonTPJCH
     WIDTH_FIT_BTN = (108, 26, 34, 26)   # C# buttonTPJCW
     TIME_LABEL = (274, 26, 220, 20)
     PROGRESS_SLIDER = (10, 5, 479, 16)
-
-    # Settings sub-panels (within UCThemeSetting)
-    OVERLAY_GRID = (10, 1)
-    RIGHT_STACK = (492, 1, 230, 430)
-    DATA_TABLE = (492, 376)
-    MASK_PANEL = (10, 441)
-    BG_PANEL = (371, 441)
-    SCREENCAST_PANEL = (10, 551)
-    VIDEO_PANEL = (371, 551)
-
-    # Color picker positions
-    COLOR_X_SPIN = (32, 32, 53, 19)
-    COLOR_Y_SPIN = (121, 32, 53, 19)
-    COLOR_FONT_BTN = (12, 87, 125, 24)
-    COLOR_FONT_SIZE_SPIN = (140, 89, 42, 20)
-    COLOR_AREA = (8, 139, 214, 136)
-    COLOR_R = (83, 304, 36, 16)
-    COLOR_G = (132, 304, 36, 16)
-    COLOR_B = (181, 304, 36, 16)
-    COLOR_SWATCH_HISTORY_Y = 333
-    COLOR_SWATCH_PRESET_Y = 354
-    COLOR_SWATCH_X0 = 13
-    COLOR_SWATCH_DX = 19
-    COLOR_SWATCH_SIZE = 14
-
-    # Eyedropper button (matches Windows buttonGetColor in UCXiTongXianShiColor)
-    COLOR_EYEDROPPER = (12, 276, 48, 48)
-
-    # Display mode panel toggle/action positions
-    TOGGLE_MASK = (5, 5, 36, 18)
-    ACTION_BTN_1 = (149, 30, 40, 40)
-    ACTION_BTN_2 = (219, 30, 40, 40)
-
-    # Add element panel buttons
-    ADD_BTN_X = 12
-    ADD_BTN_W = 206
-    ADD_BTN_H = 35
-    ADD_BTN_Y0 = 55
-    ADD_BTN_DY = 42
 
     # UCSystemInfoOptions (sensor grid) — Windows: (190, 98) on Form1, size 1254x692
     # Sibling of FormCZTV on Form1, not a child
@@ -333,6 +266,9 @@ class Styles:
         QPushButton { background-color: transparent; border: none; }
         QPushButton:hover { background-color: rgba(255, 255, 255, 15); }
     """
+
+    #: An action of ours with no Windows icon: its name, drawn like the
+    #: white outlined icons beside it.
 
     TEXT_BUTTON = """
         QPushButton {

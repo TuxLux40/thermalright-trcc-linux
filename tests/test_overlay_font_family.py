@@ -11,7 +11,7 @@ every shipped theme uses Microsoft YaHei, which is also the default.
 That invisibility is why this file measures the ARGUMENT rather than pixels:
 the only proof is what ``draw_text`` was handed.
 
-MUTATION CHECK -- drop the family in ``OverlayService._element_family`` or stop
+MUTATION CHECK -- drop the family in ``core.models.element_family`` or stop
 passing it at the three ``draw_text`` call sites, and
 ``test_each_element_type_carries_its_font`` must fail for all three types.  If
 it still passes, this file is guarding nothing.
@@ -27,7 +27,14 @@ from trcc.core.models import OverlayElement
 from trcc.services.overlay import OverlayService
 from trcc.services.settings import Settings
 
-from .test_overlay_clock import _config, _DrawRecorder
+from .test_overlay_clock import _CLOCK, _config, _DrawRecorder
+
+
+def _stored(settings: Settings, key: str) -> OverlayElement:
+    """The device's first user overlay element, as persisted."""
+    elements = settings.for_device(key).user_overlay_elements
+    assert elements is not None
+    return elements[0]
 
 
 class _FamilyRecorder(_DrawRecorder):
@@ -59,7 +66,7 @@ def test_each_element_type_carries_its_font(
         base,
         _config([{**element, "name": "Comic Sans MS"}]),
         sensors={"cpu:temp": 42.0},
-        clock={"time": "14:58", "date": "2026/05/20", "weekday": "WED"},
+        clock=_CLOCK,
     )
     assert rec.families == ["Comic Sans MS"], (
         f"{label} element: the renderer was handed {rec.families!r} — the "
@@ -123,7 +130,7 @@ def test_a_user_element_keeps_its_font_across_a_restart(tmp_path: Path) -> None:
     Settings(paths).add_user_overlay_element("0402:3922", OverlayElement(
         id="e1", type="text", text="hi", font="Comic Sans MS"))
 
-    reloaded = Settings(paths).for_device("0402:3922").user_overlay_elements[0]
+    reloaded = _stored(Settings(paths), "0402:3922")
     assert reloaded.font == "Comic Sans MS", (
         f"after a restart the element's font is {reloaded.font!r} — it was "
         "persisted and then dropped on load, so the element reverts to the "
@@ -139,7 +146,7 @@ def test_the_commands_can_set_a_font(tmp_home: Path) -> None:
 
     Everything below the Command was already in place -- ``OverlayElement``
     has ``font``, ``to_dict`` publishes it under ``name``, ``from_dict`` reads
-    it back, and ``OverlayService._element_family`` hands it to
+    it back, and ``core.models.element_family`` hands it to
     ``draw_text``.  But ``AddOverlayElement`` had no ``font`` field, so every
     element a CLI, API or daemon client created was born with ``font=""``,
     and ``UpdateOverlayElement`` had none either, so nothing could ever change
@@ -167,7 +174,7 @@ def test_the_commands_can_set_a_font(tmp_home: Path) -> None:
         "it just set"
     )
 
-    stored = app.settings.for_device(key).user_overlay_elements[0]
+    stored = _stored(app.settings, key)
     assert stored.font == "Comic Sans MS"
     assert stored.to_dict()["name"] == "Comic Sans MS", (
         "the stored element must hand the renderer its family"
@@ -178,8 +185,7 @@ def test_the_commands_can_set_a_font(tmp_home: Path) -> None:
     assert updated.ok is True
     assert updated.element is not None
     assert updated.element.font == "Noto Sans"
-    assert app.settings.for_device(key).user_overlay_elements[0].font \
-        == "Noto Sans"
+    assert _stored(app.settings, key).font == "Noto Sans"
 
 
 def test_updating_another_field_leaves_the_font_alone(tmp_home: Path) -> None:
@@ -204,7 +210,7 @@ def test_updating_another_field_leaves_the_font_alone(tmp_home: Path) -> None:
 
     app.dispatch(UpdateOverlayElement(key=key, element_id=added.element.id,
                                       x=42))
-    element = app.settings.for_device(key).user_overlay_elements[0]
+    element = _stored(app.settings, key)
     assert element.x == 42
     assert element.font == "Comic Sans MS", (
         "moving an element must not clear the font the user chose"
@@ -214,51 +220,90 @@ def test_updating_another_field_leaves_the_font_alone(tmp_home: Path) -> None:
 # ── The GUI editor's shape — a THIRD producer nobody tested (#291) ───────────
 
 
-def test_the_gui_editors_own_output_carries_the_family() -> None:
-    """The family the user picks must survive the GUI serializer.
+def test_the_dispatch_serializer_carries_the_family(tmp_path: Path) -> None:
+    """The family must survive the path a real edit actually takes.
 
-    There are THREE producers, not two, and this file tested the two FLAT
-    ones:
+    THE live path is the gui editor's cell → ``config_fields`` →
+    ``AddOverlayElement`` (a new cell) or ``UpdateOverlayElement`` (a font
+    pick on an existing one).  Its predecessor serializer emitted no family
+    key at all, so every font the user picked was dropped at the dispatch
+    boundary (#291).
 
-    * ``services/_dc.py``           spreads the font dict onto the element
-      (``**font``), so the family lands at ``element["name"]``
-    * ``OverlayElement.to_dict()``  writes ``name`` directly
-    * ``ui/presentation/overlay_serialization.py``  **NESTS** it, as
-      ``element["font"]["name"]`` -- and this is the shape EVERY GUI overlay
-      edit takes
+    So this drives the real serializer into the real Commands and reads the
+    family back off stored state -- the only version that could have failed
+    while @ocarinal was hitting the bug.
 
-    ``_element_family`` read only the flat key, so theme fonts applied and the
-    font picked in the overlay editor silently did not: it returned ``""`` and
-    the renderer used its default family.  Reported by @ocarinal (#291) against
-    v9.9.11, with a patch, while these seven tests were green.
-
-    They were green because every one of them hand-BUILDS its element dict.
-    Hand-built fixtures restate what the author believes the shape is; this one
-    asserts against the serializer's real output instead, which is the only
-    version of this test that could have failed.
+    MUTATION CHECK -- drop ``"font": cfg.font_name`` from ``config_fields``
+    and this must fail.
     """
-    from trcc.services.overlay import _element_family
+    from dataclasses import replace
 
-    # The nested shape, exactly as configs_to_overlay_config writes it.
-    picked = "Noto Sans CJK SC"
-    entry = {
-        "x": 10, "y": 20, "color": "#ffffff", "enabled": True,
-        "font": {"size": 24, "style": "regular", "name": picked},
-    }
-    assert _element_family(entry) == picked, (
-        "the font the user picked in the overlay editor never reached the "
-        "renderer — _element_family read element['name'] while the GUI "
-        "serializer writes element['font']['name']"
+    from tests.conftest import FakePlatform
+    from trcc.adapters.render.qt import QtRenderer
+    from trcc.app import App
+    from trcc.core.commands import AddOverlayElement, UpdateOverlayElement
+    from trcc.core.models import (
+        OverlayElementConfig,
+        OverlayMode,
+        element_family,
     )
+    from trcc.ui.presentation.overlay_serialization import config_fields
+
+    picked, repicked = "Noto Sans CJK SC", "DejaVu Serif"
+    app = App(platform=FakePlatform(tmp_path))
+    app.set_renderer(QtRenderer())
+    key = "0402:3922"
+    cell = OverlayElementConfig(id="el_font", mode=OverlayMode.CUSTOM,
+                                text="hi", x=1, y=2, font_name=picked,
+                                font_size=20)
+
+    fields = config_fields(cell)
+    assert fields is not None and fields["font"] == picked
+    assert app.dispatch(AddOverlayElement(
+        key=key, element_id=cell.id, **fields)).ok is True
+    stored = _stored(app.settings, key)
+    assert stored.font == picked, (
+        "the font of a new overlay element never reached the device")
+
+    changed = config_fields(replace(cell, font_name=repicked))
+    assert changed is not None
+    assert app.dispatch(UpdateOverlayElement(
+        key=key, element_id=cell.id, font=changed["font"])).ok is True
+    stored = _stored(app.settings, key)
+    assert stored.font == repicked, "a font pick on an existing element was lost"
+    # ...and the renderer resolves it off that stored element.
+    assert element_family(stored.to_dict()) == repicked
 
 
 def test_the_dc_flat_shape_still_wins_when_both_are_present() -> None:
     """Reading two shapes must not let the nested one shadow a DC theme's.
 
     The flat key is what the DC parser produces, so it stays authoritative;
-    the nested read is a fallback for the GUI shape, not an override.
+    the nested read is a fallback for the editor's shape, not an override.
     """
-    from trcc.services.overlay import _element_family
+    from trcc.core.models import element_family
 
     both = {"name": "DejaVu Sans", "font": {"name": "Noto Sans CJK SC"}}
-    assert _element_family(both) == "DejaVu Sans"
+    assert element_family(both) == "DejaVu Sans"
+
+
+def test_one_reader_answers_for_every_writer() -> None:
+    """``from_dict`` and the render path must not disagree on one input.
+
+    They used to.  ``from_dict`` read ``font`` first and ``_element_family``
+    read ``name`` first, so each returned a different family for the same
+    element -- and on the NESTED shape ``from_dict`` stringified the dict and
+    stored ``"{'size': 20, 'style': 'bold', ...}"`` as a typeface.  One
+    function now answers for both, which is what makes that unrepresentable.
+    """
+    from trcc.core.models import OverlayElement, element_family
+
+    picked = "Noto Sans CJK SC"
+    for shape in ({"name": picked},
+                  {"font": picked},
+                  {"font": {"size": 20, "style": "bold", "name": picked}}):
+        assert element_family(shape) == picked, shape
+        assert OverlayElement.from_dict(shape).font == picked, shape
+
+    assert element_family({}) == ""
+    assert OverlayElement.from_dict({}).font == ""

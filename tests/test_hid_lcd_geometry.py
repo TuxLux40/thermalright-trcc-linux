@@ -96,6 +96,9 @@ def _make_type3(transport: FakeBulkTransport,
     (10, (960, 540), 224),
     # PM=5 → FBL=50 (override) → (320, 240).
     (5,  (320, 240),  50),
+    # PM=49 → FBL=49 (identity) → (320, 240): the C#'s no-flag fallback.  It
+    # had no row and resolved to the 320x320 default.
+    (49, (320, 240),  49),
 ])
 def test_type2_handshake_derives_resolution_from_pm(
     fake_bulk: FakeBulkTransport,
@@ -138,6 +141,23 @@ def test_type2_pm_sub_compound_uses_correct_fbl(
 
 
 # ── Type 3: FBL byte derives resolution + profile ─────────────────────
+
+
+def test_a_pm_49_panel_is_fbl_50_big_endian(fake_bulk: FakeBulkTransport) -> None:
+    """PM 49 is a Frozen Warframe on the type-2 list (UCDevice.cs:463); the
+    C# shares every path with FBL 50 except SPIMode=2 (FormCZTV.cs:1069),
+    ImageTo565's big-endian branch.  Rotation and size are FBL 50's."""
+    fake_bulk.read_script.append(_type2_response(49))
+    device = _make_type2(fake_bulk)
+
+    device.connect()
+
+    fifty = get_profile(50)
+    assert device._profile is not None
+    assert (device._profile.resolution, device._profile.rotate) == (
+        fifty.resolution, fifty.rotate)
+    assert device._profile.big_endian is True and fifty.big_endian is False
+    assert device._profile.jpeg is False
 
 
 @pytest.mark.parametrize("indicator,expected_fbl,expected_resolution", [
@@ -341,6 +361,51 @@ def test_type2_serial_extracted_when_marker_set(
     assert result.serial == "DEADBEEFCAFEBABE0102030405060708"
 
 
+def test_type2_serial_kept_on_a_36_byte_reply(
+    fake_bulk: FakeBulkTransport,
+) -> None:
+    """A reply that ENDS with the serial still carries it.
+
+    This panel answers with exactly 36 bytes — magic, PM/SUB, the 0x10 marker
+    and the 16 serial bytes at resp[20:36] — so ``len(resp) > 36`` was false
+    for the only reply that matters and the serial came back empty.
+    """
+    serial_bytes = bytes.fromhex("415035333030300C007AB95B03004F78")
+    resp = bytearray(36)
+    resp[0:4] = _TYPE2_MAGIC
+    resp[4] = 2        # SUB
+    resp[5] = 128      # PM
+    resp[12] = 0x01    # required by the validator
+    resp[16] = 0x10    # serial marker
+    resp[20:36] = serial_bytes
+    fake_bulk.read_script.append(bytes(resp))
+    device = _make_type2(fake_bulk)
+
+    result = device.connect()
+
+    assert result.serial == serial_bytes.hex().upper()
+
+
+def test_type2_serial_blank_on_a_35_byte_reply(
+    fake_bulk: FakeBulkTransport,
+) -> None:
+    """One byte short of the serial is no serial: the 16 bytes at resp[20:36]
+    are not all there, and a 15-byte slice must not pass for one."""
+    resp = bytearray(35)
+    resp[0:4] = _TYPE2_MAGIC
+    resp[4] = 2        # SUB
+    resp[5] = 128      # PM
+    resp[12] = 0x01    # required by the validator
+    resp[16] = 0x10    # serial marker
+    resp[20:35] = bytes(range(1, 16))
+    fake_bulk.read_script.append(bytes(resp))
+    device = _make_type2(fake_bulk)
+
+    result = device.connect()
+
+    assert result.serial == ""
+
+
 def test_type2_serial_blank_without_marker(
     fake_bulk: FakeBulkTransport,
 ) -> None:
@@ -422,14 +487,14 @@ class _ReportIdTransport(FakeBulkTransport):
     """Windows HID: the driver prepends a 1-byte Report ID, so a full write
     reports len+1 transferred (#240)."""
 
-    def write(self, endpoint: int, data, timeout_ms: int = 100) -> int:  # type: ignore[override]
+    def write(self, endpoint: int, data, timeout_ms: int = 100) -> int:
         return super().write(endpoint, data, timeout_ms) + 1
 
 
 class _ShortTransport(FakeBulkTransport):
     """A genuinely SHORT write (fewer bytes than the chunk) — the real failure."""
 
-    def write(self, endpoint: int, data, timeout_ms: int = 100) -> int:  # type: ignore[override]
+    def write(self, endpoint: int, data, timeout_ms: int = 100) -> int:
         return super().write(endpoint, data, timeout_ms) - 1
 
 
@@ -492,3 +557,86 @@ def test_type2_sub_selects_the_encode_rotation(
         f"SUB={sub} on a 1280x480 panel must encode at {expected_base}°; the "
         f"SUB byte is not reaching get_profile"
     )
+
+
+
+# ── Pacing for real firmware ─────────────────────────────────────────
+
+def test_the_handshake_paces_for_real_firmware(
+    fake_bulk: FakeBulkTransport, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settle 50 ms, init, let the firmware answer 200 ms, read; 500 ms before
+    a retry.  conftest zeroes these for speed; this puts the real values back
+    and pins where each one falls.
+
+    MUTATION CHECK: drop the post-init sleep in ``_init_exchange``, or the
+    retry sleep in ``_handshake_retry``, and the order breaks."""
+    from trcc.adapters.device import _base
+    monkeypatch.setattr(_base, "_DELAY_PRE_INIT_S", 0.05)
+    monkeypatch.setattr(_base, "_DELAY_POST_INIT_S", 0.2)
+    monkeypatch.setattr(_base, "_HANDSHAKE_RETRY_DELAY_S", 0.5)
+    order: list[str] = []
+    monkeypatch.setattr(_base.time, "sleep", lambda s: order.append(f"sleep {s}"))
+    write, read = fake_bulk.write, fake_bulk.read
+
+    def init(endpoint: int, data: bytes, timeout_ms: int = 100) -> int:
+        order.append("init")
+        return write(endpoint, data, timeout_ms)
+
+    def answer(endpoint: int, length: int, timeout_ms: int = 100) -> bytes:
+        order.append("read")
+        return read(endpoint, length, timeout_ms)
+
+    monkeypatch.setattr(fake_bulk, "write", init)
+    monkeypatch.setattr(fake_bulk, "read", answer)
+    fake_bulk.read_script = [b"\x01" * 512, _type2_response(100)]
+
+    assert _make_type2(fake_bulk).connect().resolution == (320, 320)
+    assert order == ["sleep 0.05", "init", "sleep 0.2", "read", "sleep 0.5",
+                     "sleep 0.05", "init", "sleep 0.2", "read"]
+
+
+# ── A reply that is not a panel's (2026-10-22) ───────────────────────
+
+def test_a_reply_that_is_not_a_panels_is_unrecognised() -> None:
+    """A vid:pid match is all the scan checks: a device that ANSWERS, but not
+    as a Thermalright panel does, is told apart from one that says nothing --
+    through the retries -- so the failure can offer to leave it alone.
+    MUTATION CHECK: raise a plain HandshakeError from ``_handshake_retry``."""
+    from trcc.core.errors import UnrecognisedReply
+
+    transport = FakeBulkTransport()
+    transport.read_script = [b"\x01" * 512] * 3     # an answer, no magic
+    with pytest.raises(UnrecognisedReply):
+        _make_type2(transport).connect()
+
+
+def test_silence_is_not_an_unrecognised_reply() -> None:
+    """An asleep panel says nothing, as a missing one does: never offer to
+    leave a real cooler alone for that."""
+    from trcc.core.errors import UnrecognisedReply
+
+    transport = FakeBulkTransport()                   # every read comes back empty
+    with pytest.raises(HandshakeError) as caught:
+        _make_type2(transport).connect()
+    assert not isinstance(caught.value, UnrecognisedReply)
+
+
+def test_the_failure_offers_to_leave_an_unrecognised_device_alone(
+        tmp_path) -> None:
+    """MUTATION CHECK: drop the UnrecognisedReply hint."""
+    from trcc.app import App
+    from trcc.core.commands.connection import _connect_failure_hints
+    from trcc.core.errors import UnrecognisedReply
+
+    from .conftest import FakePlatform
+
+    app = App(platform=FakePlatform(tmp_path))
+    hints = _connect_failure_hints(app, UnrecognisedReply("x"), "0416:8001",
+                                   0x0416, 0x8001, "")
+    assert ("0416:8001 answered, but not as a Thermalright panel does.  If it is "
+            "another product, `trcc device disconnect 0416:8001` leaves it "
+            "alone.") in hints
+    assert not any("disconnect" in h for h in _connect_failure_hints(
+        app, HandshakeError("silent"), "0416:8001", 0x0416, 0x8001, ""))
+    app.close()

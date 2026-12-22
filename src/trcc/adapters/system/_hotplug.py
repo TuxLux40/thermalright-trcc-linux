@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import logging
 import re
+import site
+import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...core.events import (
@@ -33,6 +36,8 @@ from ...core.events import (
     SystemResumed,
     SystemSuspending,
 )
+from ...core.logs import per_frame
+from ...core.models import format_device_key
 from ...core.ports import HotplugMonitor
 from ...core.registry import ALL_DEVICES
 
@@ -40,6 +45,8 @@ if TYPE_CHECKING:
     from ...core.events import EventBus
 
 log = logging.getLogger(__name__)
+#: The poll's per-tick lines: once a second for the life of the App.
+frame_log = per_frame(__name__)
 
 
 # Shared registry set used by both Linux + Windows monitors.  Hex
@@ -92,10 +99,79 @@ class NoopHotplugMonitor(HotplugMonitor):
 def _import_pyudev() -> Any | None:
     log.debug("_import_pyudev: called")
     try:
-        import pyudev  # type: ignore[import-not-found]
+        import pyudev
     except ImportError:
         return None
     return pyudev
+
+
+def _borrow_base_site_packages() -> list[str]:
+    """In a venv, append the site-packages of the Python it was made from to
+    the END of ``sys.path``, and return the folders added.
+
+    dbus-python and PyGObject cannot be built by pip without a compiler and
+    the GLib headers, so a Linux user gets them from the distro -- which a
+    pipx or plain venv cannot see.  ``--system-site-packages`` makes them
+    visible, but it also lets pip count a distro package as installed: on
+    Debian, ``python3-pyside6.qtcore`` alone carries ``PySide6`` metadata,
+    so pip skipped PySide6 and TRCC could not import ``QtWidgets``
+    (measured 2026-12-02, Debian 13).  Borrowing at run time keeps pip out
+    of it, and appending keeps the venv's own packages first.  The pattern
+    is vext's (github.com/stuaxo/vext), which does it for the same two
+    packages.
+
+    The folders come from ``site.getsitepackages`` -- the stdlib's own answer,
+    the one ``site`` uses for ``--system-site-packages`` -- so Debian's
+    ``dist-packages`` and Fedora's ``lib64`` need no table here.  A venv made
+    from another Python (pyenv, ``pipx --python``) finds no binding built for
+    it, and the import fails exactly as it did before."""
+    if sys.prefix == sys.base_prefix:
+        log.debug("_borrow_base_site_packages: not a venv (%s) -- nothing to borrow",
+                  sys.prefix)
+        return []
+    added = [folder for folder in site.getsitepackages([sys.base_prefix])
+             if folder not in sys.path and Path(folder).is_dir()]
+    sys.path.extend(added)
+    log.info("_borrow_base_site_packages: venv %s, base %s -> appended %s",
+             sys.prefix, sys.base_prefix, added or "nothing (none exist)")
+    return added
+
+
+def load_dbus_glib() -> tuple[Any, Any, Any]:
+    """``dbus``, GLib and ``DBusGMainLoop`` -- what the logind power listener
+    and Wayland capture import, and the one list of it: ``trcc doctor`` asks
+    this same function.  Missing from a venv, they are looked for beside the
+    Python it was made from (:func:`_borrow_base_site_packages`).
+    ``ImportError`` when dbus-python or PyGObject is missing from both."""
+    log.debug("load_dbus_glib: called")
+    try:
+        return _import_dbus_glib_modules()
+    except ImportError as e:
+        log.info("load_dbus_glib: %s -- looking beside the base Python", e)
+        if not _borrow_base_site_packages():
+            raise
+        return _import_dbus_glib_modules()
+
+
+def _import_dbus_glib_modules() -> tuple[Any, Any, Any]:
+    """The imports themselves, from whatever ``sys.path`` holds now."""
+    log.debug("_import_dbus_glib_modules: called")
+    import dbus  # pyright: ignore[reportMissingImports]
+
+    # NOTE (investigated 2026-06-27): importing gi emits two
+    # DeprecationWarnings on Python 3.14 (GLib.unix_signal_add_full +
+    # asyncio event-loop policy) from PyGObject's OWN internals — not our
+    # calls.  Latest gi (3.56.3) still warns; our 3.12 floor is clean.
+    # Upstream + cosmetic, and this guarded import already degrades
+    # gracefully.  Leave it — don't filter blindly or monkeypatch gi.
+    import gi  # noqa: F401  # pyright: ignore[reportMissingImports]
+    from dbus.mainloop.glib import (  # pyright: ignore[reportMissingImports]
+        DBusGMainLoop,
+    )
+    from gi.repository import (  # pyright: ignore[reportMissingImports]
+        GLib,  # pyright: ignore[reportAttributeAccessIssue]
+    )
+    return dbus, GLib, DBusGMainLoop
 
 
 def _import_dbus_glib() -> tuple[Any, Any] | None:
@@ -108,21 +184,7 @@ def _import_dbus_glib() -> tuple[Any, Any] | None:
     """
     log.debug("_import_dbus_glib: called")
     try:
-        import dbus  # pyright: ignore[reportMissingImports]
-
-        # NOTE (investigated 2026-06-27): importing gi emits two
-        # DeprecationWarnings on Python 3.14 (GLib.unix_signal_add_full +
-        # asyncio event-loop policy) from PyGObject's OWN internals — not our
-        # calls.  Latest gi (3.56.3) still warns; our 3.12 floor is clean.
-        # Upstream + cosmetic, and this guarded import already degrades
-        # gracefully.  Leave it — don't filter blindly or monkeypatch gi.
-        import gi  # noqa: F401  # pyright: ignore[reportMissingImports]
-        from dbus.mainloop.glib import (  # pyright: ignore[reportMissingImports]
-            DBusGMainLoop,
-        )
-        from gi.repository import (
-            GLib,  # pyright: ignore[reportMissingImports, reportAttributeAccessIssue]
-        )
+        dbus, GLib, DBusGMainLoop = load_dbus_glib()
     except ImportError as e:
         log.debug("logind power listener: dependency missing (%s)", e)
         return None
@@ -136,9 +198,11 @@ class _LinuxPowerListener:
     Composed inside :class:`LinuxHotplugMonitor` — same start/stop
     cadence, single background thread per OS-event source.  Ports
     ``legacy/adapters/system/linux_platform.py:920-993`` but uses
-    dbus-python + GLib mainloop instead of QtDBus (the daemon has no
-    QApplication; the GUI has its own QApplication but routing through
-    Qt would tie the daemon to a GUI dep we don't otherwise need).
+    dbus-python + a GLib mainloop on GLib's default context instead of
+    QtDBus.  The daemon DOES build a QGuiApplication -- the renderer's
+    headless one -- and that app must be built without Qt's GLib
+    dispatcher (``adapters/render/qt._ensure_qt_app``), or it owns the
+    default context and this loop never runs (#323).
 
     Lifecycle:
 
@@ -164,8 +228,8 @@ class _LinuxPowerListener:
         if deps is None:
             log.info(
                 "logind power listener: dbus-python or PyGObject not "
-                "installed — install with `pip install dbus-python "
-                "PyGObject` for suspend/resume events",
+                "importable — no suspend/resume events, so panels are not "
+                "restored after sleep; `trcc doctor` says how to add them",
             )
             return
         dbus, glib = deps
@@ -771,7 +835,7 @@ class PollingHotplugMonitor(HotplugMonitor):
 
     def __init__(
         self,
-        scan: Callable[[], set[tuple[int, int]]],
+        scan: Callable[[], Iterable[tuple[int, int, str]]],
         *,
         interval_s: float = _POLL_INTERVAL_S,
     ) -> None:
@@ -782,7 +846,8 @@ class PollingHotplugMonitor(HotplugMonitor):
         self._stop_event = threading.Event()
         self._bus: EventBus | None = None
         self._known = _KNOWN_VID_PID
-        self._last_seen: set[tuple[int, int]] = set()
+        # Units as ``(vid, pid, unit)``; the first two are the model.
+        self._last_seen: set[tuple[int, int, str]] = set()
 
     def start(self, bus: EventBus) -> None:
         if self._thread is not None:
@@ -792,7 +857,7 @@ class PollingHotplugMonitor(HotplugMonitor):
         # Prime the snapshot so freshly-already-present devices don't
         # trigger spurious "attach" events on first tick.
         try:
-            self._last_seen = {vp for vp in self._scan() if vp in self._registry_set()}
+            self._last_seen = self._known_units()
         except Exception:
             log.exception("PollingHotplugMonitor: initial scan failed")
             self._last_seen = set()
@@ -821,29 +886,42 @@ class PollingHotplugMonitor(HotplugMonitor):
 
     def _registry_set(self) -> set[tuple[int, int]]:
         """Registry as int tuples, matching scan_devices's shape."""
-        log.debug("_registry_set")
+        frame_log.debug("_registry_set")
         return {(int(vid, 16), int(pid, 16)) for vid, pid in self._known}
 
+    def _known_units(self) -> set[tuple[int, int, str]]:
+        """This scan's units whose model is in the registry."""
+        units = {u for u in self._scan() if u[:2] in self._registry_set()}
+        frame_log.debug("_known_units: %d", len(units))
+        return units
+
     def _tick(self) -> None:
-        """One scan + diff + publish iteration."""
+        """One scan + diff + publish iteration.
+
+        Diffs UNITS but publishes one event per MODEL: the App reconciles every
+        unit of a model from a fresh scan, so a second twin arriving (which
+        re-keys the first) is one detach + one attach of that model, not a
+        per-unit event it would have to re-pair.  Removals go first, so the
+        App releases the old key before it connects the new ones.
+        """
         try:
-            current = {vp for vp in self._scan() if vp in self._registry_set()}
+            current = self._known_units()
         except Exception:
             log.exception("PollingHotplugMonitor: scan failed")
             return
-        added = current - self._last_seen
-        removed = self._last_seen - current
+        added = {u[:2] for u in current - self._last_seen}
+        removed = {u[:2] for u in self._last_seen - current}
         self._last_seen = current
         if self._bus is None:
             return
-        for vid, pid in added:
-            key = f"{vid:04x}:{pid:04x}"
-            log.info("Hotplug add: %s", key)
-            self._bus.publish(DeviceAttached(key=key, vid=vid, pid=pid))
-        for vid, pid in removed:
-            key = f"{vid:04x}:{pid:04x}"
+        for vid, pid in sorted(removed):
+            key = format_device_key(vid, pid)
             log.info("Hotplug remove: %s", key)
             self._bus.publish(DeviceDetached(key=key, vid=vid, pid=pid))
+        for vid, pid in sorted(added):
+            key = format_device_key(vid, pid)
+            log.info("Hotplug add: %s", key)
+            self._bus.publish(DeviceAttached(key=key, vid=vid, pid=pid))
 
     def _poll_loop(self) -> None:
         log.debug("_poll_loop")

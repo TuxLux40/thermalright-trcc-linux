@@ -28,10 +28,18 @@ lets the App keep one runtime dict keyed by device.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import ClassVar
 
-from ..core.led_models import LedDeviceSettings, LEDMode, LedRuntimeState
+from ..core.led_models import (
+    LedDeviceSettings,
+    LEDMode,
+    LedRuntimeState,
+    color_for_value,
+    linked_color,
+)
 from ..core.logs import per_frame
+from ..core.models import SensorLink
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
@@ -47,7 +55,7 @@ def apply_brightness(
     wire and the GUI preview observe one identical color list.  100 % is
     the identity, so callers may always route through this.
     """
-    log.debug("apply_brightness: colors=%s percent=%s", colors, percent)
+    frame_log.debug("apply_brightness: colors=%s percent=%s", colors, percent)
     scale = max(0, min(100, percent)) / 100.0
     if scale == 1.0:
         return list(colors)
@@ -87,7 +95,7 @@ class ColorEngine:
     @classmethod
     def get_table(cls) -> tuple[tuple[int, int, int], ...]:
         """768-entry rainbow lookup table (cached after first call)."""
-        log.debug("get_table")
+        frame_log.debug("ColorEngine.get_table: cached=%s", cls._TABLE is not None)
         if cls._TABLE is None:
             cls._TABLE = tuple(cls._generate_table())
         return cls._TABLE
@@ -117,28 +125,8 @@ class ColorEngine:
                     table.append((255, 0, 255 - t))
         return table
 
-    @staticmethod
-    def color_for_value(
-        value: float,
-        gradient: tuple[tuple[float, tuple[int, int, int]], ...],
-    ) -> tuple[int, int, int]:
-        """Map *value* to an RGB color via linear interpolation between stops."""
-        log.debug("color_for_value: value=%s gradient=%s", value, gradient)
-        if value <= gradient[0][0]:
-            return gradient[0][1]
-        if value >= gradient[-1][0]:
-            return gradient[-1][1]
-        for i in range(len(gradient) - 1):
-            lo_val, lo_color = gradient[i]
-            hi_val, hi_color = gradient[i + 1]
-            if lo_val <= value <= hi_val:
-                t = (value - lo_val) / (hi_val - lo_val)
-                return (
-                    int(lo_color[0] + (hi_color[0] - lo_color[0]) * t),
-                    int(lo_color[1] + (hi_color[1] - lo_color[1]) * t),
-                    int(lo_color[2] + (hi_color[2] - lo_color[2]) * t),
-                )
-        return gradient[-1][1]
+    #: The core's (``core/led_models.py``): the RGB page's lights use it too.
+    color_for_value = staticmethod(color_for_value)
 
 
 # =========================================================================
@@ -166,6 +154,15 @@ _RAINBOW_GROUP_STEP = 768 // 10 // 6        # ≈ 12 / 768  ≈ 1.6 % of the whe
 _COLORFUL_GROUP_STEP = _COLORFUL_PERIOD // 10 // 6   # ≈ 2 / 168
 
 
+def _link(source: str) -> SensorLink:
+    """A settings string as a source: anything but "cpu" read the GPU, as the
+    engine always has."""
+    frame_log.debug("_link: %s", source)
+    return "cpu" if source == "cpu" else "gpu"
+
+
+
+
 class LEDEffectEngine:
     """Compute one tick's worth of per-segment colors for an LED device.
 
@@ -174,7 +171,24 @@ class LEDEffectEngine:
     flat ``dict[str, float]`` so the engine never depends on a specific
     SensorEnumerator implementation; ``RenderLed`` builds the dict from
     ``Platform.sensors()`` before calling here.
+
+    *live* answers a cooler's live colours from a module -- OpenRGB's,
+    through the RGB module (``ModuleFeeds.live_led_colors``): while it has some, they
+    replace the mode.
     """
+
+    def __init__(self, live: Callable[[str, int], list[tuple[int, int, int]] | None]
+                 | None = None) -> None:
+        log.debug("LEDEffectEngine: live=%s", live is not None)
+        self._live = live
+
+    def _live_colors(self, key: str,
+                     count: int) -> list[tuple[int, int, int]] | None:
+        """Cooler *key*'s live colours, or None: no key, no lookup, none now."""
+        colors = (self._live(key, count) if key and self._live is not None
+                  else None)
+        frame_log.debug("_live_colors: %s -> %s", key, colors is not None)
+        return colors
 
     def tick(
         self,
@@ -184,6 +198,7 @@ class LEDEffectEngine:
         *,
         led_count: int,
         color_groups: tuple[tuple[int, ...], ...] | None = None,
+        key: str = "",
     ) -> list[tuple[int, int, int]]:
         """Run one tick and return ``led_count`` RGB tuples.
 
@@ -193,13 +208,16 @@ class LEDEffectEngine:
         which is right for RGB strips but smears a rainbow across a digit's
         segments (#193).  Otherwise dispatch by ``settings.mode``.
         """
-        log.debug("tick: mode=%s test=%s led_count=%d groups=%s",
+        frame_log.debug("tick: mode=%s test=%s led_count=%d groups=%s",
                   settings.mode, settings.test_mode, led_count,
                   len(color_groups) if color_groups else 0)
         if settings.test_mode:
             return self._tick_test(runtime, led_count)
 
-        if color_groups is not None:
+        if (live := self._live_colors(key, led_count)) is not None:
+            # LED i shows the sender's pixel i -- no digit grouping (#160).
+            colors = live
+        elif color_groups is not None:
             colors = self._color_groups(
                 settings.mode, settings.color, runtime, sensors,
                 color_groups, led_count,
@@ -225,6 +243,7 @@ class LEDEffectEngine:
         metric_sources: tuple[tuple[str, str], ...] | None,
         led_count: int,
         zone_color_groups: tuple[tuple[tuple[int, ...], ...], ...] | None = None,
+        key: str = "",
     ) -> list[tuple[int, int, int]]:
         """Per-zone colors placed at each zone's physical LED indices.
 
@@ -250,12 +269,14 @@ class LEDEffectEngine:
         # the C# ``SendHidVal`` cycles the reference colours across all LEDs
         # regardless of device style, so a zone device must honour it too.
         if settings.test_mode:
-            log.debug("tick_multi_zone: test_mode → cycling reference colours")
+            frame_log.debug("tick_multi_zone: test_mode → cycling reference colours")
             return self._tick_test(runtime, led_count)
 
+        # Live colours cover every zone, each at its own LED indices.
+        live = self._live_colors(key, led_count)
         colors: list[tuple[int, int, int]] = [(0, 0, 0)] * led_count
         zones = settings.zones
-        log.debug("tick_multi_zone: %d zones, led_count=%d grouped=%s",
+        frame_log.debug("tick_multi_zone: %d zones, led_count=%d grouped=%s",
                   len(zone_map), led_count, zone_color_groups is not None)
         for zi, led_indices in enumerate(zone_map):
             if zi >= len(zones):
@@ -277,6 +298,9 @@ class LEDEffectEngine:
                 if zone_color_groups is not None and zi < len(zone_color_groups)
                 else None
             )
+            if live is not None:
+                self._place_zone(colors, led_indices, zone.brightness, live)
+                continue
             if groups is not None:
                 # One color per digit-group, gentle gradient between digits.
                 group_colors = self._scale_brightness(
@@ -304,6 +328,18 @@ class LEDEffectEngine:
         # ONE advance for the whole frame, after every zone has read its phase.
         self.advance_phases(runtime)
         return colors
+
+    def _place_zone(self, colors: list[tuple[int, int, int]],
+                    led_indices: tuple[int, ...], brightness: int,
+                    frame: list[tuple[int, int, int]]) -> None:
+        """Put *frame*'s pixels at this zone's OWN LED indices into *colors*,
+        so four zones do not all repeat the start of the frame (#160)."""
+        frame_log.debug("_place_zone: %d LEDs", len(led_indices))
+        own = self._scale_brightness([frame[i] for i in led_indices
+                                      if i < len(colors)], brightness)
+        for idx, color in zip((i for i in led_indices if i < len(colors)),
+                              own, strict=True):
+            colors[idx] = color
 
     @staticmethod
     def next_sync_zone(zone_sync_zones: list[bool], current: int) -> int:
@@ -343,7 +379,7 @@ class LEDEffectEngine:
         each digit reads as one color, instead of wrapping a full rainbow
         across the group (#193).  Non-spatial modes ignore it.
         """
-        log.debug("_tick_mode: mode=%s color=%s", mode, color)
+        frame_log.debug("_tick_mode: mode=%s color=%s", mode, color)
         match mode:
             case LEDMode.STATIC:
                 return [color] * led_count
@@ -378,7 +414,7 @@ class LEDEffectEngine:
         it, so we don't group it — we only flatten the digits here, after the
         effect, leaving every other LED on its per-LED spread (#193).
         """
-        log.debug("cohere_digit_groups: colors=%s groups=%s", colors, groups)
+        frame_log.debug("cohere_digit_groups: colors=%s groups=%s", colors, groups)
         out = list(colors)
         for group in groups:
             if not group:
@@ -397,7 +433,7 @@ class LEDEffectEngine:
         colors: list[tuple[int, int, int]], brightness: int,
     ) -> list[tuple[int, int, int]]:
         """Scale a color list by a 0–100 % zone brightness (no-op at 100)."""
-        log.debug("_scale_brightness: colors=%s brightness=%s", colors, brightness)
+        frame_log.debug("_scale_brightness: colors=%s brightness=%s", colors, brightness)
         if brightness >= 100:
             return colors
         scale = brightness / 100.0
@@ -422,7 +458,7 @@ class LEDEffectEngine:
         Windows look, without the C#'s hand-mapped ``ledVal`` slots (#193).
         Out-of-range indices are skipped defensively.
         """
-        log.debug("_color_groups: mode=%s color=%s", mode, color)
+        frame_log.debug("_color_groups: mode=%s color=%s", mode, color)
         group_colors = self._tick_mode(
             mode, color, runtime, sensors, len(groups),
             temp_source, load_source, cohesive=True,
@@ -441,7 +477,7 @@ class LEDEffectEngine:
         led_count: int,
     ) -> list[tuple[int, int, int]]:
         """Cycle 4 bright reference colours every ``_TEST_PERIOD`` ticks."""
-        log.debug("_tick_test: runtime=%s led_count=%s", runtime, led_count)
+        frame_log.debug("_tick_test: runtime=%s led_count=%s", runtime, led_count)
         runtime.test_timer += 1
         if runtime.test_timer >= _TEST_PERIOD:
             runtime.test_timer = 0
@@ -483,7 +519,7 @@ class LEDEffectEngine:
         led_count: int,
     ) -> list[tuple[int, int, int]]:
         """Pulse brightness through a ``_BREATHING_PERIOD``-tick cycle."""
-        log.debug("_tick_breathing: color=%s runtime=%s", color, runtime)
+        frame_log.debug("_tick_breathing: color=%s runtime=%s", color, runtime)
         timer = runtime.breathe_phase
         half = _BREATHING_PERIOD // 2
         factor = timer / half if timer < half else (_BREATHING_PERIOD - 1 - timer) / half
@@ -504,7 +540,7 @@ class LEDEffectEngine:
     ) -> list[tuple[int, int, int]]:
         """6-phase gradient cycle.  ``step`` overrides the per-element hue
         offset (groups pass a small fixed step; a strip wraps the spectrum)."""
-        log.debug("_tick_colorful: runtime=%s led_count=%s", runtime, led_count)
+        frame_log.debug("_tick_colorful: runtime=%s led_count=%s", runtime, led_count)
         timer = runtime.colorful_phase
         seg_offset = step if step is not None else _COLORFUL_PERIOD // max(led_count, 1)
         colors: list[tuple[int, int, int]] = []
@@ -536,7 +572,7 @@ class LEDEffectEngine:
     ) -> list[tuple[int, int, int]]:
         """768-entry table shift.  ``step`` overrides the per-element table
         offset (groups pass a small fixed step; a strip wraps the spectrum)."""
-        log.debug("_tick_rainbow: runtime=%s led_count=%s", runtime, led_count)
+        frame_log.debug("_tick_rainbow: runtime=%s led_count=%s", runtime, led_count)
         table = ColorEngine.get_table()
         table_len = len(table)
         timer = runtime.rainbow_phase
@@ -553,13 +589,11 @@ class LEDEffectEngine:
         source: str,
     ) -> list[tuple[int, int, int]]:
         """Color from a temperature gradient.  Holds previous color if no sensor."""
-        log.debug("_tick_temp_linked: runtime=%s sensors=%s", runtime, sensors)
-        sensor_id = f"{source}:temp" if source == "cpu" else "gpu:primary:temp"
-        value = sensors.get(sensor_id)
-        if value is not None:
-            runtime.last_temp_color = ColorEngine.color_for_value(
-                value, ColorEngine.TEMP_GRADIENT,
-            )
+        # Per tick: the per-frame logger -- on ``log`` it wrote every tick.
+        frame_log.debug("_tick_temp_linked: runtime=%s", runtime)
+        if (color := linked_color("temp", _link(source), sensors,
+                                  ColorEngine.TEMP_GRADIENT)) is not None:
+            runtime.last_temp_color = color
         return [runtime.last_temp_color] * led_count
 
     @staticmethod
@@ -570,11 +604,8 @@ class LEDEffectEngine:
         source: str,
     ) -> list[tuple[int, int, int]]:
         """Color from CPU/GPU load gradient.  Holds previous color if no sensor."""
-        log.debug("_tick_load_linked: runtime=%s sensors=%s", runtime, sensors)
-        sensor_id = "cpu:usage" if source == "cpu" else "gpu:primary:usage"
-        value = sensors.get(sensor_id)
-        if value is not None:
-            runtime.last_load_color = ColorEngine.color_for_value(
-                value, ColorEngine.LOAD_GRADIENT,
-            )
+        frame_log.debug("_tick_load_linked: runtime=%s", runtime)
+        if (color := linked_color("load", _link(source), sensors,
+                                  ColorEngine.LOAD_GRADIENT)) is not None:
+            runtime.last_load_color = color
         return [runtime.last_load_color] * led_count

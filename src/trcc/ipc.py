@@ -1,8 +1,8 @@
-"""IPC for the next/ daemon — manifold dispatch over a Unix socket.
+"""IPC for the shared App — manifold dispatch over a Unix socket.
 
 The daemon (`trcc daemon`) owns one ``App`` and serves requests
-through ``IPCServer``.  Clients (``AppProxy`` returned by
-``_boot.trcc()`` when ``TRCC_DAEMON=1``) call ``dispatch(cmd)``
+through ``IPCServer``.  Clients (the ``AppProxy`` that ``_boot.trcc()``
+returns by default) call ``dispatch(cmd)``
 and the proxy turns each call into one socket round-trip.
 
 Wire format — one line of JSON per request.
@@ -40,6 +40,7 @@ Bytes are encoded as ``{"__bytes__": "<base64>"}`` so binary payloads
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import functools
 import inspect
@@ -48,10 +49,12 @@ import logging
 import os
 import queue
 import socket
+import sys
 import threading
 import time
 import types
 import typing
+from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -62,9 +65,12 @@ from .core import events as _events_module
 from .core import results as _results_module
 from .core.commands import Command
 from .core.commands._base import Query
-from .core.events import Event
-from .core.logs import per_frame
+from .core.events import AppStopping, Event, FrameSent
+from .core.logs import dispatch_origin, per_frame, recurring_warning
+from .core.models import IN_PROCESS_ONLY_KEY
+from .core.ports import IpcChannel
 from .core.results import Result
+from .frame_share import FrameWriter
 
 if TYPE_CHECKING:
     from .app import App
@@ -100,26 +106,150 @@ _SUBSCRIBER_SEND_TIMEOUT_S = 0.5
 # =========================================================================
 
 
+def runtime_dir() -> Path:
+    """This user's base directory for every TRCC socket.
+
+    ``$XDG_RUNTIME_DIR``, else ``~/.cache`` — never ``/tmp``.  ``/tmp`` is
+    shared by every account, so another user could create ``/tmp/trcc.sock``
+    first and each TRCC UI would dispatch to THEIR process; and
+    systemd-tmpfiles ages ``/tmp`` out (10 days on Fedora), orphaning a
+    long-running App's socket.  No other account can create files in your home,
+    and nothing ages ``~/.cache``.  macOS never sets ``XDG_RUNTIME_DIR``, so
+    this fallback is every Mac session.
+
+    Root always takes ``~/.cache``: a root login gets ``/run/user/0`` from
+    pam_systemd and a root service gets nothing, so honouring the variable
+    put the two on different sockets and a root client never found the root
+    App a service started (#246).
+    """
+    root = hasattr(os, "geteuid") and os.geteuid() == 0
+    xdg = None if root else os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    frame_log.debug("runtime_dir: %s (%s)", base,
+              "XDG_RUNTIME_DIR" if xdg else "fallback")
+    return base
+
+
 def socket_path() -> Path:
-    """Return the canonical Unix-socket path for this user's next/ daemon."""
-    log.debug("socket_path: called")
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-    return Path(runtime) / _SOCK_NAME
+    """Return the canonical Unix-socket path for this user's daemon."""
+    frame_log.debug("socket_path: called")
+    return runtime_dir() / _SOCK_NAME
+
+
+def channel() -> IpcChannel | None:
+    """How this process reaches the shared App, or None where it cannot.
+
+    The OS decides (``Platform.IPC_CHANNEL``): a Unix socket, or on Windows a
+    named pipe.  Asked on every call, so a test can stand another in.  A
+    channel that cannot work here -- no ``AF_UNIX``, no pywin32 -- refuses
+    with ``ImportError``, and every UI then runs its own App.
+    """
+    made = _host_platform(sys.platform).IPC_CHANNEL
+    if made is None:
+        log.info("channel: this OS names no channel")
+        return None
+    try:
+        chan = made(socket_path())
+    except ImportError as e:
+        log.warning("channel: %s cannot work here (%s) -- every UI runs its "
+                    "own App", made.__name__, e)
+        return None
+    frame_log.debug("channel: %s", type(chan).__name__)
+    return chan
+
+
+@functools.cache
+def _host_platform(key: str) -> Any:
+    """This OS's Platform class, looked up once per ``sys.platform``: a
+    remote preview asks for the channel every frame, and the lookup writes
+    three records (gated by test_the_remote_preview_writes_no_record_per_frame).
+    Keyed, so a test that sets ``sys.platform`` still gets that OS's class."""
+    from .adapters.system import host_platform_class
+    log.debug("_host_platform: %s", key)
+    return host_platform_class()
+
+
+def address() -> str:
+    """Where this process would reach the App: the socket file, or on
+    Windows the pipe's name."""
+    chan = channel()
+    where = chan.address if chan is not None else str(socket_path())
+    frame_log.debug("address: %s", where)
+    return where
 
 
 def daemon_running() -> bool:
-    """True iff a daemon socket exists and accepts a connection."""
+    """True iff a daemon accepts a connection right now."""
     log.debug("daemon_running: called")
-    path = socket_path()
-    if not path.exists():
-        return False
+    chan = channel()
+    return chan is not None and chan.reachable()
+
+
+def _lock_exclusive(fd: int) -> None:
+    """Lock *fd* for this process, without waiting; ``OSError`` when held.
+
+    ``flock`` where it exists; Windows locks the file's first byte with
+    ``msvcrt``.  Either way the system releases it when the process ends.
+    """
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            s.connect(str(path))
+        import fcntl
+    except ImportError:
+        import msvcrt
+        log.debug("_lock_exclusive: msvcrt fd=%d", fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+        return
+    log.debug("_lock_exclusive: flock fd=%d", fd)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+class AppLock:
+    """One App per user: an ``flock`` the App holds for its whole life.
+
+    The socket alone could not say "an App is starting": it appears only when
+    the App binds, and two UIs launched together both found none, both
+    spawned, and the second App unlinked the first one's socket (#314).  The
+    kernel releases the lock when the holder exits or crashes, so held means
+    alive.  Windows has no ``fcntl``; it takes the same lock with
+    ``msvcrt.locking``, which the system also drops when the holder exits.
+    """
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = path or runtime_dir() / "trcc.lock"
+        self._fd: int | None = None
+        log.debug("AppLock.__init__: %s", self._path)
+
+    def acquire(self) -> bool:
+        """Take the lock; False when another process holds it."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _lock_exclusive(fd)
+        except OSError:
+            os.close(fd)
+            log.info("AppLock.acquire: %s is held by another App", self._path)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode())
+        self._fd = fd
+        log.info("AppLock.acquire: %s held by pid %d", self._path, os.getpid())
         return True
-    except OSError:
-        return False
+
+    def release(self) -> None:
+        """Drop the lock (the kernel does it anyway when this process exits)."""
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+            log.info("AppLock.release: %s", self._path)
+
+    @classmethod
+    def held(cls) -> bool:
+        """True while some App -- starting, or serving -- holds the lock."""
+        probe = cls()
+        free = probe.acquire()
+        probe.release()
+        log.debug("AppLock.held: %s", not free)
+        return not free
 
 
 # =========================================================================
@@ -128,7 +258,7 @@ def daemon_running() -> bool:
 
 
 def _collect_classes(module: Any, base: type) -> dict[str, type]:
-    log.debug("_collect_classes: module=%s base=%s", module, base)
+    frame_log.debug("_collect_classes: module=%s base=%s", module, base)
     return {
         name: cls
         for name, cls in vars(module).items()
@@ -159,6 +289,49 @@ EVENT_TYPES: dict[str, type[Event]] = {
 }
 
 
+def register_types(namespace: Any) -> None:
+    """Add a module's Commands, Results and events -- the classes in
+    *namespace*, its ``core`` -- so they cross the socket like the app's own.
+    A name the app already uses for another class is refused: the wire knows
+    a class by its name alone.  Registering the same class twice is a no-op."""
+    log.info("register_types: %s", getattr(namespace, "__name__", namespace))
+    _register(COMMAND_TYPES, Command, namespace)
+    _register(RESULT_TYPES, Result, namespace)
+    _register(EVENT_TYPES, Event, namespace)
+
+
+def forget_types(package: str) -> None:
+    """Drop every Command, Result and event that *package* (``trcc.modules.
+    <key>``) registered -- a module removed, or about to be imported afresh,
+    leaves nothing the wire would still decode."""
+    gone = [(table, name) for table in (COMMAND_TYPES, RESULT_TYPES, EVENT_TYPES)
+            for name, cls in table.items()
+            if cls.__module__ == package or cls.__module__.startswith(f"{package}.")]
+    for table, name in gone:
+        del table[name]
+    log.info("forget_types: %s -- %d type(s) dropped", package, len(gone))
+
+
+_T = typing.TypeVar("_T")
+
+
+def _register(table: dict[str, type[_T]], base: type[_T], namespace: Any) -> None:
+    """*namespace*'s concrete subclasses of *base*, into *table*."""
+    from .core.commands._base import ModuleCommand, ModuleQuery
+
+    abstract = {Query, ModuleCommand, ModuleQuery}
+    for name, cls in _collect_classes(namespace, base).items():
+        if cls in abstract:
+            continue
+        # The same module imported again (a test reloading it) replaces its
+        # own class; anything else by that name is a clash.
+        if (old := table.get(name, cls)).__module__ != cls.__module__:
+            raise ValueError(f"{cls.__module__}.{name}: the app already has a "
+                             f"{name} ({old.__module__})")
+        frame_log.debug("_register: %s", name)
+        table[name] = cls
+
+
 # =========================================================================
 # Sanitize / unsanitize — Path / bytes / Enum at the JSON boundary
 # =========================================================================
@@ -182,17 +355,17 @@ def _to_wire(value: Any) -> Any:
         return {_BYTES_MARKER: base64.b64encode(value).decode("ascii")}
     if dataclasses.is_dataclass(value):
         return {f.name: _to_wire(getattr(value, f.name))
-                for f in dataclasses.fields(value)}
+                for f in dataclasses.fields(value)
+                if not f.metadata.get(IN_PROCESS_ONLY_KEY)}
     if isinstance(value, (list, tuple)):
         return [_to_wire(v) for v in value]
     if isinstance(value, dict):
         return {str(k): _to_wire(v) for k, v in value.items()}
-    # Unserializable at the JSON boundary (e.g. a renderer surface on an
-    # in-process-only event field like FrameSent.surface).  Warn loudly
-    # and drop to None rather than let json.dumps crash the whole call —
-    # the receiver treats None as "not available" (the preview re-renders).
-    log.warning("_to_wire: non-serializable %s dropped to None at IPC "
-                "boundary", type(value).__name__)
+    # Unserializable and NOT declared in-process only (``IN_PROCESS_ONLY``):
+    # a surprise.  Dropped to None rather than let json.dumps crash the call,
+    # and warned once per type -- this runs per frame.
+    recurring_warning(log, "_to_wire: non-serializable %s dropped to None at "
+                      "IPC boundary", type(value).__name__)
     return None
 
 
@@ -202,7 +375,7 @@ def _from_wire(raw: Any) -> Any:
     Enums and dataclasses need their target type (see ``_coerce``) — this
     walker only handles the type-blind bytes marker.
     """
-    log.debug("_from_wire: raw=%s", raw)
+    frame_log.debug("_from_wire: %s", type(raw).__name__)
     if isinstance(raw, dict) and len(raw) == 1 and _BYTES_MARKER in raw:
         return base64.b64decode(raw[_BYTES_MARKER])
     if isinstance(raw, list):
@@ -219,20 +392,25 @@ def _from_wire(raw: Any) -> Any:
 
 def _coerce(hint: Any, raw: Any) -> Any:
     """Convert a JSON-decoded value into the type the field expects."""
-    log.debug("_coerce: hint=%s raw=%s", hint, raw)
+    frame_log.debug("_coerce: hint=%s raw=%s", hint, type(raw).__name__)
     if raw is None:
         return None
     origin = typing.get_origin(hint)
     args = typing.get_args(hint)
 
-    # ``X | None`` / ``Union[X, None]`` — try the non-None branch
+    # ``X | None`` / ``Union[X, None]`` — try the non-None branch.  When every
+    # branch refuses, so does the field: handing ``raw`` through gave a Command
+    # the client's list as it was -- ``RenderLed(color=[1, 2])`` (2026-11-13).
     if origin in (types.UnionType, typing.Union):
-        non_none = [a for a in args if a is not type(None)]
-        for branch in non_none:
+        refused: Exception | None = None
+        for branch in (a for a in args if a is not type(None)):
             try:
                 return _coerce(branch, raw)
-            except (TypeError, ValueError):
-                continue
+            except (TypeError, ValueError) as e:
+                refused = e
+        if refused is not None:
+            log.warning("_coerce: %s refused %r -- %s", hint, raw, refused)
+            raise refused
         return raw
 
     if origin is list:
@@ -242,7 +420,13 @@ def _coerce(hint: Any, raw: Any) -> Any:
     if origin is tuple:
         if len(args) == 2 and args[1] is Ellipsis:
             return tuple(_coerce(args[0], v) for v in raw)
-        return tuple(_coerce(t, v) for t, v in zip(args, raw, strict=False))
+        # A fixed shape is a count too: unchecked, [1, 2, 3, 4] arrived as
+        # (1, 2, 3) and [] as () for every colour, size and position field.
+        if len(raw) != len(args):
+            log.warning("_coerce: %s got %d value(s): %r", hint, len(raw), raw)
+            raise ValueError(f"expected {len(args)} values for {hint}, "
+                             f"got {len(raw)}")
+        return tuple(_coerce(t, v) for t, v in zip(args, raw, strict=True))
 
     if origin is dict:
         key_t, val_t = args if args else (Any, Any)
@@ -304,7 +488,7 @@ def _hints(cls: type) -> dict[str, Any]:
 
 def _build_dataclass(cls: type, data: dict[str, Any]) -> Any:
     """Reconstruct a dataclass instance from a JSON-decoded dict."""
-    log.debug("_build_dataclass: data=%s", data)
+    frame_log.debug("_build_dataclass: %s fields=%s", cls.__name__, sorted(data))
     hints = _hints(cls)
     kwargs: dict[str, Any] = {}
     for field in dataclasses.fields(cls):
@@ -321,7 +505,7 @@ def _build_dataclass(cls: type, data: dict[str, Any]) -> Any:
 
 def encode_command(cmd: Command[Any]) -> dict[str, Any]:
     """Serialize a Command into a dispatch envelope."""
-    log.debug("encode_command: cmd=%s", type(cmd).__name__)
+    frame_log.debug("encode_command: cmd=%s", type(cmd).__name__)
     # Every concrete Command is a frozen dataclass; the runtime check
     # narrows the type for the static checker too.
     assert dataclasses.is_dataclass(cmd), (
@@ -333,7 +517,7 @@ def encode_command(cmd: Command[Any]) -> dict[str, Any]:
 
 def decode_command(envelope: dict[str, Any]) -> Command[Any]:
     """Reconstruct a Command from a dispatch envelope."""
-    log.debug("decode_command: keys=%s", sorted(envelope))
+    frame_log.debug("decode_command: keys=%s", sorted(envelope))
     name = envelope.get("command")
     if not isinstance(name, str):
         raise ValueError("envelope missing 'command' key")
@@ -348,13 +532,13 @@ def decode_command(envelope: dict[str, Any]) -> Command[Any]:
 
 def encode_result(result: Result) -> dict[str, Any]:
     """Serialize a Result into a response envelope (carries the class name)."""
-    log.debug("encode_result: result=%s", type(result).__name__)
+    frame_log.debug("encode_result: result=%s", type(result).__name__)
     return {"type": type(result).__name__, **_to_wire(result)}
 
 
 def decode_result(envelope: dict[str, Any]) -> Result:
     """Reconstruct a Result from a response envelope."""
-    log.debug("decode_result: keys=%s", sorted(envelope))
+    frame_log.debug("decode_result: keys=%s", sorted(envelope))
     type_name = envelope.get("type", "Result")
     cls = RESULT_TYPES.get(str(type_name), Result)
     body = {k: v for k, v in envelope.items() if k != "type"}
@@ -405,13 +589,13 @@ def decode_event(envelope: dict[str, Any]) -> Event:
 
 
 def _send_json(sock: socket.socket, payload: dict[str, Any]) -> None:
-    log.debug("_send_json: keys=%s", sorted(payload))
+    frame_log.debug("_send_json: keys=%s", sorted(payload))
     sock.sendall(json.dumps(payload).encode() + b"\n")
 
 
 def _recv_json(sock: socket.socket, *, max_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
     """Read one newline-delimited JSON object from *sock*."""
-    log.debug("_recv_json: max_bytes=%d", max_bytes)
+    frame_log.debug("_recv_json: max_bytes=%d", max_bytes)
     chunks: list[bytes] = []
     received = 0
     while received < max_bytes:
@@ -431,26 +615,59 @@ def _recv_json(sock: socket.socket, *, max_bytes: int = 8 * 1024 * 1024) -> dict
     return decoded
 
 
+def _recv_ack(sock: socket.socket, *, max_bytes: int = 4096) -> dict[str, Any]:
+    """Read the subscribe ack -- one line, and not one byte past it.
+
+    ``_recv_json`` reads 64 KiB and keeps the first line, which is right for
+    a request/response socket and wrong for a stream: events the App writes
+    straight after the ack arrive in the same read and were thrown away with
+    the rest of it.  Measured: a reopened stream lost the first event 1 run
+    in 7.  The ack is a few dozen bytes, so reading it a byte at a time costs
+    nothing and leaves every event in the socket for the reader.
+    """
+    log.debug("_recv_ack: max_bytes=%d", max_bytes)
+    line = bytearray()
+    while len(line) < max_bytes:
+        byte = sock.recv(1)
+        if not byte or byte == b"\n":
+            break
+        line += byte
+    if not line:
+        raise ConnectionError("peer closed without sending data")
+    decoded = json.loads(line.decode())
+    if not isinstance(decoded, dict):
+        raise ValueError("response was not a JSON object")
+    return decoded
+
+
 def one_shot_request(
     payload: dict[str, Any],
     *,
-    timeout: float = _DEFAULT_TIMEOUT_S,
+    timeout: float | None = _DEFAULT_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Send one envelope over the daemon socket, return the response."""
-    log.info("one_shot_request: keys=%s timeout=%s",
+    frame_log.debug("one_shot_request: keys=%s timeout=%s",
              sorted(payload), timeout)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout)
-        sock.connect(str(socket_path()))
+    with _connect(timeout) as sock:
         _send_json(sock, payload)
         return _recv_json(sock)
+
+
+def _connect(timeout: float | None) -> Any:
+    """A stream to the running App over this OS's transport."""
+    frame_log.debug("_connect: timeout=%s", timeout)
+    chan = channel()
+    if chan is None:
+        raise ConnectionRefusedError("no way to reach a shared App here")
+    return chan.connect(timeout)
 
 
 def open_event_stream(
     types: list[str] | None = None,
     *,
     timeout: float = _DEFAULT_TIMEOUT_S,
-) -> socket.socket:
+    shared_frames: bool = False,
+) -> Any:
     """Connect, subscribe, and hand back the still-open stream socket.
 
     The caller owns the socket and reads newline-delimited event envelopes
@@ -459,13 +676,15 @@ def open_event_stream(
     stay silent forever.
     """
     wanted = types or ["*"]
-    log.info("open_event_stream: types=%s", wanted)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    log.info("open_event_stream: types=%s shared_frames=%s", wanted,
+             shared_frames)
+    sock = _connect(timeout)
     try:
-        sock.settimeout(timeout)
-        sock.connect(str(socket_path()))
-        _send_json(sock, {"subscribe": wanted})
-        ack = _recv_json(sock)
+        request: dict[str, Any] = {"subscribe": wanted}
+        if shared_frames:
+            request["frames"] = "shared"     # pixels via trcc.frame_share
+        _send_json(sock, request)
+        ack = _recv_ack(sock)
     except OSError:
         sock.close()
         raise
@@ -486,10 +705,6 @@ def open_event_stream(
 # =========================================================================
 
 
-class _ShutdownRequested(Exception):
-    """Internal marker — the request handler asked the server to exit."""
-
-
 class _Subscriber:
     """One connected client that asked for an event stream.
 
@@ -500,14 +715,19 @@ class _Subscriber:
     encodes for N clients is still N times nothing for no reason).
     """
 
-    __slots__ = ("sock", "types", "wants_all")
+    __slots__ = ("shared_frames", "sock", "types", "wants_all")
 
-    def __init__(self, sock: socket.socket, types: set[str]) -> None:
+    def __init__(self, sock: socket.socket, types: set[str],
+                 shared_frames: bool = False) -> None:
         self.sock = sock
         self.types = types
         self.wants_all = "*" in types
-        log.info("_Subscriber: %d type(s)%s",
-                 len(types), " (all)" if self.wants_all else "")
+        # Frames as a slot of the shared frame file, not JPEG: a client on
+        # this machine that asked for it (``trcc.frame_share``).
+        self.shared_frames = shared_frames
+        log.info("_Subscriber: %d type(s)%s%s",
+                 len(types), " (all)" if self.wants_all else "",
+                 ", shared frames" if shared_frames else "")
 
     def close(self) -> None:
         log.info("_Subscriber.close: dropping subscriber")
@@ -529,17 +749,16 @@ class IPCServer:
     def __init__(self, app: App) -> None:
         log.debug("__init__: app=%s", app)
         self._app = app
-        self._sock: socket.socket | None = None
-        # The path we actually BOUND.  ``shutdown`` must unlink this, not a
-        # freshly-computed ``socket_path()``: that reads XDG_RUNTIME_DIR, and
-        # if the environment moved between start and shutdown we would delete
-        # a path we never owned -- plausibly a live daemon's socket.
-        self._bound_path: Path | None = None
+        # The transport's listener (``_UnixListener`` or a named pipe's).
+        self._sock: Any = None
         self._stop = False
         # Event fan-out state.  A subscriber connection is long-lived, unlike
         # the one-shot dispatch connections, so it is tracked here rather than
         # living and dying inside ``_serve_client``.
         self._subscribers: list[_Subscriber] = []
+        # The shared frame files, made on the first shared frame; deleted on
+        # shutdown.  Only the fan-out thread writes them.
+        self._frame_writer: FrameWriter | None = None
         self._sub_lock = threading.Lock()
         self._event_q: queue.Queue[Event] = queue.Queue(maxsize=EVENT_QUEUE_MAX)
         self._fanout_thread: threading.Thread | None = None
@@ -550,38 +769,46 @@ class IPCServer:
     def start(self) -> None:
         """Bind + listen.  Caller is responsible for serving (see ``serve_forever``)."""
         log.info("start: called")
-        if not hasattr(socket, "AF_UNIX"):
-            # Windows has no AF_UNIX — the GUI/daemon simply runs in-process,
-            # hosting no socket.  Legacy degraded here; the cutover changed this
-            # to `raise`, which crashed the Windows GUI on launch (#187 follow-on,
-            # surfaced once the libusb fix let the GUI boot far enough to reach it).
-            log.info("start: AF_UNIX unavailable (Windows) — IPC server skipped; "
+        chan = channel()
+        if chan is None:
+            # No way for another process to reach this App -- it runs
+            # in-process, hosting nothing.  Legacy degraded here; the cutover
+            # changed this to `raise`, which crashed the Windows GUI on launch
+            # (#187 follow-on, surfaced once the libusb fix let the GUI boot
+            # far enough to reach it).
+            log.info("start: no IPC transport here — IPC server skipped; "
                      "running in-process")
             return
-        path = socket_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            path.unlink()
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.bind(str(path))
-        sock.listen(8)
-        path.chmod(0o600)
-        self._sock = sock
-        self._bound_path = path
-        log.info("IPC server listening on %s", path)
+        self._sock = chan.listen()
+        log.info("IPC server listening (%s)", type(chan).__name__)
 
     def serve_forever(self) -> None:
         """Accept connections until ``shutdown`` is called or a kill arrives."""
         log.info("serve_forever: called")
         import threading
+        if self._stop:
+            # ``shutdown`` came first -- a SIGTERM while the daemon bound.
+            log.info("serve_forever: shut down before serving — returning")
+            return
         if self._sock is None:
             raise RuntimeError("serve_forever called before start")
         while not self._stop:
-            try:
-                client, _ = self._sock.accept()
-            except OSError:
-                # listening socket closed — that's our exit signal
+            listener = self._sock
+            if listener is None:
                 break
+            try:
+                client, _ = listener.accept()
+            except OSError as e:
+                if self._stop or self._sock is None:
+                    break         # closed on purpose -- the exit signal
+                # Anything else is one client's trouble, not the App's: a
+                # Windows probe that connects and leaves at once fails the
+                # pipe's accept, and treating it as "closed" took the whole
+                # App down (VM, 2026-10-16).  A full fd table is the Unix twin.
+                recurring_warning(log, "serve_forever: accept failed (%s) — "
+                                  "still serving", e)
+                time.sleep(0.05)
+                continue
             t = threading.Thread(
                 target=self._serve_client, args=(client,),
                 daemon=True, name="trcc-ipc",
@@ -598,27 +825,36 @@ class IPCServer:
         """Stop accepting + clean up the socket file."""
         log.info("shutdown: called")
         self._stop = True
-        if self._sock is not None:
-            try:
-                self._sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                log.debug("shutdown: SHUT_RDWR on listening socket failed",
-                          exc_info=True)
-            self._sock.close()
-            self._sock = None
-        path = self._bound_path
-        if path is not None and path.exists():
-            try:
-                path.unlink()
-            except OSError:
-                log.debug("shutdown: socket unlink failed", exc_info=True)
-        self._bound_path = None
+        listener, self._sock = self._sock, None
+        if listener is not None:
+            listener.close()
+        # Joined first: it re-reads ``_stop`` every 0.25 s, and a write it
+        # still has in flight must not interleave with the notice below.
+        # Alive only: ``_ensure_fanout`` assigns the thread a moment before it
+        # starts it, and joining one not yet started raises.  One that starts
+        # after this sees ``_stop`` and returns before writing anything.
+        fanout = self._fanout_thread
+        if (fanout is not None and fanout.is_alive()
+                and fanout is not threading.current_thread()):
+            fanout.join(timeout=1.0)
         with self._sub_lock:
             subs, self._subscribers = self._subscribers, []
+        if self._frame_writer is not None:
+            self._frame_writer.close()
+            self._frame_writer = None
+        # The last line of every stream says WHY it ends, so a UI can tell a
+        # quit (close with it) from a crash (the stream just stops).
+        notice = json.dumps(encode_event(AppStopping())).encode() + b"\n"
         for sub in subs:
+            self._write_or_evict(sub, notice)
             sub.close()
         if subs:
-            log.info("shutdown: closed %d subscriber stream(s)", len(subs))
+            log.info("shutdown: told %d subscriber stream(s) the App is "
+                     "stopping, then closed them", len(subs))
+        # Last: ``trcc kill`` returns when the App is gone, so every UI has
+        # been told by then.
+        if listener is not None:
+            listener.remove()
         log.info("IPC server shut down")
 
     def _serve_client(self, client: socket.socket) -> None:
@@ -632,18 +868,16 @@ class IPCServer:
                 # A stream, not a request/response: hand the socket over and
                 # return WITHOUT closing it (the ``finally`` below is skipped
                 # via ``keep_open``).  The fan-out thread owns it from here.
-                keep_open = self._handle_subscribe(client, envelope["subscribe"])
+                keep_open = self._handle_subscribe(
+                    client, envelope["subscribe"],
+                    shared_frames=envelope.get("frames") == "shared")
                 return
             if envelope.get("kill") is True:
                 _send_json(client, {"ok": True, "message": "shutting down"})
                 self._stop = True
-                # Wake the accept() loop by closing the listening socket
+                # Wake the accept() loop; ``shutdown`` closes the rest.
                 if self._sock is not None:
-                    try:
-                        self._sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        log.debug("kill: SHUT_RDWR on listening socket failed",
-                                  exc_info=True)
+                    self._sock.wake()
                 return
             response = self._dispatch_envelope(envelope)
             _send_json(client, response)
@@ -663,7 +897,8 @@ class IPCServer:
 
     # ── Event fan-out ────────────────────────────────────────────────
 
-    def _handle_subscribe(self, client: socket.socket, raw: Any) -> bool:
+    def _handle_subscribe(self, client: socket.socket, raw: Any, *,
+                          shared_frames: bool = False) -> bool:
         """Turn *client* into a long-lived event subscriber.
 
         Returns True when the stream was ACCEPTED and this server now owns the
@@ -694,16 +929,40 @@ class IPCServer:
 
         wanted = set(names)
         self._bridge_events(wanted)
-        sub = _Subscriber(client, wanted)
+        sub = _Subscriber(client, wanted, shared_frames)
+        # Register and acknowledge under ONE lock, registration first.  Each
+        # ordering on its own breaks a different invariant:
+        #   ack-then-register loses every event published in the gap, to a
+        #     client that has just been told it is attached;
+        #   register-then-ack outside the lock lets ``_fanout_loop`` write an
+        #     event line BEFORE the ack line, so the client parses an event
+        #     where it expects its receipt -- a desynced stream, which is
+        #     worse than a dropped event.
+        # The fan-out snapshots its targets under this same lock (see
+        # ``_fanout_loop``), so while it is held no event can reach this
+        # socket, and by the time one can the ack is already on the wire.
+        # The ack keeps the bounded send timeout: a client that has stopped
+        # reading must not be able to park this thread inside the lock and
+        # stall the fan-out for every other subscriber.
+        client.settimeout(_SUBSCRIBER_SEND_TIMEOUT_S)
+        with self._sub_lock:
+            self._subscribers.append(sub)
+            try:
+                _send_json(client, {"ok": True, "subscribed": sorted(wanted)})
+            except OSError as e:
+                # The stream died between accept and receipt.  Un-register
+                # inline -- ``_evict`` takes ``_sub_lock``, which is not
+                # reentrant -- and let the caller close the socket.
+                self._subscribers.remove(sub)
+                log.warning("_handle_subscribe: ack failed, not attached "
+                            "-- %s: %s", type(e).__name__, e)
+                return False
+            attached = len(self._subscribers)
         # The stream has no further requests on it, so the 30s read timeout
         # that guards a one-shot dispatch would kill a healthy subscriber.
         client.settimeout(None)
-        _send_json(client, {"ok": True, "subscribed": sorted(wanted)})
-        with self._sub_lock:
-            self._subscribers.append(sub)
         self._ensure_fanout()
-        log.info("_handle_subscribe: %d subscriber(s) now attached",
-                 len(self._subscribers))
+        log.info("_handle_subscribe: %d subscriber(s) now attached", attached)
         return True
 
     def _bridge_events(self, names: set[str]) -> None:
@@ -766,13 +1025,81 @@ class IPCServer:
                            if s.wants_all or name in s.types]
             if not targets:
                 continue
-            # ONE encode, N writes -- the whole reason the fan-out is central.
-            line = json.dumps(encode_event(event)).encode() + b"\n"
-            frame_log.debug("_fanout_loop: %s -> %d subscriber(s), %d bytes",
-                            name, len(targets), len(line))
+            # ONE encode per kind, N writes -- the whole reason the fan-out
+            # is central.
+            lines = self._wire_lines(event, targets)
+            frame_log.debug("_fanout_loop: %s -> %d subscriber(s), %s bytes",
+                            name, len(targets),
+                            [len(line) for line in lines.values()])
             for sub in targets:
-                self._write_or_evict(sub, line)
+                self._write_or_evict(sub, lines[sub.shared_frames])
         log.info("_fanout_loop: stopped")
+
+    def _wire_lines(self, event: Event,
+                    targets: list[_Subscriber]) -> dict[bool, bytes]:
+        """The line each kind of subscriber gets, keyed by ``shared_frames``.
+
+        Only a ``FrameSent`` with a picture differs: shared-frame subscribers
+        get a slot of the frame file, the rest a JPEG -- each built only if
+        someone of that kind is listening.
+        """
+        frame_log.debug("_wire_lines: %s", type(event).__name__)
+        kinds = {sub.shared_frames for sub in targets}
+        framed = (isinstance(event, FrameSent) and event.surface is not None
+                  and not event.image)
+        if not framed:
+            line = json.dumps(encode_event(event)).encode() + b"\n"
+            return dict.fromkeys(kinds, line)
+        lines: dict[bool, bytes] = {}
+        if True in kinds:
+            shared = self._shared_frame(event)
+            lines[True] = json.dumps(encode_event(
+                shared if shared is not None else self._for_the_wire(event)
+            )).encode() + b"\n"
+        if False in kinds:
+            lines[False] = json.dumps(encode_event(
+                self._for_the_wire(event))).encode() + b"\n"
+        return lines
+
+    def _shared_frame(self, event: Event) -> Event | None:
+        """The frame written to its device's shared file, or None to fall back."""
+        assert isinstance(event, FrameSent)
+        try:
+            pixels, width, height, stride = self._app.display.raw_argb32(
+                event.surface)
+            if self._frame_writer is None:
+                self._frame_writer = FrameWriter(runtime_dir() / "trcc" / "frames")
+            seq = self._frame_writer.write(event.key, pixels, width, height,
+                                           stride)
+        except Exception as e:
+            recurring_warning(log, "_shared_frame: %s falls back to JPEG — "
+                              "%s: %s", event.key, type(e).__name__, e)
+            return None
+        frame_log.debug("_shared_frame: %s seq=%d", event.key, seq)
+        return dataclasses.replace(event, shared_seq=seq,
+                                   shared_shape=(width, height, stride))
+
+    def _for_the_wire(self, event: Event) -> Event:
+        """Carry what the socket cannot: a ``FrameSent``'s picture, as JPEG.
+
+        The live surface is in-process only, so a remote preview used to get
+        a FrameSent with no picture and ask for a fresh render + PNG every
+        frame.  Encoded HERE, on the fan-out thread -- never on the render
+        thread that published it -- once for every subscriber, and only for
+        an event someone is subscribed to.
+        """
+        if not isinstance(event, FrameSent) or event.surface is None or event.image:
+            return event
+        try:
+            image = self._app.display.encode_jpeg(event.surface)
+        except Exception as e:
+            recurring_warning(log, "_for_the_wire: FrameSent for %s sent without "
+                              "its picture — %s: %s", event.key,
+                              type(e).__name__, e)
+            return event
+        frame_log.debug("_for_the_wire: FrameSent %s carries %d byte(s) of JPEG",
+                        event.key, len(image))
+        return dataclasses.replace(event, image=image)
 
     def _write_or_evict(self, sub: _Subscriber, line: bytes) -> None:
         """Send *line*; drop the subscriber on any failure."""
@@ -820,8 +1147,15 @@ class IPCServer:
             return {"type": "Result", "ok": False,
                     "message": f"Decode error: {e}",
                     _ERROR_KEY: f"Decode error: {e}"}
+        # The CLIENT's origin (``[cli]``, ``[api]``…), so a daemon log names who
+        # asked.  ``ipc`` for a caller with no name: a client too old to send
+        # one, or one that dispatched outside any UI (it sends the default,
+        # ``core``) — ``[core]`` in the DAEMON's log means the daemon itself.
+        origin = envelope.get("origin")
         try:
-            result = self._app.dispatch(cmd)
+            with dispatch_origin(origin if origin not in (None, "", "core")
+                                 else "ipc"):
+                result = self._app.dispatch(cmd)
         except Exception as e:
             log.exception("Command %s raised", type(cmd).__name__)
             return {"type": "Result", "ok": False,
@@ -895,62 +1229,91 @@ class SingleInstance:
     # (when a peer is already running).  Encoded via __new__.
 
     _DIR_NAME = "trcc"
+    #: The msvcrt fallback's open lock file.  Held, never read: the lock lasts
+    #: exactly as long as this stays open.
+    _msvcrt_handle: object | None = None
+    #: Windows' raise channel (``RaiseEvent``), in place of the socket.
+    _doorbell: Any = None
     _RAISE_MESSAGE = b'{"raise": true}\n'
     _CONNECT_TIMEOUT_S = 1.0
 
-    def __new__(cls, name: str) -> SingleInstance | None:  # type: ignore[misc]
+    def __new__(cls, name: str, *,
+                raise_peer: bool = True) -> SingleInstance | None:
+        """*raise_peer* False: a peer is left alone, for a launch that means to
+        stay hidden (``--resume``: autostart, session restore)."""
         path = _instance_socket_path(name)
         if not hasattr(socket, "AF_UNIX"):
-            # Legacy Windows fallback (build < 17063 / Windows 10 pre-1803).
-            # AF_UNIX missing means no socket-based lock; legacy used
-            # ``msvcrt.locking`` on a file and accepted no raise-existing
-            # support.  Same shape here — single-instance enforcement
-            # without window-raise, silent fallthrough on success.
+            # Windows: CPython has no AF_UNIX there.  The lock is a file lock;
+            # the raise is a named event (adapters/infra/raise_event.py) --
+            # without it a second launch logged "raised" and did nothing, so a
+            # window hidden in the tray stayed hidden (win11 VM, 2026-10-20).
+            from .adapters.infra.raise_event import RaiseEvent
+
+            doorbell = RaiseEvent(name)
             fallback = _msvcrt_acquire(name)
             if fallback is None:
-                log.info(
-                    "SingleInstance(%r): peer already running (msvcrt lock held)",
-                    name,
-                )
+                if not raise_peer:
+                    log.info("SingleInstance(%r): peer running — a hidden "
+                             "launch leaves its window as it is", name)
+                elif doorbell.ring():
+                    log.info("SingleInstance(%r): peer running, raise sent", name)
                 return None
             instance = super().__new__(cls)
-            instance._msvcrt_handle = fallback  # type: ignore[attr-defined]
+            instance._msvcrt_handle = fallback
+            instance.on_raise = None
+            doorbell.listen(instance._raise_callback)
+            instance._doorbell = doorbell
             log.info(
                 "SingleInstance(%r): using msvcrt file lock (AF_UNIX unavailable)",
                 name,
             )
             return instance
 
-        # ── Peer alive? ──
-        if _peer_alive(path, cls._CONNECT_TIMEOUT_S):
-            try:
-                _send_raise(path, cls._RAISE_MESSAGE, cls._CONNECT_TIMEOUT_S)
-                log.info("SingleInstance(%r): peer alive, raise sent", name)
-            except OSError as e:
-                log.warning(
-                    "SingleInstance(%r): peer responded then closed; "
-                    "raise send failed (%s)", name, e,
-                )
+        # ── Peer alive?  If not, bind -- ONE step under the lock, so two
+        #    launches in one instant cannot both find no peer (#337). ──
+        with _bind_lock(path):
+            if not _peer_alive(path, cls._CONNECT_TIMEOUT_S):
+                return cls._bind_new(name, path)
+        # A peer is listening.
+        if not raise_peer:
+            log.info("SingleInstance(%r): peer alive — a hidden launch "
+                     "leaves its window as it is", name)
             return None
+        try:
+            _send_raise(path, cls._RAISE_MESSAGE, cls._CONNECT_TIMEOUT_S)
+            log.info("SingleInstance(%r): peer alive, raise sent", name)
+        except OSError as e:
+            log.warning(
+                "SingleInstance(%r): peer responded then closed; "
+                "raise send failed (%s)", name, e,
+            )
+        return None
 
-        # ── No peer — clean any stale socket file + bind ──
+    @classmethod
+    def _bind_new(cls, name: str, path: Path) -> SingleInstance:
+        """No peer: clean a stale socket file and bind -- under ``_bind_lock``."""
+        log.debug("SingleInstance._bind_new: %s", path)
         if path.exists():
             try:
                 path.unlink()
             except OSError as e:
                 log.debug("SingleInstance(%r): stale socket unlink failed: %s",
                           name, e)
-        path.parent.mkdir(parents=True, exist_ok=True)
         instance = super().__new__(cls)
         instance._bind(name, path)
         return instance
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, raise_peer: bool = True) -> None:
         # __new__ does all the work; __init__ runs again on re-entry but
         # binding already happened.  Keep this idempotent.
-        log.debug("__init__: name=%s", name)
+        log.debug("__init__: name=%s raise_peer=%s", name, raise_peer)
         if not hasattr(self, "_name"):
             self._name = name
+
+    def _raise_callback(self) -> typing.Callable[[], None] | None:
+        """What a ring runs now -- None while the window does not exist."""
+        log.debug("SingleInstance._raise_callback: %s", self.on_raise is not None)
+        return self.on_raise
 
     def _bind(self, name: str, path: Path) -> None:
         """Actually listen on the socket + spawn the accept thread."""
@@ -981,6 +1344,10 @@ class SingleInstance:
     def close(self) -> None:
         """Stop listening and remove the socket file."""
         log.info("close: called")
+        doorbell = getattr(self, "_doorbell", None)
+        if doorbell is not None:
+            doorbell.close()
+            self._doorbell = None
         sock = getattr(self, "_sock", None)
         if sock is None:
             return
@@ -1025,7 +1392,11 @@ class SingleInstance:
                     continue
                 if isinstance(payload, dict) and payload.get("raise"):
                     cb = self.on_raise
-                    if cb is not None:
+                    if cb is None:
+                        # The window is still starting: nothing to raise yet.
+                        log.info("SingleInstance: raise request before the "
+                                 "window exists — dropped")
+                    else:
                         try:
                             cb()
                         except Exception:
@@ -1037,31 +1408,26 @@ class SingleInstance:
 def _instance_socket_path(name: str) -> Path:
     """Per-UI socket path (one file per UI flavour)."""
     log.debug("_instance_socket_path: name=%s", name)
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
-        base = Path(runtime) / SingleInstance._DIR_NAME
-    else:
-        base = Path.home() / ".cache" / SingleInstance._DIR_NAME
-    return base / f"{name}.sock"
+    return runtime_dir() / SingleInstance._DIR_NAME / f"{name}.sock"
 
 
 def _msvcrt_acquire(name: str) -> Any | None:
     """Acquire a Windows single-instance file-lock via ``msvcrt.locking``.
 
-    Used as the fallback when ``AF_UNIX`` isn't available (Windows 8.1
-    or 10 pre-1803).  Ports legacy ``WindowsPlatform.acquire_instance_lock``
+    Used where ``AF_UNIX`` isn't available -- every Windows, since CPython
+    builds no ``AF_UNIX`` there.  Ports legacy ``WindowsPlatform.acquire_instance_lock``
     (windows_platform.py:269-280).  Returns the open file handle on
     success (caller stores it for the process lifetime — the lock
     releases when the FD closes), or ``None`` when a peer already
     holds the lock.
 
-    No raise-existing-window support — legacy didn't have it either
-    (``raise_existing_instance`` was a ``pass``).  Modern Windows
-    (1803+) gets the full AF_UNIX path with raise.
+    The lock only; the window raise is ``RaiseEvent``'s
+    (``adapters/infra/raise_event.py``).  Legacy had no raise at all
+    (``raise_existing_instance`` was a ``pass``).
     """
     log.debug("_msvcrt_acquire: name=%s", name)
     try:
-        import msvcrt  # pyright: ignore[reportMissingImports]
+        import msvcrt
     except ImportError:
         # Not on Windows; the AF_UNIX branch would have been taken.
         # Reaching here means an exotic platform — fail open.
@@ -1080,6 +1446,30 @@ def _msvcrt_acquire(name: str) -> Any | None:
     except OSError:
         return None
     return fh
+
+
+@contextlib.contextmanager
+def _bind_lock(path: Path) -> Iterator[None]:
+    """One launch at a time between "is a peer listening on *path*?" and
+    "bind it" -- an exclusive ``flock`` on a lock file beside the socket.
+
+    Two steps without it: two launches in one instant (login autostart, #337)
+    both found no peer; the loser's bind failed with "Address already in use"
+    -- a CRITICAL traceback -- or, ordered otherwise, unlinked the winner's
+    fresh socket as stale and bound too.  The kernel drops the lock with the
+    process, so a crash never leaves it held; the file itself stays, as a
+    lock file must (deleting it would reopen the race)."""
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(f".{path.name}.lock")
+    with Path(lock).open("ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        log.debug("_bind_lock: %s held", lock)
+        try:
+            yield
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
 
 
 def _peer_alive(path: Path, timeout: float) -> bool:

@@ -1,8 +1,8 @@
 # AUDIT — the wire: bulk / H / ALi / LY / LY1 senders and the shared-memory bridge
 
-<!-- audit-state: origin=2.1.6.0 addresses=2.1.6.0 -->
-> **Audited against the release we port; every citation read from
-> `core.csharp.DECOMPILE_ROOT`'s companion binary, not re-anchored onto it.**
+<!-- audit-state: origin=2.1.6.0 addresses=2.1.8.2 known-bad=none -->
+> **Audited against TRCC 2.1.6; citations re-anchored to TRCC 2.1.8.**
+> Every method it documents is byte-identical in TRCC 2.1.8.
 > [`AUDIT_INDEX.md`](AUDIT_INDEX.md#provenance)
 <!-- /audit-state -->
 
@@ -14,10 +14,39 @@ why `oracle-spec.json` recorded `bulk`, `ly` and `scsi` as absent for so long.
 They were never in the main assembly to find.
 
 **Scope, stated up front.** `USBLCD.exe` (2.7 MB) and `USBLCDNEW.exe` (164 KB)
-are NATIVE — no CLR directory, so no decompile. **SCSI is not here and is not
-answered by this document.** `UsbHid.dll` is a generic third-party HID wrapper
-(SetupApi/HidD/Kernel32 P/Invoke) with no vendor identifiers and no protocol; it
-has no oracle value.
+are NATIVE — no CLR directory, so no decompile. **SCSI is not in THIS document**;
+it was disassembled separately with Ghidra and is written up in
+[`AUDIT_SCSI.md`](AUDIT_SCSI.md). `UsbHid.dll` is a generic third-party HID
+wrapper (SetupApi/HidD/Kernel32 P/Invoke) with no vendor identifiers and no
+protocol; it has no oracle value.
+
+### The 2.1.6 package is now fully inventoried — nothing is left unread
+
+| binary | oracle |
+|---|---|
+| `TRCC.exe` | decompiled — composes + encodes |
+| `USBLCDNEW.dll` | decompiled — **this document** |
+| `USBLCD.exe` | disassembled — [`AUDIT_SCSI.md`](AUDIT_SCSI.md) |
+| `USBLCDNEW.exe` | **none — measured, see below** |
+
+**`USBLCDNEW.exe` is NOT a gap and needs no disassembly.** It is native x86-64
+C++, but it imports only `KERNEL32`, `USER32`, `SHELL32`, `ADVAPI32` and the
+CRT — **no `DeviceIoControl`, no `SetupDi*`, no `CreateFile`, no shared-memory
+calls** — and its strings are `std::error_category` boilerplate. It cannot
+speak to a device; with `SHELL32` it is a launcher/supervisor for the managed
+`USBLCDNEW.dll`. Listing it beside `USBLCD.exe` as "native, no decompile" read
+like an open question; it is closed.
+
+Everything else shipped is third-party: `dotnet.exe`, `ffmpeg.exe`,
+`Newtonsoft.Json.dll`, `CSCore.dll`, `LibUsbDotNet`, `UsbHid.dll`, the
+uninstaller. Two of those are findings rather than noise:
+
+* **`HWiNFO64.dll` + `HWINFO.exe` — the vendor reads Windows sensors through
+  HWiNFO shared memory.** `CLAUDE.md`'s cross-platform section lists HWiNFO as
+  one option among several and leans toward LibreHardwareMonitor; the oracle
+  answers the question directly, and the answer is HWiNFO. Relevant whenever
+  Windows sensor support is revisited.
+* **`LibUsbDotNet`** — the bulk path goes through LibUsbDotNet, not raw WinUSB.
 
 ## Entry point
 
@@ -157,6 +186,16 @@ not the bulk path.
 
 ## Gaps — what this does NOT establish
 
-- **SCSI**: absent. Native `USBLCD.exe`; needs disassembly, not decompilation.
+- **SCSI**: no longer a gap — disassembled 2026-09-18, see
+  [`AUDIT_SCSI.md`](AUDIT_SCSI.md).  Every command word and chunk size matches
+  our `ScsiLcd` byte for byte across all three panel classes.
+- **This document's component is MANAGED, and POST-DATES our public release.**
+  `USBLCDNEW.dll` is dated 2026-05-21 against our first commit of 2026-02-05
+  (2.1.4, the release we built FROM, is Dec 2025 - Jan 2026).  Its PE stamp
+  cannot confirm that — `.NET` writes a content hash into
+  the PE timestamp: `TRCC.exe` reads "2061", `USBLCDNEW.dll` "2092"), so
+  agreement between `USBLCDNEW.dll` and our code is NOT independent
+  confirmation — it may be our own reflection.  Disagreement still is
+  informative.  Real glass remains the only unconditional oracle.
 - **Nothing here is glass-verified.** This is what the vendor's code does, not
   proof that our code matching it produces a correct picture on a panel.

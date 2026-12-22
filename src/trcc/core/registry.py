@@ -13,9 +13,15 @@ from __future__ import annotations
 
 import logging
 
-from .models import Kind, ProductInfo, Wire
+from .logs import per_frame
+from .models import Kind, ProductInfo, Wire, is_device_key, parse_device_key
 
 log = logging.getLogger(__name__)
+# ``find_product`` is a dict lookup that a lost panel's video asks every frame
+# (TickDisplay -> RenderAndSend -> _lacks): 25 lines a second, 94% of a host
+# log while the win11 VM held the panel (2026-10-20).  Its callers log what
+# they found.
+frame_log = per_frame(__name__)
 
 # =========================================================================
 # Display constants used by the GUI
@@ -25,10 +31,6 @@ log = logging.getLogger(__name__)
 # (e.g. a HID LCD pre-handshake).  Used by uc_device.py + trcc_app.py to
 # decide whether to render a text-only sidebar entry.
 LCD_DEFAULT_BUTTON: str = "A1CZTV"
-
-# LCD brightness levels the hardware accepts.  Cycled by the brightness
-# button on the bottom controls strip.
-BRIGHTNESS_STEPS: tuple[int, ...] = (25, 50, 100)
 
 # =========================================================================
 # ALL_DEVICES — hardware registry
@@ -56,11 +58,9 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
         # HidLcd's type 3 speaks for 0418:5303/5304 (identical init packet,
         # frame header and identity bytes; see adapters/device/_f5.py).  It had
         # its own Wire and its own class until 2026-08-19; the only thing
-        # keeping them apart was a keepalive policy keyed on the wire, which is
-        # now the per-device volatile_frames below.
+        # keeping them apart was a keepalive policy keyed on the wire.
         wire=Wire.HID, kind=Kind.LCD,
         device_type=3, fbl=100,
-        volatile_frames=True,
         native_resolution=(320, 320),
         orientations=(0, 90, 180, 270),
     ),
@@ -82,14 +82,37 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
         product="USBDISPLAY",
         wire=Wire.HID, kind=Kind.LCD,
         device_type=2,
-        native_resolution=(240, 320),
+        # (0, 0) is "the catalog does not know" -- the same spelling the LED
+        # row uses -- and it is the TRUTH here.  This one USB id covers at
+        # least 240x320, 320x240 and 1280x480; the panel is identified by its
+        # PM byte, which only a handshake supplies.
+        #
+        # Declaring a guess did REAL harm, because a guess is not inert:
+        # `DiscoverDevices` never handshakes, and it installs themes/masks for
+        # whatever this field says.  On a 1280x480 Trofeo Vision it fetched
+        # theme240320 and the browser then pointed there -- "locked at
+        # 240x320" -- two minutes AFTER the handshake had correctly reported
+        # (1280, 480).  Six reporters: #240, #244, #257, #267, #268, #300.
+        #
+        # Nothing downstream needs the guess.  `DiscoverDevices` skips a
+        # (0, 0) row, `_resolve_resolution` returns None for it,
+        # `DeviceCanvas` refuses it (so no browser authors for 0x0), and
+        # `ConnectDevice` installs for the HANDSHAKE resolution -- so a
+        # device that connects still gets its data.  The
+        # cost is that a device which NEVER connects shows empty grids
+        # instead of wrong-sized ones, which is the better failure: empty
+        # self-heals on connect (DataInstalled -> notify_data_ready), wrong
+        # is what pinned those five.
+        native_resolution=(0, 0),
         orientations=(0, 90, 180, 270),
     ),
 
-    # --- HID LCD Type 3 ("ALi" variant, F5 prefix) ---------------------
+    # --- HID LCD Type 3 (F5 prefix) -----------------------------------
+    # 0418 is "AST Research" in usb.ids (2026.06.26) -- what lsusb shows --
+    # not ALi (0402); the label was carried over wrong until 2026-10-22.
     (0x0418, 0x5303): ProductInfo(
         vid=0x0418, pid=0x5303,
-        vendor="ALi Corp",
+        vendor="AST Research",
         product="LCD Display",
         wire=Wire.HID, kind=Kind.LCD,
         device_type=3, fbl=100,
@@ -98,7 +121,7 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
     ),
     (0x0418, 0x5304): ProductInfo(
         vid=0x0418, pid=0x5304,
-        vendor="ALi Corp",
+        vendor="AST Research",
         product="LCD Display",
         wire=Wire.HID, kind=Kind.LCD,
         device_type=3, fbl=100,
@@ -113,7 +136,6 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
         product="GrandVision 360 AIO",
         wire=Wire.BULK, kind=Kind.LCD,
         device_type=4, fbl=72,
-        volatile_frames=True,
         native_resolution=(480, 480),
         orientations=(0, 90, 180, 270),
         model="GRAND_VISION",
@@ -134,7 +156,6 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
         product="Trofeo Vision 9.16 LCD",
         wire=Wire.LY, kind=Kind.LCD,
         device_type=5, fbl=192,
-        volatile_frames=True,
         native_resolution=(1920, 462),
         orientations=(0, 90, 180, 270),
     ),
@@ -144,7 +165,6 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
         product="Trofeo Vision 9.16 LCD",
         wire=Wire.LY, kind=Kind.LCD,
         device_type=5, fbl=192,
-        volatile_frames=True,
         native_resolution=(1920, 462),
         orientations=(0, 90, 180, 270),
     ),
@@ -172,17 +192,24 @@ ALL_DEVICES: dict[tuple[int, int], ProductInfo] = {
 
 def find_product(vid: int, pid: int) -> ProductInfo | None:
     """Look up a product by VID/PID, or None if unknown."""
-    log.debug("find_product: vid=%04x pid=%04x", vid, pid)
+    frame_log.debug("find_product: vid=%04x pid=%04x", vid, pid)
     return ALL_DEVICES.get((vid, pid))
+
+
+def names_a_product(key: str) -> bool:
+    """Whether *key* is a device key whose vid:pid is a product TRCC drives.
+
+    The one answer to "is this a device?".  ``Connections.attach`` refused an unknown
+    vid:pid while Settings checked only the key's shape, so ``dead:beef``
+    typed into any UI got a brightness, an overlay and a theme saved for a
+    device that cannot exist -- and ``ok`` back from 34 Commands (2026-11-13).
+    """
+    found = is_device_key(key) and find_product(*parse_device_key(key)[:2]) is not None
+    frame_log.debug("names_a_product: %r -> %s", key, found)
+    return found
 
 
 def products_by_wire(wire: Wire) -> list[ProductInfo]:
     """Return all products using a given wire protocol."""
     log.debug("products_by_wire: wire=%s", wire)
     return [p for p in ALL_DEVICES.values() if p.wire is wire]
-
-
-def products_by_kind(kind: Kind) -> list[ProductInfo]:
-    """Return all products of a given kind (LCD or LED)."""
-    log.debug("products_by_kind: kind=%s", kind)
-    return [p for p in ALL_DEVICES.values() if p.kind is kind]

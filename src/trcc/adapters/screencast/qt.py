@@ -1,40 +1,42 @@
-"""Qt-backed :class:`ScreenCapture` adapter.
+"""Qt-backed :class:`ScreenCapture` adapters: Qt's own grab, and external tools.
 
-Uses :class:`QApplication.primaryScreen().grabWindow(0, x, y, w, h)`
-on X11, where Qt can read the full desktop directly.  On Wayland the
-native grab usually returns a black pixmap (the compositor refuses to
-hand out other windows' contents), so we shell out to ``grim`` (the
-canonical wlroots tool) or ``scrot`` (X11 last resort) and crop.
+Two links, composed per display session by :func:`build_screen_capture`
+(``adapters/screencast/__init__.py``), which is the ONE place a chain is
+chosen:
 
-The order matters:
+* :class:`QtNativeCapture` -- ``QScreen.grabWindow`` on the primary screen.
+  The whole answer on Windows and macOS and the fast path on X11.  Never
+  composed for a Wayland session: there the compositor hands a client only
+  its own surfaces, so the grab is blank, and through Xwayland it sees X
+  clients alone.  Hands over to the next link when it cannot see a screen.
+* :class:`ToolCapture` -- a list of :class:`ToolSpec`, region tools first
+  (``grim``, ``scrot``, ``maim``, ``import``), then whole-screen tools
+  cropped (``spectacle``, ``gnome-screenshot``).  WHICH tools is the
+  composer's decision from the session; HOW each is driven is here.
 
-1.  Try Qt native — fastest path, no subprocess, no temp files.
-2.  Try ``grim -g`` for the exact geometry — works on every wlroots
-    compositor + sway + Hyprland.
-3.  Try ``scrot -a`` — for X11 sessions where Qt's native grab was
-    blocked by the security model.
-4.  Try ``gnome-screenshot -f`` and crop — it has no scriptable region
-    flag, and it is the only one of the three that works on GNOME and
-    KDE Wayland, where ``grim`` is wlroots-only.
-5.  Fall back to a Qt full-screen grab + crop.
+Until 2026-09-18 this was one class with one fixed list tried on every
+desktop: X11 grabbers under Wayland, one of which (``import``) rang the X
+bell on every call -- an "error noise" Plasma played two to three times a
+second; the wlroots tool under KWin, failing every tick; the Plasma tool
+under GNOME.  Measured on Plasma 6, with the audio server watching.
 
-**This is the one chain.**  It was written three times — here, in
-``ui/gui/screen_capture.py`` and in ``ui/screen_overlay.py`` — and the copies
-had already diverged: only the UI ones knew about ``gnome-screenshot``.  A
-GNOME Wayland user could freeze the screen in the region picker and then get a
-black screencast from the CLI, the API or qtgui, while the gui beside them
-worked.  Every caller now comes through this port.
+Every successful path returns a :class:`RawFrame` with packed RGB24 bytes,
+ready for :meth:`Renderer.from_raw_rgb24`; every failure raises
+:class:`OSError` naming what was tried, never a blank frame.
 
-Every successful path returns a :class:`RawFrame` with packed RGB24
-bytes, ready for :meth:`Renderer.from_raw_rgb24`.
+**The region picker's frozen backdrop is still a separate chain.**
+``ui/screen_overlay.py::grab_full_screen`` grabs the FULL screen for both
+pickers and the eyedropper with its own tool list, and returns a null
+QPixmap where this port raises.  Not consolidated here.
 """
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import subprocess
 import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QRect
@@ -42,191 +44,290 @@ from PySide6.QtGui import QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from ...core._frames import unpad_rows
+from ...core.logs import per_frame, recurring_warning
 from ...core.models import RawFrame
 from ...core.ports import ScreenCapture
 
 log = logging.getLogger(__name__)
+# Everything a grab says on EVERY frame (~16/s while casting).  On the plain
+# logger it reached the file per frame -- the noise that rotates away the
+# one-shot lines a report is read for.
+frame_log = per_frame(__name__)
 
 
 _EXTERNAL_TIMEOUT_S = 2
+# How long to wait for an external tool's output file to fill after it exits.
+_OUTPUT_WAIT_POLLS = 20
+_OUTPUT_WAIT_INTERVAL_S = 0.025
 
 
-class QtScreenCapture(ScreenCapture):
-    """Qt-native region grab with ``grim`` / ``scrot`` fallbacks."""
+# ── the tools ──────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """One external screenshot program and how to ask it for a picture.
+
+    ``argv`` is formatted with ``x``, ``y``, ``w``, ``h`` and ``out``.  A
+    ``region`` tool writes exactly the rectangle; a whole-screen tool is
+    cropped afterwards, because it has no scriptable region flag.
+    """
+    name: str
+    argv: tuple[str, ...]
+    region: bool
+
+    def command(self, x: int, y: int, w: int, h: int, out: str) -> list[str]:
+        frame_log.debug("ToolSpec.command: %s (%d,%d) %dx%d",
+                        self.name, x, y, w, h)
+        return [part.format(x=x, y=y, w=w, h=h, out=out) for part in self.argv]
+
+
+#: wlroots' own protocol -- sway, Hyprland, river, wayfire, labwc.
+GRIM = ToolSpec("grim", ("grim", "-g", "{x},{y} {w}x{h}", "{out}"), region=True)
+SCROT = ToolSpec("scrot", ("scrot", "-a", "{x},{y},{w},{h}", "{out}"), region=True)
+MAIM = ToolSpec("maim", ("maim", "-g", "{w}x{h}+{x}+{y}", "{out}"), region=True)
+#: ImageMagick.  Least specialised of the X11 grabbers, and the one a plain
+#: X11 desktop most often has -- this dev box had no grim, scrot or maim.
+#: ``-silent``: without it ``import`` rings the X bell on every call, and
+#: Plasma plays that bell through KWin.  Measured on Plasma 6 with the audio
+#: server watching: one playback per call without the flag, none with it.
+IMPORT = ToolSpec(
+    "import",
+    ("import", "-silent", "-window", "root", "-crop", "{w}x{h}+{x}+{y}",
+     "+repage", "{out}"),
+    region=True,
+)
+#: Plasma's tool, trusted by KWin through its desktop file; a third-party
+#: process asking KWin the same thing is refused.  Flags verified on Plasma
+#: (PR #271 and this box): background, no notification, output file.
+SPECTACLE = ToolSpec(
+    "spectacle", ("spectacle", "-b", "-n", "-o", "{out}"), region=False)
+#: GNOME's tool; ``-a`` is an interactive picker, so whole screen and crop.
+GNOME_SCREENSHOT = ToolSpec(
+    "gnome-screenshot", ("gnome-screenshot", "-f", "{out}"), region=False)
+
+#: What an X11 desktop has when Qt's own grab is blocked.  The region
+#: grabbers first, then the two desktop tools cropped -- ``spectacle`` and
+#: ``gnome-screenshot`` capture X11 perfectly well, and the chain that
+#: preceded this one reached them on EVERY desktop.  Narrowing X11 to the
+#: three region grabbers took capture away from a GNOME-on-X11 or
+#: Plasma-on-X11 box that has its own desktop tool and none of the three.
+#: The Wayland narrowing is different and stays: there a tool works only on
+#: the compositor that trusts it.
+X11_TOOLS: tuple[ToolSpec, ...] = (SCROT, MAIM, IMPORT, SPECTACLE,
+                                   GNOME_SCREENSHOT)
+#: Every tool that can capture a Wayland desktop, each borrowing its own
+#: compositor's trust.  The composer narrows this to the one the session's
+#: desktop actually has.
+WAYLAND_TOOLS: tuple[ToolSpec, ...] = (GRIM, GNOME_SCREENSHOT, SPECTACLE)
+
+
+def _check_region(width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        log.error("screen capture: invalid region size %dx%d", width, height)
+        raise OSError(
+            f"Invalid region size {width}x{height} — both must be > 0")
+
+
+# ── link 1: Qt's own grab ──────────────────────────────────────────────────
+
+class QtNativeCapture(ScreenCapture):
+    """``QScreen.grabWindow`` on the primary screen, then hand over.
+
+    ``then`` is the next link when Qt cannot see a screen.  ``None`` means
+    this link is the whole chain -- Windows and macOS, where the OS's own
+    windowing is all there is -- and a blank grab is the error.
+    """
+
+    def __init__(self, then: ScreenCapture | None = None) -> None:
+        log.info("QtNativeCapture: then=%s",
+                 type(then).__name__ if then is not None else None)
+        self._then = then
+        # Whether the last grab went to ``then`` -- so the handover is said
+        # once when it starts and once when Qt works again, not per frame.
+        self._handed_over = False
+        # Whether the blank-grab error was said: once, not every tick.
+        self._blank_said = False
 
     def grab_region(
         self, x: int, y: int, width: int, height: int,
     ) -> RawFrame:
-        if width <= 0 or height <= 0:
-            log.error("QtScreenCapture: invalid region size %dx%d", width, height)
-            raise OSError(
-                f"Invalid region size {width}x{height} — both must be > 0",
-            )
-
-        log.debug("QtScreenCapture: grab region (%d,%d) %dx%d", x, y, width, height)
+        _check_region(width, height)
+        frame_log.debug("QtNativeCapture: grab region (%d,%d) %dx%d",
+                        x, y, width, height)
         pix = self._qt_grab(x, y, width, height)
-        if pix is None or pix.isNull() or pix.width() <= 1:
-            log.info(
-                "QtScreenCapture: Qt native grab unusable (blank/Wayland) — "
-                "falling back to external tool",
-            )
-            pix = self._external_grab(x, y, width, height)
-        if pix is None or pix.isNull():
-            log.error("QtScreenCapture: all capture paths failed for (%d,%d) %dx%d",
-                      x, y, width, height)
+        if pix is not None and not pix.isNull() and pix.width() > 1:
+            if self._handed_over or self._blank_said:
+                log.info("QtNativeCapture: Qt native grab works again")
+                self._handed_over = self._blank_said = False
+            return _pixmap_to_raw_frame(pix, width, height)
+        if self._then is None:
+            # Said once: it was an ERROR every tick -- 11128 in 13 minutes in
+            # the shared Windows App, where Qt is offscreen (2026-10-20).
+            sink = frame_log.debug if self._blank_said else log.error
+            self._blank_said = True
+            sink("QtNativeCapture: Qt returned a blank pixmap for (%d,%d) "
+                 "%dx%d and this chain has no next link", x, y, width, height)
             raise OSError(
                 "Screen capture failed — Qt returned a blank pixmap and "
-                "no fallback tool produced output.  On Wayland install "
-                "'grim'; on X11 install 'scrot'.",
-            )
-        return _pixmap_to_raw_frame(pix, width, height)
+                "this platform has no other capture path")
+        # Once per change, not per frame: when Qt cannot grab (offscreen,
+        # Wayland) it cannot on any frame, and this INFO came every tick.
+        sink = frame_log if self._handed_over else log
+        sink.info("QtNativeCapture: Qt native grab unusable (blank) — "
+                  "handing over to %s", type(self._then).__name__)
+        self._handed_over = True
+        return self._then.grab_region(x, y, width, height)
 
-    # ── Implementations ──────────────────────────────────────────────
+    def stop(self) -> None:
+        """Qt holds nothing; the next link may."""
+        log.debug("QtNativeCapture.stop: then=%s",
+                  type(self._then).__name__ if self._then else None)
+        if self._then is not None:
+            self._then.stop()
 
     @staticmethod
     def _qt_can_grab() -> bool:
         """Whether Qt can see a real screen right now.
 
-        An OFFSCREEN Qt has no window system to read, and ``grabWindow`` does
-        not fail on it -- it returns a correctly-sized, non-null, essentially
-        black pixmap.  Every "is this blank?" test in this file is a SIZE test
-        (``isNull``, ``width() <= 1``), and that sails straight through them,
-        so the black frame was accepted as a capture.  MEASURED against
-        ImageMagick ground truth on the same rectangle: offscreen scores a
-        mean absolute error of 68.9, the native xcb platform scores 0.0 --
-        pixel-identical.
+        An OFFSCREEN Qt has no window system to read, and ``grabWindow``
+        does not fail on it -- it returns a correctly-sized, non-null,
+        essentially black pixmap.  Every "is this blank?" test in this file
+        is a SIZE test (``isNull``, ``width() <= 1``), and that sails
+        straight through them, so the black frame was accepted as a
+        capture.  MEASURED against ImageMagick ground truth on the same
+        rectangle: offscreen scores a mean absolute error of 68.9, native
+        xcb scores 0.0 -- pixel-identical.
 
-        Asked in ONE place because Qt is reached by TWO routes -- the region
-        grab and the full-screen crop fallback -- and guarding only the first
-        leaves the second serving the same blank pixmap.  That is exactly what
-        happened when this guard was first written.
-
-        Reachable from every non-GUI face: ``_ensure_qt_app`` forces
-        ``QT_QPA_PLATFORM=offscreen`` for headless rendering without asking
-        whether a display exists, and ``ui/qapp`` pops that variable back off
-        for windowed launches -- the same collision seen from the other end.
+        Reachable from every non-GUI face: ``_ensure_qt_app`` builds the
+        headless app on the offscreen platform (``-platform offscreen``)
+        without asking whether a display exists.
         """
-        # ``isinstance`` rather than ``is not None``: ``instance()`` is
-        # inherited from ``QCoreApplication``, which has no ``platformName``,
-        # and a console-only QCoreApplication genuinely cannot grab -- so the
-        # narrowing the type checker wants is the check this needs anyway.
         app = QGuiApplication.instance()
         if not isinstance(app, QGuiApplication):
-            log.debug("_qt_can_grab: no QGuiApplication (got %r)", type(app))
+            frame_log.debug("_qt_can_grab: no QGuiApplication (got %r)", type(app))
             return False
         if app.platformName() == "offscreen":
-            log.debug("_qt_can_grab: platform is offscreen — Qt cannot see a "
-                      "screen, leaving it to the external tools")
+            frame_log.debug("_qt_can_grab: platform is offscreen — Qt cannot "
+                            "see a screen, leaving it to the next link")
             return False
         return True
 
     def _qt_grab(
         self, x: int, y: int, w: int, h: int,
     ) -> QPixmap | None:
-        log.debug("_qt_grab: x=%s y=%s", x, y)
+        frame_log.debug("_qt_grab: x=%s y=%s", x, y)
         if not self._qt_can_grab():
             return None
         screen = QApplication.primaryScreen()
         if screen is None:
             return None
-        # grabWindow with arguments captures a sub-region on X11; on
-        # Wayland it tends to return a blank pixmap, which we detect
-        # by width <= 1 in the caller.
-        return screen.grabWindow(0, x, y, w, h)  # type: ignore[arg-type]
+        return screen.grabWindow(0, x, y, w, h)
 
-    def _external_grab(
-        self, x: int, y: int, w: int, h: int,
-    ) -> QPixmap | None:
-        """Region tools first, then a full grab cropped to the region.
 
-        Two stages because the tools split that way, not because the code
-        wants to: ``grim`` and ``scrot`` take a geometry, while
-        ``gnome-screenshot`` has no scriptable region flag (``-a`` is an
-        interactive picker) and can only be cropped after the fact.
+# ── link 2: external tools ─────────────────────────────────────────────────
 
-        ``gnome-screenshot`` is the branch that makes GNOME and KDE Wayland
-        work at all.  It was present in ``ui/screen_overlay``'s copy of this
-        chain and absent from this one, so the region picker could freeze the
-        screen on those desktops and the screencast that followed got a black
-        pixmap -- the gui recovered through its own third copy, and CLI, API
-        and qtgui did not.  Same session, same desktop, different answer
-        depending on which face the user opened.
-        """
-        fd, tmp_path = tempfile.mkstemp(suffix=".png")
-        os.close(fd)
-        try:
-            pix = self._run_tools((
-                ("grim", ["grim", "-g", f"{x},{y} {w}x{h}", "{out}"]),
-                ("scrot", ["scrot", "-a", f"{x},{y},{w},{h}", "{out}"]),
-                ("maim", ["maim", "-g", f"{w}x{h}+{x}+{y}", "{out}"]),
-                # ImageMagick.  Last of the region tools because it is the
-                # least specialised, and first among those actually present on
-                # a plain X11 desktop -- this box has no grim, no scrot and no
-                # maim, and capture failed outright until ``import`` was here.
-                ("import", ["import", "-window", "root", "-crop",
-                            f"{w}x{h}+{x}+{y}", "+repage", "{out}"]),
-            ), tmp_path)
-            if pix is not None:
-                return pix
+class ToolCapture(ScreenCapture):
+    """External screenshot programs: region tools first, then whole-screen
+    tools cropped to the region.
 
-            # Whole screen, then crop.  ``full`` stays a QPixmap so the crop
-            # is one call whichever producer supplied it.
-            full = self._run_tools((
-                ("gnome-screenshot", ["gnome-screenshot", "-f", "{out}"]),
-            ), tmp_path)
-            if full is None and self._qt_can_grab():
-                log.info("QtScreenCapture: falling back to Qt full-screen grab")
-                screen = QApplication.primaryScreen()
-                if screen is not None:
-                    shot = screen.grabWindow(0)  # type: ignore[arg-type]
-                    if not shot.isNull() and shot.width() > 1:
-                        full = shot
-            if full is not None:
-                log.info("QtScreenCapture: cropping %dx%d full grab to "
-                         "(%d,%d) %dx%d", full.width(), full.height(), x, y, w, h)
-                return full.copy(QRect(x, y, w, h))
-        finally:
-            try:
-                Path(tmp_path).unlink()
-            except OSError:
-                pass
+    Two stages because the tools split that way, not because the code wants
+    to: ``grim`` and ``scrot`` take a geometry, while ``spectacle`` and
+    ``gnome-screenshot`` have no scriptable region flag and can only be
+    cropped after the fact.
+    """
 
-        return None
+    def __init__(self, tools: tuple[ToolSpec, ...]) -> None:
+        log.info("ToolCapture: %s", [tool.name for tool in tools])
+        self._tools = tools
+        # The last full-grab crop announced: said again only when it changes.
+        self._last_crop: tuple[int, ...] | None = None
 
-    def _run_tools(
-        self, attempts: tuple[tuple[str, list[str]], ...], tmp_path: str,
+    @property
+    def tools(self) -> tuple[ToolSpec, ...]:
+        log.debug("ToolCapture.tools")
+        return self._tools
+
+    def grab_region(
+        self, x: int, y: int, width: int, height: int,
+    ) -> RawFrame:
+        _check_region(width, height)
+        frame_log.debug("ToolCapture: grab region (%d,%d) %dx%d",
+                        x, y, width, height)
+        pix: QPixmap | None = None
+        # A directory, and a name inside it that does not exist yet: scrot
+        # refuses to overwrite, so a pre-created mkstemp file made it write
+        # ``<name>_000.png`` beside it instead — one PNG left in /tmp (tmpfs,
+        # RAM) per screencast tick.  The directory takes whatever a tool writes.
+        with tempfile.TemporaryDirectory(prefix="trcc-grab-") as scratch:
+            tmp_path = str(Path(scratch) / "grab.png")
+            pix = self._run(tuple(t for t in self._tools if t.region),
+                            x, y, width, height, tmp_path)
+            if pix is None:
+                shot = self._run(tuple(t for t in self._tools if not t.region),
+                                 x, y, width, height, tmp_path)
+                if shot is not None:
+                    crop = (shot.width(), shot.height(), x, y, width, height)
+                    sink = frame_log if crop == self._last_crop else log
+                    self._last_crop = crop
+                    sink.info("ToolCapture: cropping %dx%d full grab to "
+                              "(%d,%d) %dx%d", *crop)
+                    pix = shot.copy(QRect(x, y, width, height))
+        if pix is None or pix.isNull():
+            names = ", ".join(tool.name for tool in self._tools) or "no tool"
+            log.error("ToolCapture: all capture paths failed for (%d,%d) "
+                      "%dx%d — tried %s", x, y, width, height, names)
+            raise OSError(
+                f"Screen capture failed — none of {names} produced output; "
+                "install one of them, or check that this session lets it "
+                "capture")
+        return _pixmap_to_raw_frame(pix, width, height)
+
+    def _run(
+        self, tools: tuple[ToolSpec, ...],
+        x: int, y: int, w: int, h: int, tmp_path: str,
     ) -> QPixmap | None:
         """First tool whose binary exists and exits 0 with usable output wins.
 
-        One loop for both stages -- a second copy is how the region chain and
-        the full chain drift apart, which is the defect this method exists to
-        remove rather than repeat.
+        One loop for both stages -- a second copy is how the region chain
+        and the full chain drift apart.
         """
-        for tool, template in attempts:
-            if shutil.which(tool) is None:
-                log.debug("QtScreenCapture: %s not on PATH; skipping", tool)
+        for tool in tools:
+            if shutil.which(tool.name) is None:
+                frame_log.debug("ToolCapture: %s not on PATH; skipping",
+                                tool.name)
                 continue
-            cmd = [s.replace("{out}", tmp_path) for s in template]
-            log.debug("QtScreenCapture: trying %s", " ".join(cmd))
+            cmd = tool.command(x, y, w, h, tmp_path)
+            frame_log.debug("ToolCapture: trying %s", " ".join(cmd))
             try:
                 result = subprocess.run(
                     cmd, capture_output=True,
                     timeout=_EXTERNAL_TIMEOUT_S, check=False,
                 )
             except subprocess.TimeoutExpired:
-                log.warning("QtScreenCapture: %s timed out", tool)
+                recurring_warning(log, "ToolCapture: %s timed out", tool.name)
                 continue
             if result.returncode != 0:
-                log.warning("QtScreenCapture: %s exited %d (stderr=%r)",
-                            tool, result.returncode,
-                            result.stderr[:200].decode("utf-8", "replace"))
+                recurring_warning(log, "ToolCapture: %s exited %d (stderr=%r)",
+                                  tool.name, result.returncode,
+                                  result.stderr[:200].decode("utf-8", "replace"))
                 continue
+            # ``spectacle`` returns before its file is flushed (measured on
+            # Plasma, PR #271) -- wait for bytes.  The file is not pre-created
+            # (scrot would refuse it), so "not there yet" is part of waiting.
+            # A tool that never writes falls through to the null-pixmap
+            # warning below.
+            out = Path(tmp_path)
+            for _ in range(_OUTPUT_WAIT_POLLS):
+                if out.is_file() and out.stat().st_size > 0:
+                    break
+                time.sleep(_OUTPUT_WAIT_INTERVAL_S)
             pix = QPixmap(tmp_path)
             if not pix.isNull():
-                log.info("QtScreenCapture: %s captured %dx%d",
-                         tool, pix.width(), pix.height())
+                frame_log.debug("ToolCapture: %s captured %dx%d",
+                                tool.name, pix.width(), pix.height())
                 return pix
-            log.warning("QtScreenCapture: %s output was null QPixmap", tool)
+            recurring_warning(log, "ToolCapture: %s output was null QPixmap",
+                              tool.name)
         return None
 
 
@@ -239,7 +340,7 @@ def _pixmap_to_raw_frame(
     the dimensions — external tools sometimes round geometry to even
     pixels.
     """
-    log.debug("_pixmap_to_raw_frame: pix=%s target_w=%s", pix, target_w)
+    frame_log.debug("_pixmap_to_raw_frame: pix=%s target_w=%s", pix, target_w)
     image = pix.toImage().convertToFormat(QImage.Format.Format_RGB888)
     if image.width() != target_w or image.height() != target_h:
         image = image.scaled(target_w, target_h)

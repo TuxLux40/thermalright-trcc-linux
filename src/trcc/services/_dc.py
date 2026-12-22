@@ -17,22 +17,41 @@ Three classes live here:
 from __future__ import annotations
 
 import logging
+import re
 import struct
 from pathlib import Path
 from typing import Any
 
 from ..core.errors import ThemeError
-from ..core.models import DATE_FORMATS, METRICS, DisplaySource
+from ..core.logs import Blob, per_frame
+from ..core.models import (
+    DATE_FORMATS,
+    METRICS,
+    OVERLAY_DEFAULT_CLOCK_SOURCE,
+    OVERLAY_DEFAULT_COLOR,
+    OVERLAY_DEFAULT_SIZE,
+    THEME_FONT,
+    TIME_FORMATS,
+    DisplaySource,
+    default_metric_format,
+    format_index,
+)
 
 log = logging.getLogger(__name__)
+frame_log = per_frame(__name__)
 
 
 _MAGIC_DC = 0xDC
+
+#: A metric the DC pair table cannot name, carried in the element's text.
+#: Only a sensor id is ever read back -- never a format (see
+#: ``default_metric_format``).
+_TRCC_TAG = "trcc:"
+_TRCC_TAGGED = re.compile(r"trcc:([a-z0-9_.\-]+(?::[a-z0-9_.\-]+)+)")
 _MAGIC_DD = 0xDD
 _FONT_SLOTS = 13
 _ELEMENT_SLOTS = 13
 
-_DEFAULT_FONT_NAME = "Microsoft YaHei"
 _DEFAULT_FONT_UNIT = 3       # GraphicsUnit.Point
 _DEFAULT_FONT_CHARSET = 134  # GB2312
 
@@ -68,8 +87,10 @@ _TRAILER_HEAD: tuple[tuple[str, Any], ...] = (
 )
 _TRAILER_TAIL: tuple[tuple[str, Any], ...] = (
     ("display_source", 0),               # myMode      → DisplaySource
-    ("screencast_border", False),        # myYcbk      buttonXSBK — show border
-    ("screencast_rect", (0, 0, 0, 0)),   # JpX JpY JpW JpH
+    # myYcbk is HIDE the region frame (C# default True, FormCZTV.cs:316); the
+    # key keeps its old name so saved themes still load.
+    ("screencast_border", True),         # myYcbk      buttonXSBK — HIDE border
+    ("screencast_rect", (0, 0, 240, 320)),  # JpX JpY JpW JpH (C# default)
     ("mask_visible", False),             # myMbxs      蒙版显示 — mask
     ("mask_position", (0, 0)),           # XvalMB YvalMB
 )
@@ -130,9 +151,12 @@ def _sensor_to_hw() -> dict[str, tuple[int, int]]:
     log.debug("_sensor_to_hw")
     global _SENSOR_TO_HW
     if _SENSOR_TO_HW is None:
-        _SENSOR_TO_HW = {
-            sensor: pair for pair, (sensor, _fmt) in _HW_TO_SENSOR.items()
-        }
+        # From the CANONICAL pairs only.  An alias reads as its sensor, but is
+        # never what that sensor is WRITTEN as: inverting every pair let the
+        # Fan-LCD sentinel (10000, 1) win for fan:cpu, so each saved CPU-fan
+        # element became the cooler's own fan -- blank in the C# on any panel
+        # that is not a fan LCD.
+        _SENSOR_TO_HW = {METRICS[pair].sensor_id: pair for pair in METRICS}
     return _SENSOR_TO_HW
 
 
@@ -144,7 +168,7 @@ def hardware_metric(main: int, sub: int) -> tuple[str, str] | None:
     the two never drift on metric ids (``cpu:temp``) or format strings.
     Returns ``None`` for an unmapped code.
     """
-    log.debug("hardware_metric: main=%s sub=%s", main, sub)
+    frame_log.debug("hardware_metric: main=%s sub=%s", main, sub)
     return _HW_TO_SENSOR.get((main, sub))
 
 
@@ -226,7 +250,13 @@ class Writer:
         elements; the codec decides nothing.
         """
         log.info("serialize: %d element(s)", len(config.get("elements", [])))
-        elements: list[dict[str, Any]] = list(config.get("elements", []))
+        # A module element (#328) is TRCC's own: the C# has nothing to draw it
+        # with, and writing it as a mode-4 text left an empty one in its place.
+        elements: list[dict[str, Any]] = [
+            e for e in config.get("elements", []) if e.get("type") != "module"]
+        if dropped := len(config.get("elements", [])) - len(elements):
+            log.info("serialize: %d module element(s) left out -- the Windows "
+                     "app has no module pictures", dropped)
         w = _Writer()
         w.write_byte(_MAGIC_DD)
         # ``myXtxx`` — the overlay toggle.  Hardcoded ``True`` until
@@ -312,36 +342,36 @@ class _Reader:
     __slots__ = ("data", "pos")
 
     def __init__(self, data: bytes, start: int) -> None:
-        log.debug("__init__: data=%s start=%s", data, start)
+        log.debug("__init__: data=%s start=%s", Blob(data), start)
         self.data = data
         self.pos = start
 
     def read_int32(self) -> int:
-        log.debug("read_int32")
+        frame_log.debug("read_int32")
         val = struct.unpack_from("<i", self.data, self.pos)[0]
         self.pos += 4
         return val
 
     def read_bool(self) -> bool:
-        log.debug("read_bool")
+        frame_log.debug("read_bool")
         val = self.data[self.pos] != 0
         self.pos += 1
         return val
 
     def read_byte(self) -> int:
-        log.debug("read_byte")
+        frame_log.debug("read_byte")
         val = self.data[self.pos]
         self.pos += 1
         return val
 
     def read_float(self) -> float:
-        log.debug("read_float")
+        frame_log.debug("read_float")
         val = struct.unpack_from("<f", self.data, self.pos)[0]
         self.pos += 4
         return val
 
     def read_string(self) -> str:
-        log.debug("read_string")
+        frame_log.debug("read_string")
         if self.pos >= len(self.data):
             return ""
         length = self.data[self.pos]
@@ -424,7 +454,7 @@ def _read_run(r: _Reader, run: tuple[tuple[str, Any], ...],
             into[key] = [r.read_int32() for _ in default]
         else:
             into[key] = r.read_int32()
-    log.debug("_read_run: %s",
+    frame_log.debug("_read_run: %s",
               {key: into[key] for key, _ in run})
 
 
@@ -433,7 +463,9 @@ def _write_run(w: _Writer, run: tuple[tuple[str, Any], ...],
     """Write one declared run, padding a short tuple with its default.
 
     A field must occupy its full width or every byte after it shifts, so a
-    config carrying a 3-int ``screencast_rect`` still writes four.
+    config carrying a 3-int ``screencast_rect`` still writes four -- the
+    missing ones from the SAME positions of the default.  It took the
+    default's head, which only went unnoticed while every default was zero.
     """
     log.debug("_write_run: %s",
               {key: config.get(key, default) for key, default in run})
@@ -442,7 +474,7 @@ def _write_run(w: _Writer, run: tuple[tuple[str, Any], ...],
         if isinstance(default, bool):
             w.write_bool(bool(value))
         elif isinstance(default, tuple):
-            for item in (*value, *default)[:len(default)]:
+            for item in (*value, *default[len(value):])[:len(default)]:
                 w.write_int32(int(item))
         else:
             w.write_int32(int(value))
@@ -450,60 +482,82 @@ def _write_run(w: _Writer, run: tuple[tuple[str, Any], ...],
 
 
 def _parse_dc(data: bytes, theme_name: str) -> dict[str, Any]:
+    """A 0xDC file, read in its own order: the slot switches, 13 fonts, the
+    trailer head, 13 positions, the trailer tail and the clock block.  From
+    the trailer on every section is optional -- older files end early, and
+    what they lack keeps its default."""
     r = _Reader(data, start=1)
-    r.read_int32()
-    r.read_int32()
+    overlay_enabled, slot_enabled = _dc_switches(r)
+    custom_text, fonts = _dc_fonts(r)
+    trailer = _trailer_defaults()
+    try:
+        _read_run(r, _TRAILER_HEAD, trailer)
+    except (struct.error, IndexError) as e:
+        log.debug("0xDC head truncated (%s) — keeping defaults", e)
+    positions = _dc_positions(r)
+    elements = _dc_slot_elements(positions, slot_enabled, fonts, custom_text)
+    show_unit = _dc_tail(r, trailer)
+    elements += _dc_clock_elements(r)
+    # One flag for all six values, applied where 0xDD applies its per-element
+    # one — so both formats hand the overlay the same vocabulary and
+    # ``_draw_metric`` needs to know nothing about which file it came from.
+    for element in elements:
+        if element.get("type") == "metric":
+            element["show_unit"] = show_unit
+    return {
+        "name": theme_name,
+        "overlay_enabled": overlay_enabled,
+        **trailer,
+        "elements": elements,
+    }
 
-    flag_custom = r.read_bool()
+
+def _dc_switches(r: _Reader) -> tuple[bool, dict[str, bool]]:
+    """The header: the overlay switch, and which slots are on -- the custom
+    text, and each of the six readings with its label."""
+    r.read_int32()
+    r.read_int32()
+    custom = r.read_bool()
     # ``myXtxx`` — the OVERLAY toggle, same field 0xDD carries in its header
     # and discarded here for the same reason.  See ``_parse_dd``.
     overlay_enabled = r.read_bool()
-    flag_cpu_temp = r.read_bool()
-    flag_cpu_freq = r.read_bool()
-    flag_cpu_usage = r.read_bool()
-    flag_gpu_temp = r.read_bool()
-    flag_gpu_clock = r.read_bool()
-    flag_gpu_usage = r.read_bool()
+    slot_enabled = {"custom_text": custom}
+    for reading in ("cpu_temp", "cpu_freq", "cpu_usage",
+                    "gpu_temp", "gpu_clock", "gpu_usage"):
+        slot_enabled[reading] = slot_enabled[f"{reading}_label"] = r.read_bool()
     r.read_int32()
+    frame_log.debug("_dc_switches: overlay=%s slots on=%s", overlay_enabled,
+                    [k for k, on in slot_enabled.items() if on])
+    return overlay_enabled, slot_enabled
 
-    slot_enabled = {
-        "custom_text": flag_custom,
-        "cpu_temp": flag_cpu_temp,
-        "cpu_temp_label": flag_cpu_temp,
-        "cpu_freq": flag_cpu_freq,
-        "cpu_freq_label": flag_cpu_freq,
-        "cpu_usage": flag_cpu_usage,
-        "cpu_usage_label": flag_cpu_usage,
-        "gpu_temp": flag_gpu_temp,
-        "gpu_temp_label": flag_gpu_temp,
-        "gpu_clock": flag_gpu_clock,
-        "gpu_clock_label": flag_gpu_clock,
-        "gpu_usage": flag_gpu_usage,
-        "gpu_usage_label": flag_gpu_usage,
-    }
 
-    fonts: list[dict[str, Any]] = []
+def _dc_fonts(r: _Reader) -> tuple[str, list[dict[str, Any]]]:
+    """The custom text, then one font per slot.  A slot the file cuts short
+    gets the default font -- and the loop goes ON reading after it.  That is
+    not dead weight: each later slot's ``read_string`` still takes a byte,
+    which moves where the trailer below starts reading.  Stopping at the
+    first failure changed what 4262 of 64134 cut or corrupted files parse
+    to (``screencast_display`` among them), measured 2026-11-13.
+
+    The raw RGB bytes are kept whatever the alpha: themes commonly persist
+    alpha=0 with a real colour (#808080 most often), and honouring the alpha
+    repainted user themes white on first read -- as legacy ``dc_parser``
+    knew, which ignored it too."""
     custom_text = ""
+    fonts: list[dict[str, Any]] = []
     for idx in range(_FONT_SLOTS):
         try:
             if idx == 0:
                 custom_text = r.read_string()
-            font_name = r.read_string() or _DEFAULT_FONT_NAME
+            font_name = r.read_string() or THEME_FONT
             size = _clamp_font_size(r.read_float())
             style = r.read_byte()
             r.read_byte()
             r.read_byte()
-            alpha = r.read_byte()
+            r.read_byte()   # alpha: not part of the colour, see above
             red = r.read_byte()
             green = r.read_byte()
             blue = r.read_byte()
-            # Preserve the raw RGB bytes regardless of alpha.  Legacy
-            # `dc_parser` / `OverlayElement.color_hex` ignored alpha
-            # and returned the colour straight from the bytes — themes
-            # commonly persist with alpha=0 + a real RGB triplet
-            # (#808080 is the most common), and forcing #ffffff there
-            # silently repaints user themes white on first read.
-            del alpha  # legacy quirk: not part of the colour key
             fonts.append({
                 "name": font_name,
                 "size": size,
@@ -513,16 +567,16 @@ def _parse_dc(data: bytes, theme_name: str) -> dict[str, Any]:
             })
         except (struct.error, IndexError):
             fonts.append({
-                "name": _DEFAULT_FONT_NAME, "size": 24, "bold": False,
+                "name": THEME_FONT, "size": 24, "bold": False,
                 "italic": False, "color": "#ffffff",
             })
+    frame_log.debug("_dc_fonts: %d fonts, custom text %r", len(fonts),
+                    custom_text)
+    return custom_text, fonts
 
-    trailer = _trailer_defaults()
-    try:
-        _read_run(r, _TRAILER_HEAD, trailer)
-    except (struct.error, IndexError) as e:
-        log.debug("0xDC head truncated (%s) — keeping defaults", e)
 
+def _dc_positions(r: _Reader) -> list[tuple[int, int]]:
+    """Each slot's (x, y), as far as the file goes."""
     positions: list[tuple[int, int]] = []
     for _ in range(_ELEMENT_SLOTS):
         try:
@@ -531,7 +585,16 @@ def _parse_dc(data: bytes, theme_name: str) -> dict[str, Any]:
         except (struct.error, IndexError):
             break
         positions.append((x, y))
+    frame_log.debug("_dc_positions: %d of %d", len(positions), _ELEMENT_SLOTS)
+    return positions
 
+
+def _dc_slot_elements(
+    positions: list[tuple[int, int]], slot_enabled: dict[str, bool],
+    fonts: list[dict[str, Any]], custom_text: str,
+) -> list[dict[str, Any]]:
+    """An element for every slot that is on and has a position: the custom
+    text (when there is any), a fixed label, or a reading."""
     elements: list[dict[str, Any]] = []
     for idx, (slot_name, metric_key, label, fmt) in enumerate(_SLOT_MAP):
         if idx >= len(positions):
@@ -539,9 +602,7 @@ def _parse_dc(data: bytes, theme_name: str) -> dict[str, Any]:
         if not slot_enabled.get(slot_name, True):
             continue
         x, y = positions[idx]
-        font = fonts[idx] if idx < len(fonts) else {
-            "size": 24, "bold": False, "italic": False, "color": "#ffffff",
-        }
+        font = fonts[idx]
         if slot_name == "custom_text":
             if not custom_text:
                 continue
@@ -557,44 +618,42 @@ def _parse_dc(data: bytes, theme_name: str) -> dict[str, Any]:
                 "type": "metric", "x": x, "y": y,
                 "metric": metric_key, "format": fmt, **font,
             })
+    frame_log.debug("_dc_slot_elements: %d element(s)", len(elements))
+    return elements
 
-    # Optional 0xDC trailer — carries overlay rect + mask flags + the
-    # clock/date/weekday block.  Same fields legacy DcParser reads
-    # after the 13 positions; ported verbatim to avoid silently losing
-    # the time/date/weekday elements 0xDC themes carry.
+
+def _dc_tail(r: _Reader, trailer: dict[str, Any]) -> bool:
+    """The optional trailer tail into *trailer*: overlay rect, mask flags and
+    the rest legacy ``DcParser`` reads after the 13 positions.  Returns the
+    theme's SHOW-UNIT switch; True when the file has none.
+
+    ``num8`` is that switch.  The C# copies this one bool into every value
+    element's ``myModeSub`` (``arrayList5..10[1] = num8``), the same field
+    0xDD carries per element.  It used to be read and dropped, so a mask
+    whose ART already draws "°C" got a second one from us.  Measured: 10 of
+    500 shipped 0xDC files ask for it hidden (2.0%); 177 of 1274 0xDD files
+    (13.9%), and those always worked."""
     show_unit = True
     try:
         r.read_string()         # custom-text string (unused here)
-        # ``num8`` — the theme's SHOW-UNIT switch.  The C# copies this one
-        # bool into every value element's ``myModeSub`` (``arrayList5..10[1]
-        # = num8``), which is the same field 0xDD carries per element and
-        # which ``_build_dd_element`` already translates to ``show_unit``.
-        # 0xDC had no equivalent: its metric formats bake the glyph in and
-        # the flag was read and dropped, so a mask whose ART already draws
-        # "°C" got a second one from us.  MEASURED: 10 of 500 shipped 0xDC
-        # files ask for it hidden (2.0%); on the 0xDD side 177 of 1274
-        # (13.9%) do, and those have always worked.
         show_unit = r.read_bool()
         _read_run(r, _TRAILER_TAIL, trailer)
     except (struct.error, IndexError) as e:
         log.debug("0xDC tail absent/truncated (%s) — keeping defaults", e)
+    return show_unit
 
-    # Clock/date/weekday block.  Flag10 is the master enable; flag11
-    # = date, flag12 = time, flag13 = weekday.  Each carries its own
-    # font block + (x, y) coordinates.  Bare-minimum parse — emit
-    # next/-shape clock elements so OverlayService renders them on
-    # 0xDC themes the same as legacy did.
+
+def _dc_clock_elements(r: _Reader) -> list[dict[str, Any]]:
+    """The optional clock block: a master switch, then date, time and
+    weekday, each with its own font and (x, y).  The date and time keep the
+    format the theme was DESIGNED with, per element, as the C#'s myModeSub.
+    Older 0xDC files have no block, and get no clock."""
     try:
         flag_clock_master = r.read_bool()
         flag_date = r.read_bool()
         flag_time = r.read_bool()
-        # The DC stores the date/time format the theme was DESIGNED for —
-        # honour it (legacy kept it as the element's mode_sub) instead of
-        # forcing the global yyyy/MM/dd default.  Date maps cleanly to a
-        # strftime pattern; time keeps the global path (its 12h handling is
-        # not a bare strftime — see resolve_clock).
         date_format_idx = r.read_int32()
-        time_format_idx = r.read_int32()  # noqa: F841 — time stays global
+        time_format_idx = r.read_int32()
         date_x = r.read_int32()
         date_y = r.read_int32()
         time_x = r.read_int32()
@@ -605,41 +664,30 @@ def _parse_dc(data: bytes, theme_name: str) -> dict[str, Any]:
         weekday_x = r.read_int32()
         weekday_y = r.read_int32()
         weekday_font = _read_dd_font(r)
-        if flag_clock_master:
-            if flag_date:
-                elements.append({
-                    "type": "clock", "source": "date",
-                    "format": DATE_FORMATS.get(date_format_idx,
-                                               DATE_FORMATS[0]),
-                    "x": date_x, "y": date_y, **date_font,
-                })
-            if flag_time:
-                elements.append({
-                    "type": "clock", "source": "time",
-                    "x": time_x, "y": time_y, **time_font,
-                })
-            if flag_weekday:
-                elements.append({
-                    "type": "clock", "source": "weekday",
-                    "x": weekday_x, "y": weekday_y, **weekday_font,
-                })
-    except (struct.error, IndexError):
-        # Trailer is optional — older 0xDC themes don't have it.
-        pass
-
-    # One flag for all six values, applied where 0xDD applies its per-element
-    # one — so both formats hand the overlay the same vocabulary and
-    # ``_draw_metric`` needs to know nothing about which file it came from.
-    for element in elements:
-        if element.get("type") == "metric":
-            element["show_unit"] = show_unit
-
-    return {
-        "name": theme_name,
-        "overlay_enabled": overlay_enabled,
-        **trailer,
-        "elements": elements,
-    }
+    except (struct.error, IndexError) as e:
+        frame_log.debug("0xDC clock block absent/truncated (%s) — no clock", e)
+        return []
+    elements: list[dict[str, Any]] = []
+    if flag_clock_master and flag_date:
+        elements.append({
+            "type": "clock", "source": "date",
+            "format": DATE_FORMATS.get(date_format_idx, DATE_FORMATS[0]),
+            "x": date_x, "y": date_y, **date_font,
+        })
+    if flag_clock_master and flag_time:
+        elements.append({
+            "type": "clock", "source": "time",
+            "format": TIME_FORMATS.get(time_format_idx, TIME_FORMATS[0]),
+            "x": time_x, "y": time_y, **time_font,
+        })
+    if flag_clock_master and flag_weekday:
+        elements.append({
+            "type": "clock", "source": "weekday",
+            "x": weekday_x, "y": weekday_y, **weekday_font,
+        })
+    frame_log.debug("_dc_clock_elements: master=%s -> %d clock(s)",
+                    flag_clock_master, len(elements))
+    return elements
 
 
 def _parse_dd(data: bytes, theme_name: str) -> dict[str, Any]:
@@ -684,8 +732,8 @@ def _parse_dd(data: bytes, theme_name: str) -> dict[str, Any]:
 
 
 def _read_dd_font(r: _Reader) -> dict[str, Any]:
-    log.debug("_read_dd_font: r=%s", r)
-    name = r.read_string() or _DEFAULT_FONT_NAME
+    frame_log.debug("_read_dd_font: r=%s", r)
+    name = r.read_string() or THEME_FONT
     size = _clamp_font_size(r.read_float())
     style = r.read_byte()
     r.read_byte()
@@ -719,6 +767,9 @@ def _build_dd_element(
     match mode:
         case 0:
             entry = _HW_TO_SENSOR.get((main_count, sub_count))
+            if entry is None and (tag := _TRCC_TAGGED.fullmatch(custom_text)):
+                entry = (tag[1], default_metric_format(tag[1]))
+                log.info("0xDD HARDWARE element: trcc tag -> %s", tag[1])
             if entry is None:
                 log.debug(
                     "0xDD HARDWARE element (%d, %d) has no sensor mapping; skipping",
@@ -737,12 +788,19 @@ def _build_dd_element(
                 return None
             return {**base, "type": "text", "text": custom_text}
         case 1:
-            return {**base, "type": "clock", "source": "time"}
+            return {**base, "type": "clock", "source": "time",
+                    "format": TIME_FORMATS.get(mode_sub, TIME_FORMATS[0])}
         case 2:
             return {**base, "type": "clock", "source": "weekday"}
         case 3:
             return {**base, "type": "clock", "source": "date",
                     "format": DATE_FORMATS.get(mode_sub, DATE_FORMATS[0])}
+        case 5:
+            # The C#'s icon/shortcut element (UCShortcut).  Not ported: 0 of
+            # 9809 0xDD files on disk carry one -- named so a report says so.
+            log.debug("0xDD: icon element (C# mode 5, UCShortcut) at (%d, %d) "
+                      "is not supported; skipping", x, y)
+            return None
         case _:
             log.debug("0xDD: unknown element mode %d; skipping", mode)
             return None
@@ -752,7 +810,7 @@ def _clamp_font_size(raw: float, default: float = 24.0) -> float:
     # Theme fonts span ~8 px labels up to the panel's hero number (the 001-series
     # temperature is authored at 128).  Only reject values a misaligned/garbage
     # read produces (NaN, negative, or absurdly large); everything else is real.
-    log.debug("_clamp_font_size: raw=%s default=%s", raw, default)
+    frame_log.debug("_clamp_font_size: raw=%s default=%s", raw, default)
     if 8.0 <= raw <= 512.0:
         return raw
     return default
@@ -778,8 +836,13 @@ def _write_dd_element(w: _Writer, element: dict[str, Any]) -> None:
 
 def _write_dd_font(w: _Writer, element: dict[str, Any]) -> None:
     log.debug("_write_dd_font: w=%s element=%s", w, element)
-    w.write_string(str(element.get("font_name", _DEFAULT_FONT_NAME)))
-    w.write_float(float(element.get("size", 24.0)))
+    # ``name`` -- the key both readers emit and ``OverlayElement.to_dict``
+    # writes.  This read ``font_name``, which no element dict carries, so
+    # every DC TRCC wrote dropped the element's font for THEME_FONT.
+    w.write_string(str(element.get("name") or THEME_FONT))
+    # The element default, so a file saves what the renderer draws: this
+    # wrote 24 for an element with no size, which the renderer draws at 16.
+    w.write_float(float(element.get("size", OVERLAY_DEFAULT_SIZE)))
     style = 0
     if element.get("bold"):
         style |= 0x01
@@ -788,7 +851,7 @@ def _write_dd_font(w: _Writer, element: dict[str, Any]) -> None:
     w.write_byte(style)
     w.write_byte(_DEFAULT_FONT_UNIT)
     w.write_byte(_DEFAULT_FONT_CHARSET)
-    a, r, g, b = _hex_to_argb(str(element.get("color", "#ffffff")))
+    a, r, g, b = _hex_to_argb(str(element.get("color", OVERLAY_DEFAULT_COLOR)))
     w.write_byte(a)
     w.write_byte(r)
     w.write_byte(g)
@@ -818,16 +881,30 @@ def _element_to_legacy(
         return (_MODE_CUSTOM, 0, 0, 0, str(element.get("text", "")))
     if kind == "metric":
         sensor = str(element.get("metric", ""))
-        main_c, sub_c = _sensor_to_hw().get(sensor, (0, 0))
-        return (_MODE_HARDWARE, 0, main_c, sub_c, "")
+        show_unit = int(bool(element.get("show_unit", True)))
+        # mode_sub is the unit-switch the reader turns into show_unit; writing
+        # 0 dropped it, so every exported metric came back without its unit.
+        if (pair := _sensor_to_hw().get(sensor)) is not None:
+            return (_MODE_HARDWARE, show_unit, *pair, "")
+        # No DC pair names it (a board probe, a voltage, one DIMM).  It was
+        # written as (0, 0) and dropped on read, so a user mask lost the
+        # element at the next ApplyMask.  The id rides in the element's text:
+        # the C# draws label2 for a mode-0 element, never myText
+        # (UCScreenImage.cs:1130, FormLCD.cs:572), and (0, 0) leaves label2
+        # empty, so Windows shows nothing there and writes the text back.
+        log.warning("_element_to_legacy: no DC pair for %r -- kept as a trcc "
+                    "tag; the Windows app draws nothing for it", sensor)
+        return (_MODE_HARDWARE, show_unit, 0, 0, f"{_TRCC_TAG}{sensor}")
     if kind == "clock":
-        source = element.get("source", "time")
-        mode = {
-            "time": _MODE_TIME,
-            "weekday": _MODE_WEEKDAY,
-            "date": _MODE_DATE,
-        }.get(source, _MODE_TIME)
-        return (mode, 0, 0, 0, "")
+        mode, table = {
+            "time": (_MODE_TIME, TIME_FORMATS),
+            "weekday": (_MODE_WEEKDAY, {}),
+            "date": (_MODE_DATE, DATE_FORMATS),
+        }.get(element.get("source", OVERLAY_DEFAULT_CLOCK_SOURCE),
+              (_MODE_TIME, TIME_FORMATS))
+        # The element's own format, as the C# writes myModeSub per element.
+        return (mode, format_index(table, str(element.get("format", ""))),
+                0, 0, "")
     return (_MODE_CUSTOM, 0, 0, 0, "")
 
 

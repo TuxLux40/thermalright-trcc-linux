@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from typing import TYPE_CHECKING
 
 from ..core.events import (
     Event,
@@ -31,9 +32,20 @@ from ..core.events import (
     SensorsUpdated,
     TempUnitChanged,
 )
+from ..core.logs import per_frame
 from ..core.models import MIN_REFRESH_INTERVAL_S
 
+if TYPE_CHECKING:
+    from ..app import App
+    from ..core.models import HardwareMetrics
+
 log = logging.getLogger(__name__)
+frame_log = per_frame(__name__)
+
+#: How many refresh intervals to wait for a sweep before publishing anyway.
+#: Only reached when the poll thread never started or has died, so it trades a
+#: slower degraded cadence for never tying with a healthy sweep.
+_SWEEP_GRACE = 2.0
 
 
 class MetricsLoop:
@@ -44,9 +56,19 @@ class MetricsLoop:
     the loop fans out to every widget that bridges from the event.
     """
 
-    def __init__(self, app: App) -> None:  # type: ignore[name-defined]  # noqa: F821
+    def __init__(self, app: App) -> None:
         log.debug("__init__: app=%s", app)
         self._app = app
+        # Latest RAW sensor sample, cached from this loop's broadcast
+        # (once per refresh_interval_s).  Per-tick consumers — RenderLed driven
+        # by the 150 ms LedAnimationLoop — read THIS instead of re-polling the
+        # sensors ~7×/s.  A per-tick re-poll resampled instantaneous readings,
+        # so the displayed metric flickered between ticks (the "sporadic
+        # metrics" bug).  Kept raw (un-personalized) so consumers apply their
+        # own temp-unit conversion exactly as a fresh read did.  ``None`` until
+        # the first broadcast — consumers fall back to a one-off read.
+        self._raw_readings: dict[str, float] | None = None
+        self._raw_snapshot: HardwareMetrics | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         # ``_wake`` is set BOTH for stop AND for "interval changed"
@@ -101,7 +123,13 @@ class MetricsLoop:
         # lifecycle here.
         interval = float(self._app.settings.app.refresh_interval_s)
         try:
-            self._app.platform.sensors().start_polling(interval)
+            # ``self._wake.set`` is the listener: the poll thread calls it
+            # after every completed sweep, so this loop's existing wait wakes
+            # on FRESH DATA rather than on a private clock.  ``_wake`` was
+            # already set by pref changes and by ``stop()``; a sweep is simply
+            # a third setter, which is why this needs no new mechanism.
+            self._app.platform.sensors().start_polling(
+                interval, on_sweep=self._wake.set)
         except Exception as e:
             log.warning(
                 "MetricsLoop: sensors.start_polling(%.2fs) raised %s — "
@@ -157,21 +185,81 @@ class MetricsLoop:
     def _loop(self) -> None:
         events: EventBus = self._app.events
         while not self._stop.is_set():
-            try:
-                self._publish_once(events)
-            except Exception:
-                log.exception("MetricsLoop: poll iteration failed")
             interval = max(
                 MIN_REFRESH_INTERVAL_S,
                 float(self._app.settings.app.refresh_interval_s),
             )
-            # Wait on ``_wake`` (set by stop() OR by an interval
-            # change).  Clear AFTER the wait so a wake-up during the
-            # NEXT iteration's wait is still observed.  ``_stop`` is
-            # the authoritative shutdown flag — check it at the top
-            # of the while loop.
-            self._wake.wait(interval)
+            # Push the cadence down to the sweep at the one place we already
+            # read it.  The enumerator polls on its OWN thread, and its
+            # interval used to be set once at ``start_polling`` and never
+            # again — so a ``SetRefreshInterval`` moved this broadcast and
+            # left the sweep feeding it running at the boot-time rate for the
+            # life of the process.  A push here (rather than a second
+            # subscription to ``RefreshIntervalChanged``) keeps ONE reader of
+            # the setting and needs no branch: ``set_interval`` returns
+            # immediately when the value has not moved.
+            self._app.platform.sensors().set_interval(interval)
+            # WAIT FIRST, then publish — the order is the fix, not a detail.
+            # Publishing at the top of the loop raced the poll thread's first
+            # sweep, and losing that race broadcast the EMPTY bootstrap cache:
+            # measured 1 start in 3, subscribers showed 0 °C and held it for a
+            # full interval.  Waiting first means no broadcast can precede the
+            # sweep that fills it.
+            #
+            # ``_wake`` is set by a completed sweep, by a pref change, and by
+            # ``stop()``.  The wait here is therefore a FALLBACK, not the
+            # clock: it keeps broadcasts flowing if the poll thread never
+            # started (``start_polling`` raised, which warns) or has died.
+            #
+            # That degraded path publishes at HALF the configured rate, not at
+            # the old rate — worth stating plainly rather than calling it
+            # unchanged.  The DATA is still fresh there, because with no poll
+            # thread alive ``read_all`` falls through ``_refresh_if_stale``
+            # and sweeps inline on this thread; it is only the cadence that
+            # halves.  Clear AFTER the wait, so a sweep landing during the
+            # publish below is still observed on the next pass.
+            #
+            # It waits a MULTIPLE of the interval, and that is load-bearing.
+            # A bare ``interval`` ties with the sweep's own period, and
+            # measured it lost the tie: the timeout fired just BEFORE each
+            # sweep, so every cycle published twice — once on the timeout at a
+            # full interval of staleness, once on the sweep at ~0 — which is
+            # the defect this change exists to remove, at double the rate.
+            # The fallback must only fire when a sweep genuinely did not come.
+            self._wake.wait(interval * _SWEEP_GRACE)
             self._wake.clear()
+            # Re-checked because ``stop()`` wakes us too, and a stopping loop
+            # must not emit one last broadcast on its way out.
+            if self._stop.is_set():
+                break
+            try:
+                self._publish_once(events)
+            except Exception:
+                log.exception("MetricsLoop: poll iteration failed")
+
+    @property
+    def raw_readings(self) -> dict[str, float] | None:
+        """The last raw sample (°C, %, MHz ...) by sensor id -- None before
+        the first broadcast, when a consumer reads the sensors itself."""
+        frame_log.debug("MetricsLoop.raw_readings: %s", self._raw_readings is not None)
+        return self._raw_readings
+
+    @property
+    def raw_snapshot(self) -> HardwareMetrics | None:
+        """The last raw typed snapshot, taken with :attr:`raw_readings`."""
+        frame_log.debug("MetricsLoop.raw_snapshot: %s", self._raw_snapshot is not None)
+        return self._raw_snapshot
+
+    def remember(self, readings: dict[str, float] | None,
+                 snapshot: HardwareMetrics | None) -> None:
+        """Keep this sample as the latest -- what every per-tick consumer
+        renders from until the next broadcast.  Both halves, always: they are
+        one sample."""
+        frame_log.debug("MetricsLoop.remember: %s reading(s), snapshot=%s",
+                        None if readings is None else len(readings),
+                        snapshot is not None)
+        self._raw_readings = readings
+        self._raw_snapshot = snapshot
 
     def _publish_once(self, events: EventBus) -> None:
         """Trigger one sensor read + broadcast.
@@ -227,8 +315,7 @@ class MetricsLoop:
         # instead of re-polling the sensors every tick — the re-poll made the
         # LED metric flicker on instantaneous values.  Raw, not personalized:
         # those consumers do their own temp-unit conversion.
-        self._app.last_raw_readings = raw
-        self._app.last_raw_snapshot = raw_snapshot
+        self.remember(raw, raw_snapshot)
         events.publish(SensorsUpdated(
             reading_count=len(readings),
             readings=readings,
@@ -247,7 +334,7 @@ class MetricsLoop:
             )
             self._first_publish_logged = True
         else:
-            log.debug(
+            frame_log.debug(
                 "MetricsLoop: SensorsUpdated(%d) published (raw=%d, "
                 "temp_unit=%s, hdd_enabled=%s)",
                 len(readings), len(raw), s.temp_unit, s.hdd_enabled,

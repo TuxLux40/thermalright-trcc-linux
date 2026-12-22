@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from ...core.commands import (
     EnableLedTestMode,
+    InitializeLed,
     LedSnapshot,
     ListLedModes,
     ListLedStyles,
-    RenderLed,
     SelectZone,
     SetClockFormat,
     SetLedBrightness,
@@ -28,9 +28,8 @@ from ...core.commands import (
     SetMemoryRatio,
     SetWeekStart,
     ToggleLed,
-    ToggleSegment,
 )
-from ...core.led_models import LEDMode
+from ...core.led_models import parse_led_mode
 from ...core.results import (
     ClockFormatResult,
     LedColorsResult,
@@ -41,7 +40,6 @@ from ...core.results import (
     WeekStartResult,
 )
 from ._shared import (
-    ensure_connected,
     http_error_if_failed,
 )
 from .schemas import (
@@ -55,7 +53,6 @@ from .schemas import (
     LedSourceRequest,
     LedTestModeRequest,
     LedToggleRequest,
-    LedToggleSegmentRequest,
     LedZoneBrightnessRequest,
     LedZoneColorRequest,
     LedZoneModeRequest,
@@ -70,7 +67,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/devices/{key}/led", tags=["led"])
 
 
-@router.post("/colors", dependencies=[Depends(ensure_connected)])
+@router.post("/colors")
 def set_colors(key: str, body: LedColorsRequest,
                request: Request) -> LedColorsResult:
     log.info(
@@ -89,7 +86,7 @@ def set_colors(key: str, body: LedColorsRequest,
     return result
 
 
-@router.post("/render", dependencies=[Depends(ensure_connected)])
+@router.post("/render")
 def render(key: str, body: LedRenderRequest,
            request: Request) -> LedColorsResult:
     """One tick — engine reads Settings, advances counters, sends a frame."""
@@ -98,7 +95,7 @@ def render(key: str, body: LedRenderRequest,
         key, body.phase,
     )
     result = request.app.state.trcc.dispatch(
-        RenderLed(key=key, color=body.color, phase=body.phase),
+        InitializeLed(key=key, color=body.color, phase=body.phase),
     )
     http_error_if_failed(result)
     return result
@@ -111,9 +108,9 @@ def set_mode(key: str, body: LedModeRequest,
         "api POST /devices/{key}/led/mode: key=%s mode=%s", key, body.mode,
     )
     try:
-        mode = LEDMode[body.mode.upper()]
-    except KeyError as e:
-        raise HTTPException(400, f"Unknown LED mode: {body.mode!r}") from e
+        mode = parse_led_mode(body.mode)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     result = request.app.state.trcc.dispatch(SetLedMode(key=key, mode=mode))
     http_error_if_failed(result)
     return result
@@ -227,9 +224,9 @@ def zone_mode(key: str, body: LedZoneModeRequest,
         key, body.zone, body.mode,
     )
     try:
-        mode = LEDMode[body.mode.upper()]
-    except KeyError as e:
-        raise HTTPException(400, f"Unknown LED mode: {body.mode!r}") from e
+        mode = parse_led_mode(body.mode)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     result = request.app.state.trcc.dispatch(
         SetLedZoneMode(key=key, zone=body.zone, mode=mode),
     )
@@ -295,28 +292,14 @@ def zone_sync_zones(key: str, body: ZoneSyncZonesRequest,
 @router.post("/select-zone")
 def select_zone(key: str, body: LedSelectZoneRequest,
                 request: Request) -> LedColorsResult:
-    """Pick the currently-active zone."""
+    """Select exactly this zone: the page a page-style cooler shows, or the
+    one zone a PA120/LF10 edit reaches."""
     log.info(
         "api POST /devices/{key}/led/select-zone: key=%s zone=%s",
         key, body.zone,
     )
     result = request.app.state.trcc.dispatch(
         SelectZone(key=key, zone=body.zone),
-    )
-    http_error_if_failed(result)
-    return result
-
-
-@router.post("/toggle-segment")
-def toggle_segment(key: str, body: LedToggleSegmentRequest,
-                   request: Request) -> LedColorsResult:
-    """Flip one segment on/off."""
-    log.info(
-        "api POST /devices/{key}/led/toggle-segment: key=%s index=%s on=%s",
-        key, body.index, body.on,
-    )
-    result = request.app.state.trcc.dispatch(
-        ToggleSegment(key=key, index=body.index, on=body.on),
     )
     http_error_if_failed(result)
     return result

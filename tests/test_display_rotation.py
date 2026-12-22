@@ -20,12 +20,12 @@ from typing import Any
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.theme.filesystem import FileContentStore
 from trcc.core.models import (
     FitMode,
     Kind,
     ProductInfo,
-    RawFrame,
     Theme,
     Wire,
 )
@@ -39,7 +39,7 @@ from trcc.services.settings import Settings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dev" / "decompiler"))
 
-from encode_reference import (  # pyright: ignore[reportMissingImports]
+from encode_reference import (
     csharp_encode_angles,
 )
 
@@ -97,10 +97,6 @@ class RecordingRenderer(Renderer):
             return _Surface(surface.h, surface.w)
         return _Surface(surface.w, surface.h)
 
-    def flip_horizontal(self, surface: Any) -> Any:
-        self._record("flip_horizontal", surface)
-        return surface
-
     # ── Adjustments ───────────────────────────────────────────────────
     def apply_brightness(self, surface: Any, percent: int) -> Any:
         self._record("apply_brightness", surface, percent)
@@ -126,12 +122,7 @@ class RecordingRenderer(Renderer):
     def from_raw_rgb24(self, frame: Any) -> Any:
         return _Surface(frame.width, frame.height)
 
-    def to_raw_rgb24(self, surface):
-        # The inverse the port now requires.  Test doubles carry no pixels,
-        # so this reports the surface's DIMENSIONS with blank bytes — enough
-        # for a caller that only needs a correctly-sized RawFrame.
-        w, h = self.surface_size(surface)
-        return RawFrame(data=bytes(w * h * 3), width=w, height=h)
+    from_raw_rgba = from_raw_rgb24
 
     def decode_image(self, data: bytes) -> Any:
         return _Surface(100, 100)
@@ -169,7 +160,7 @@ def display(renderer: RecordingRenderer, tmp_home: Path) -> DisplayService:
         themes=FileContentStore(),
         overlay=_StubOverlay(renderer),
         settings=settings,
-        media=MediaService(), backgrounds=BackgroundSlot(),
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(),
         paths=paths,
     )
 
@@ -741,7 +732,7 @@ def _display_real(renderer: RecordingRenderer, tmp_home: Path) -> DisplayService
         renderer=renderer, themes=FileContentStore(),
         overlay=OverlayService(renderer),          # REAL overlay → records draw_text
         settings=Settings(FakePaths(tmp_home)),
-        media=MediaService(), backgrounds=BackgroundSlot(),
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(),
         paths=FakePaths(tmp_home),
     )
 
@@ -861,7 +852,7 @@ def test_composing_without_a_mask_does_not_look_one_up_twice(
     themes = _CountingThemes()
     display = DisplayService(
         renderer=renderer, themes=themes, overlay=_StubOverlay(renderer),
-        settings=settings, media=MediaService(), backgrounds=BackgroundSlot(), paths=paths,
+        settings=settings, media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(), paths=paths,
     )
 
     theme_dir = tmp_home / "PlainTheme"

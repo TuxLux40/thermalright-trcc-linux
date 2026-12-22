@@ -19,35 +19,35 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QVBoxLayout,
 )
 
-from ....core.commands import DeviceState, ListCloudThemes, LoadCloudTheme
-from ..assets import thumbnail_icon
-from ..base import BasePanel
+from ....core.commands import ListCloudThemes, LoadCloudTheme
+from ...qt_assets import thumbnail_icon
 from ..device_picker import DevicePickerWidget
+from ._browser_base import AssetBrowserPanel
 
 log = logging.getLogger(__name__)
 
 _ALL_CATEGORIES = "all"
 
 
-class CloudThemeBrowser(BasePanel):
+class CloudThemeBrowser(AssetBrowserPanel):
     """Browse + apply themes from Thermalright's cloud catalog."""
 
     def _setup_ui(self) -> None:
         log.debug("_setup_ui")
         self._picker = DevicePickerWidget(
-            self.app, self._bus, kind_filter="lcd", parent=self,
+            self.app, self._bus, kind_filter="lcd",
+            parent=self, selection=self._selection,
         )
 
         self._category = QComboBox(self)
@@ -55,27 +55,18 @@ class CloudThemeBrowser(BasePanel):
         self._category.currentIndexChanged.connect(self._on_category_changed)
 
         key_form = QFormLayout()
-        key_form.addRow("Device key:", self._picker)
+        key_form.addRow(self._picker.LABEL, self._picker)
         key_form.addRow("Category:", self._category)
 
-        self._list = QListWidget(self)
-        self._list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
-        self._list.itemDoubleClicked.connect(lambda _item: self._on_apply())
-        # Thumbnail grid (parity with the gui skin): each catalog entry shows
-        # its extracted preview PNG (data/web/{w}{h}/<id>.png).
-        self._list.setViewMode(QListWidget.ViewMode.IconMode)
-        self._list.setIconSize(QSize(96, 96))
-        self._list.setGridSize(QSize(124, 140))
-        self._list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self._list.setMovement(QListWidget.Movement.Static)
-        self._list.setSpacing(6)
-        self._list.setWordWrap(True)
+        # Each catalog entry shows its extracted preview PNG
+        # (data/web/{w}{h}/<id>.png) in the grid every asset browser shares.
+        self._list = self._build_asset_list()
         # Re-fill on device change so previews resolve to the picked device's
         # resolution (the local/mask browsers do the same).
         self._picker.key_changed.connect(self._on_key_changed)
 
         self._refresh_btn = QPushButton("Refresh", self)
-        self._refresh_btn.clicked.connect(self._on_refresh)
+        self._refresh_btn.clicked.connect(self.refresh)
 
         self._apply_btn = QPushButton("Download + apply", self)
         self._apply_btn.clicked.connect(self._on_apply)
@@ -123,8 +114,10 @@ class CloudThemeBrowser(BasePanel):
         # Fill the initial list too.
         self._fill_list_from_result(result)
 
-    def _on_refresh(self) -> None:
-        log.info("_on_refresh")
+    def refresh(self) -> None:
+        """Re-list the catalog -- the Refresh button, and the base's re-list
+        when the first-run archives (the preview PNGs) land."""
+        log.info("refresh")
         self._on_category_changed()
 
     def _on_category_changed(self) -> None:
@@ -142,19 +135,9 @@ class CloudThemeBrowser(BasePanel):
         """The picked device's canvas resolution, or None if unresolvable."""
         log.debug("_resolution")
         key = self._picker.current_key()
-        if not key:
-            return None
-        # ``DeviceState`` reports both, already flattened and daemon-safe.
-        # ``resolution`` is None until the device has answered a handshake,
-        # which is a DIFFERENT state from a 0x0 panel — so it is tested for
-        # None, not for truth.
-        state = self.dispatch(DeviceState(key=key))
-        if state.connected:
-            if state.resolution is not None:
-                return state.resolution
-            if state.native_resolution != (0, 0):
-                return state.native_resolution
-        return None
+        # The one ladder (DeviceCanvas), as every sibling browser asks it.
+        # This walked a copy of it off DeviceState.
+        return self._target_resolution(key) if key else None
 
     def _fill_list_from_result(self, result) -> None:
         log.debug("_fill_list_from_result: result=%s", result)
@@ -179,12 +162,8 @@ class CloudThemeBrowser(BasePanel):
         if item is None:
             self._status.setText("Pick a theme from the list first.")
             return
-        key = self._picker.current_key()
-        if not key:
-            self._status.setText(
-                "Pick a device first.  Open the Devices panel to scan "
-                "if no devices are listed.",
-            )
+        key = self._device_key()
+        if key is None:
             return
         theme_id = str(item.data(Qt.ItemDataRole.UserRole))
         self._status.setText(

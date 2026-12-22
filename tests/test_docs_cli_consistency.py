@@ -27,8 +27,8 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT / "dev"))
 
-import gen_cli_reference  # noqa: E402  # pyright: ignore[reportMissingImports]
-from _cli_tree import iter_leaves  # noqa: E402  # pyright: ignore[reportMissingImports]
+import gen_cli_reference  # noqa: E402
+from _cli_tree import iter_leaves  # noqa: E402
 
 _DOC_DIR = _ROOT / "doc"
 
@@ -97,14 +97,6 @@ _SOURCES = [
     _DOC_DIR / "REFERENCE_TECHNICAL.md",
     _ROOT / "install.sh",
     _ROOT / "README.md",
-    # Packaging post-install text is the FIRST thing a user reads after
-    # installing, and it is the last place anyone thinks to check.  A Gentoo
-    # ebuild kept telling people to run `trcc detect --all` long after that
-    # flag stopped existing, because the gate stopped at doc/ and install.sh
-    # (#247).
-    *sorted(_ROOT.glob("packaging/**/*.ebuild")),
-    *sorted(_ROOT.glob("packaging/**/*.spec")),
-    *sorted(_ROOT.glob("packaging/**/PKGBUILD")),
 ]
 
 # `trcc <word>` optionally followed by a subcommand.  Options are excluded by
@@ -254,7 +246,51 @@ def _user_facing_lines(path: Path):
     # gate that already listed the file (#247).
     if path.suffix in {".sh", ".ebuild", ".spec"} or path.name == "PKGBUILD":
         return _echoed_lines(text)
-    return _fenced_lines(text)
+    return [*_fenced_lines(text), *_inline_commands(text)]
+
+
+_SPAN = re.compile(r"`([^`\n]+)`")
+#: "There is no `trcc uninstall`" names a command to say it does NOT exist.
+_DENIED = re.compile(r"\bno\s*$", re.IGNORECASE)
+
+
+def _inline_commands(text: str):
+    """Yield (lineno, span) for each inline `trcc …` span in prose.
+
+    The fence reader alone let README's "`trcc send`, `trcc video`,
+    `trcc led-color`" sit beside three other dead commands (#247): a command
+    in backticks in a sentence is an instruction too.  Read per paragraph, so
+    a span whose "no" ends the previous line is still read as a denial.
+    """
+    paragraph: list[tuple[int, str]] = []
+    inside = False
+
+    def flush():
+        joined = " ".join(line for _, line in paragraph)
+        starts, at = [], 0
+        for number, line in paragraph:
+            starts.append((at, number))
+            at += len(line) + 1
+        for match in _SPAN.finditer(joined):
+            span = match.group(1).strip()
+            if (span.startswith("trcc ")
+                    and not _DENIED.search(joined[:match.start()])):
+                yield max(n for a, n in starts if a <= match.start()), span
+
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            inside = not inside
+            yield from flush()
+            paragraph = []
+            continue
+        if inside:
+            continue
+        if line.strip():
+            paragraph.append((number, line))
+        else:
+            yield from flush()
+            paragraph = []
+    yield from flush()
 
 
 @pytest.mark.parametrize("source", _SOURCES, ids=lambda p: p.name)

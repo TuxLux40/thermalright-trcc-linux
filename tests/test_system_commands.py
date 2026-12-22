@@ -11,11 +11,13 @@ DI/manipulability proof.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 from tests.mock_platform import MockPlatform
 from trcc.adapters.render.qt import QtRenderer
 from trcc.app import App
 from trcc.core.commands import ListFonts, RunHealthCheck
+from trcc.core.ports import Diagnostics
 
 
 def test_list_fonts_delegates_to_the_injected_renderer_port() -> None:
@@ -29,14 +31,15 @@ def test_list_fonts_delegates_to_the_injected_renderer_port() -> None:
     fake_renderer = SimpleNamespace(list_fonts=lambda: ["Sentinel Sans", "Sentinel Serif"])
     app_stub = SimpleNamespace(renderer=fake_renderer)
 
-    result = ListFonts().execute(app_stub)  # type: ignore[arg-type]
+    # A deliberately partial App: the command may reach ``renderer`` only.
+    result = ListFonts().execute(cast(App, app_stub))
 
     assert result.ok
     assert result.fonts == ["Sentinel Sans", "Sentinel Serif"]
     assert "2 font" in result.message
 
 
-def test_list_fonts_with_no_renderer_returns_empty_gracefully(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_list_fonts_with_no_renderer_returns_empty_gracefully(tmp_path) -> None:
     """A rendererless App yields an empty list, never an error.
 
     Uses a real ``App`` built with ``renderer=None`` (whose ``renderer``
@@ -52,7 +55,7 @@ def test_list_fonts_with_no_renderer_returns_empty_gracefully(tmp_path) -> None:
         app.close()
 
 
-def test_list_fonts_dispatch_returns_a_list(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_list_fonts_dispatch_returns_a_list(tmp_path) -> None:
     """Characterisation through the real App + QtRenderer dispatch path."""
     app = App(MockPlatform([], tmp_path), renderer=QtRenderer())
     try:
@@ -76,7 +79,7 @@ def test_qtrenderer_list_fonts_returns_list() -> None:
 # INJECTED ``Diagnostics`` port, not by importing adapters inside core Command
 # bodies.
 
-def _fake_diagnostics() -> object:
+def _fake_diagnostics() -> Diagnostics:
     """A ``Diagnostics`` returning sentinels so delegation is provable."""
     from trcc.core.diagnostics import (
         DoctorResult,
@@ -84,13 +87,12 @@ def _fake_diagnostics() -> object:
         HealthCheckResult,
         HealthReport,
     )
-    from trcc.core.ports import Diagnostics
 
     class _FakeDiag(Diagnostics):
-        def health(self) -> HealthReport:
+        def health(self, modules: Any = ()) -> HealthReport:
             return HealthReport(checks=[HealthCheckResult("sentinel", "OK", "ok")])
 
-        def doctor(self) -> DoctorResult:
+        def doctor(self, modules: Any = ()) -> DoctorResult:
             return DoctorResult(report=self.health(), exit_code=0)
 
         def render_doctor(self, report: HealthReport) -> str:
@@ -99,7 +101,7 @@ def _fake_diagnostics() -> object:
         def debug_report(self, log_tail_lines: int) -> str:
             return "SENTINEL REPORT"
 
-        def write_debug_report(self, rendered: str, path):  # type: ignore[no-untyped-def]
+        def write_debug_report(self, rendered: str, path):
             path.write_text(rendered, encoding="utf-8")
             return path
 
@@ -114,7 +116,7 @@ def _fake_diagnostics() -> object:
     return _FakeDiag()
 
 
-def test_app_exposes_a_diagnostics_port(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_app_exposes_a_diagnostics_port(tmp_path) -> None:
     """Conformance: ``App.diagnostics`` is an injected ``Diagnostics`` port."""
     from trcc.core.ports import Diagnostics
 
@@ -125,15 +127,15 @@ def test_app_exposes_a_diagnostics_port(tmp_path) -> None:  # type: ignore[no-un
         app.close()
 
 
-def test_run_health_check_delegates_to_the_diagnostics_port(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_run_health_check_delegates_to_the_diagnostics_port(tmp_path) -> None:
     """RED→GREEN driver: dispatch reads health from the injected port.
 
     The fake returns exactly ONE check; the real health suite returns ~10, so a
     result with a single check proves the command used the injected port.
     """
-    app = App(MockPlatform([], tmp_path), renderer=QtRenderer())
+    app = App(MockPlatform([], tmp_path), renderer=QtRenderer(),
+              diagnostics=_fake_diagnostics())
     try:
-        app.diagnostics = _fake_diagnostics()  # type: ignore[assignment]
         result = app.dispatch(RunHealthCheck())
         assert result.ok
         assert len(result.checks) == 1
@@ -141,22 +143,21 @@ def test_run_health_check_delegates_to_the_diagnostics_port(tmp_path) -> None:  
         app.close()
 
 
-def test_run_upgrade_dry_run_reads_pm_from_the_port(tmp_path) -> None:  # type: ignore[no-untyped-def]
-    """The package manager comes from the injected port, not a direct import."""
+def test_run_upgrade_reads_the_hint_from_the_platform_port(tmp_path) -> None:
+    """The command comes from the injected Platform, not a direct import."""
     from trcc.core.commands import RunUpgrade
 
     app = App(MockPlatform([], tmp_path), renderer=QtRenderer())
     try:
-        app.diagnostics = _fake_diagnostics()  # type: ignore[assignment]
-        result = app.dispatch(RunUpgrade(dry_run=True))
-        # The sentinel pm has no upgrade recipe (so ok=False), but it lands in
-        # ``package_manager`` — proving the command read it from the injected port.
-        assert result.package_manager == "sentinel-pm"
+        app.platform.upgrade_hint = lambda: "sentinel-hint"
+        result = app.dispatch(RunUpgrade())
+        assert result.ok and result.message.endswith("sentinel-hint")
+        assert result.command == []
     finally:
         app.close()
 
 
-def test_diagnostics_commands_still_dispatch_through_real_adapter(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_diagnostics_commands_still_dispatch_through_real_adapter(tmp_path) -> None:
     """Characterisation: the real wiring still answers each command (safety net)."""
     from trcc.core.commands import GenerateDebugReport, RunDoctor
 

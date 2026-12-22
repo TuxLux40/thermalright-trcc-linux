@@ -13,16 +13,19 @@ currently-selected device; the rest keep ticking in the background.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from functools import cached_property, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from PySide6.QtCore import QRegularExpression as QRE
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPalette, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -37,253 +40,109 @@ from ...core.commands import (
     DeleteTheme,
     DeviceState,
     DownloadCloudTheme,
-    EnableOverlay,
     ExportVideoClip,
     GetPaths,
     GetPlatformInfo,
+    GetSensorDashboard,
     ListDevices,
     ListGpus,
     ListLanguages,
-    SetBackground,
+    ListModules,
+    ProbeVideoDuration,
+    ReadSensors,
     SetGpuDevice,
     SetHddEnabled,
     SetLanguage,
-    SetMaskVisible,
     SetRefreshInterval,
-    SetTempUnit,
-    StartScreencast,
-    StopScreencast,
-    StopVideo,
+)
+from ...core.events import (
+    AutostartChanged,
+    DiskDeviceChanged,
+    ModuleChanged,
+    SensorDashboardChanged,
 )
 from ...core.logs import per_frame
-from ...core.models import HardwareMetrics, Kind, ThemeDir
-from ...core.ports import ScreenCapture
-from ...core.results import LanguageEntry
-from ..bus_bridge import BusBridge
+from ...core.models import (
+    CUTTER_DEFAULT_FPS,
+    FitMode,
+    HardwareMetrics,
+    Kind,
+    ThemeDir,
+)
+from ...core.results import (
+    ConnectionIssuesResult,
+    ControlCenterSnapshotResult,
+    LanguageEntry,
+)
+from ..bus_bridge import BusBridge, DeviceSettingsEvent
+from ..device_selection import DeviceSelection
+from ..module_page import ModulePage
 from ..presentation import presentation_for
+from ..presentation.device_choice import DeviceChoice
+from ..presentation.theme_settings import ElementDrag, ThemeSettings, nudge
 from ..qt_tray import TrayController
-from ._ui_state import UiStateStore
+from ..qt_words import retranslate, say_tip
+from ..settings_panel.uc_theme_setting import UCThemeSetting
+from ..ui_state import UiStateStore
+from ..viewfinder import ViewfinderFleet, open_picker, store_picked_region
 from .assets import Assets
-from .base import create_image_button, set_background_pixmap
+from .base import create_image_button, gui_module_look, set_background_pixmap
 from .base_handler import BaseHandler
 from .constants import Colors, Layout, Sizes, Styles
 from .lcd_handler import LCDHandler
 from .led_handler import LEDHandler
+from .module_view import ModuleView
+from .settings_look import gui_skin
 from .uc_about import UCAbout, ensure_autostart
 from .uc_activity_sidebar import UCActivitySidebar
+from .uc_brightness import UCBrightness
 from .uc_device import UCDevice
 from .uc_image_cut import UCImageCut
-from .uc_info_module import UCInfoModule
 from .uc_led_control import UCLedControl
+from .uc_modules import UCModules
 from .uc_preview import UCPreview
 from .uc_system_info import UCSystemInfo
+from .uc_thanks import UCThanks
 from .uc_theme_local import UCThemeLocal
 from .uc_theme_mask import UCThemeMask
-from .uc_theme_setting import UCThemeSetting
 from .uc_theme_web import UCThemeWeb
 from .uc_video_cut import UCVideoCut
 
 if TYPE_CHECKING:
-    from ...app import App
+    from ...core.ports import CommandBus
 
+from PySide6.QtGui import QCloseEvent, QMouseEvent, QShowEvent
+
+from ...core.events import (
+    DataInstalled,
+    DeviceConnected,
+    DeviceDisconnected,
+    ErrorOccurred,
+    Event,
+    FrameSent,
+    ScreencastStarted,
+    ScreencastStopped,
+    SensorsUpdated,
+    SlideshowChanged,
+    ThemeDeleted,
+    ThemeImported,
+    ThemeLoaded,
+    ThemeSaved,
+    VideoAdvanced,
+    VideoExportFinished,
+    VideoExportProgress,
+    VideoPauseChanged,
+    VideoStarted,
+    VideoStopped,
+)
 from ...core.models import MEDIA, MediaKind
+from ..qt_file_drop import FileDropTarget
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
 
-
-# =============================================================================
-# Screencast Handler
-# =============================================================================
-
-class ScreencastHandler:
-    """Mediator for screencast (screen capture → LCD).
-
-    Lifecycle is bus-driven: the handler does NOT expose a public
-    ``toggle`` for callers — instead it subscribes to BusBridge's
-    ``screencast_started`` / ``screencast_stopped`` signals (mirrored
-    from :class:`ScreencastStarted` / :class:`ScreencastStopped`
-    events).  GUI / CLI / API / daemon callers all start a session by
-    dispatching :class:`StartScreencast` through :class:`App.dispatch`,
-    which keeps the Command bus authoritative for the lifecycle.
-
-    Hot-path knobs that don't warrant a round-trip through the bus
-    (per-drag region updates, audio/border toggles, target LCD size)
-    stay as direct setters — they tune an already-running session.
-
-    When audio_enabled is True, captures microphone input and draws
-    a spectrum visualizer bar at the bottom of each screencast frame.
-    """
-
-    def __init__(self, parent: QWidget, on_frame: Any,
-                 capture: ScreenCapture):
-        self._on_frame = on_frame
-        # The desktop-capture PORT, injected.  This handler used to call
-        # ``ui/gui/screen_capture.grab_screen_region`` — a second copy of the
-        # adapter's own fallback chain, which had drifted: only the UI copy
-        # reached ``gnome-screenshot``, the one tool that works on GNOME and
-        # KDE Wayland.  One chain now, and the gui gets whatever backend the
-        # OS picked instead of its own.
-        self._capture = capture
-        self._active = False
-        self._x = self._y = self._w = self._h = 0
-        self._border = True
-        self._lcd_w = 0
-        self._lcd_h = 0
-        self._capture_warn_logged = False
-        # The FLAG only.  The microphone itself belongs to the App now
-        # (``StartScreencast`` / ``StopScreencast``), because the spectrum is
-        # drawn into the wire frame for every face instead of into this
-        # window's capture.
-        self._audio_enabled = False
-
-        self._timer = QTimer(parent)
-        self._timer.timeout.connect(self._tick)
-
-    @property
-    def active(self) -> bool:
-        return self._active
-
-    @property
-    def audio_enabled(self) -> bool:
-        return self._audio_enabled
-
-    @property
-    def params(self) -> tuple[int, int, int, int]:
-        """Current region — ``(x, y, w, h)`` in screen pixels.
-
-        Read by ``TRCCApp._on_screencast_toggle`` so it can bundle the
-        currently configured panel coordinates into the dispatched
-        :class:`StartScreencast` Command.
-        """
-        return self._x, self._y, self._w, self._h
-
-    def subscribe(self, bus: BusBridge) -> None:
-        """Connect ``ScreencastStarted`` / ``ScreencastStopped`` events
-        to the local lifecycle hooks.
-
-        Called by ``TRCCApp.__init__`` after the bridge is constructed.
-        Separate from ``__init__`` so the handler can be built before the
-        bus exists — same shape as ``LCDHandler.subscribe_to_bus``.
-        """
-        log.info("ScreencastHandler.subscribe: wiring bus screencast signals")
-        bus.screencast_started.connect(
-            self._on_bus_screencast_started,
-            type=Qt.ConnectionType.QueuedConnection,
-        )
-        bus.screencast_stopped.connect(
-            self._on_bus_screencast_stopped,
-            type=Qt.ConnectionType.QueuedConnection,
-        )
-
-    def set_lcd_size(self, w: int, h: int) -> None:
-        self._lcd_w = w
-        self._lcd_h = h
-
-    def set_audio_enabled(self, enabled: bool) -> None:
-        """Enable/disable microphone audio visualization on screencast."""
-        log.info("ScreencastHandler.set_audio_enabled: enabled=%s", enabled)
-        self._audio_enabled = enabled
-
-    def stop(self) -> None:
-        """Emergency stop — used by system-suspend / window-close paths
-        that may race against the bus delivery.  Idempotent."""
-        log.info("ScreencastHandler.stop: emergency stop (active=%s)",
-                 self._active)
-        self._timer.stop()
-        self._active = False
-
-    def set_params(self, x: int, y: int, w: int, h: int) -> None:
-        self._x, self._y, self._w, self._h = x, y, w, h
-
-    def set_border(self, visible: bool) -> None:
-        self._border = visible
-
-    def cleanup(self) -> None:
-        self._timer.stop()
-        self._stop_capture()
-
-    def _on_bus_screencast_started(self, event: Any) -> None:
-        """Bus subscriber — start the Qt capture timer for ``event.key``.
-
-        Daemon-mode hasn't moved screencast to a per-device dispatcher
-        yet, so a single handler still owns capture for the active LCD;
-        ``event.key`` is logged for trace and ignored for routing.
-        """
-        log.info(
-            "ScreencastHandler._on_bus_screencast_started: key=%s "
-            "region=(%d,%d %dx%d) audio=%s",
-            event.key, event.x, event.y, event.w, event.h, event.audio,
-        )
-        self._x, self._y, self._w, self._h = event.x, event.y, event.w, event.h
-        self._audio_enabled = event.audio
-        self._active = True
-
-        self._timer.start(150)
-
-    def _on_bus_screencast_stopped(self, event: Any) -> None:
-        """Bus subscriber — tear down the Qt capture timer.
-
-        Idempotent: safe to receive even if there was no active session
-        (e.g. CLI client stopping a session that never had a GUI side).
-        """
-        log.info("ScreencastHandler._on_bus_screencast_stopped: key=%s",
-                 event.key)
-        self._active = False
-        self._timer.stop()
-        self._stop_capture()
-
-    def _stop_capture(self) -> None:
-        """Release the capture backend's session, if it holds one.
-
-        The portal backend keeps a consented session open; dropping it on
-        screencast-stop means the next start asks again rather than streaming
-        a screen nobody is showing.  ``QtScreenCapture`` holds nothing, so
-        this is a no-op for it -- hence ``getattr`` rather than a type test.
-        """
-        stop = getattr(self._capture, "stop", None)
-        if callable(stop):
-            log.info("ScreencastHandler._stop_capture: releasing the session")
-            stop()
-
-    def _tick(self) -> None:
-        if not self._active or self._w <= 0 or self._h <= 0 or not self._lcd_w or not self._lcd_h:
-            return
-        from PySide6.QtGui import QImage
-        from PySide6.QtGui import Qt as QtGui_Qt
-
-        # ONE call.  ``build_screen_capture`` hands back the portal backend
-        # wrapped around the Qt chain, so "PipeWire when the session is up,
-        # Qt until then" lives in the adapter -- where the CLI, the REST route
-        # and qtgui get it too.  This branch used to be here, inline, and that
-        # is why only the window had Wayland capture.
-        #
-        # The port raises OSError when every backend failed; it has already
-        # logged which ones it tried and why each declined.
-        try:
-            raw = self._capture.grab_region(
-                self._x, self._y, self._w, self._h)
-        except OSError as e:
-            if not self._capture_warn_logged:
-                log.warning("Screencast: capture failed — %s", e)
-                self._capture_warn_logged = True
-            return
-        self._capture_warn_logged = False
-        # RawFrame is RGB24 with no row padding — the Qt path strips Qt's and
-        # the portal path strips GStreamer's — so width*3 is the true stride.
-        frame_img = QImage(raw.data, raw.width, raw.height,
-                           raw.width * 3, QImage.Format.Format_RGB888)
-
-        frame_img = frame_img.scaled(
-            self._lcd_w, self._lcd_h,
-            QtGui_Qt.AspectRatioMode.IgnoreAspectRatio,
-            QtGui_Qt.TransformationMode.SmoothTransformation)
-
-        # NO spectrum here.  ``SendScreencastFrame`` resolves the levels and
-        # ``build_screencast_frame`` draws them into the WIRE frame, so the
-        # bars reach the CLI, the API and qtgui too instead of only this
-        # window's capture.
-        self._on_frame(frame_img)
+#: Any widget ``_place_hidden`` positions, returned as the type it came in as.
+_W = TypeVar("_W", bound=QWidget)
 
 
 # =============================================================================
@@ -294,7 +153,7 @@ class TRCCApp(QMainWindow):
     """Main TRCC window — legacy chrome, next/ Commands underneath.
 
     Holds:
-      _app: App                         — universal command/event hub
+      _app: CommandBus                         — universal command/event hub
       _bus: BusBridge                   — Event → Qt signal bridge
       _ui_state: UiStateStore           — GUI-only persisted prefs
       _handlers: dict[str, BaseHandler] — keyed by ``device.info.key``
@@ -326,12 +185,9 @@ class TRCCApp(QMainWindow):
     def instance(cls) -> TRCCApp | None:
         return cls._instance
 
-    def is_app_visible(self) -> bool:
-        return self.isVisible() and not self._tray.minimized_to_taskbar
-
     def __init__(
         self,
-        app: App,
+        app: CommandBus,
         decorated: bool = False,
     ) -> None:
         super().__init__()
@@ -343,19 +199,21 @@ class TRCCApp(QMainWindow):
         # ``app.platform`` here raised under TRCC_DAEMON=1, where the window
         # holds an AppProxy that exposes dispatch alone.
         platform_info = app.dispatch(GetPlatformInfo())
-        self._minimize_on_close = platform_info.minimize_on_close
         self._ui_state = UiStateStore(Path(platform_info.config_dir))
         # Observability state for the metrics fan-out — first call
         # after construction logs INFO, subsequent ticks DEBUG unless
         # panel visibility flips (which is itself a transition worth
         # surfacing).  Same shape Phase 0 used for the video tick.
         self._metrics_fanout_first_logged: bool = False
-        self._last_vis_state: tuple[bool, bool, bool] = (False, False, False)
+        self._last_vis_state: tuple[bool, bool] = (False, False)
         # Last metrics snapshot OBSERVED from the OS dispatcher
         # (``SensorsUpdated`` at the refresh-rate cadence).  The GUI never
         # re-polls; a view-switch re-fans-out this cached object so a panel
         # opened between ticks populates immediately.
         self._last_metrics: HardwareMetrics = HardwareMetrics()
+        # The unit the readings are in (SensorsUpdated.temp_unit), for the
+        # tiles' glyph; the values themselves arrive already converted.
+        self._last_temp_unit = "C"
         self._ui_state.load()
 
         # NOTE: the saved GPU selection is applied universally by the App
@@ -363,13 +221,11 @@ class TRCCApp(QMainWindow):
         # settings.active_gpu) — no GUI-local hook needed.
         self._decorated = decorated
         self._drag_pos: Any = None
-        # System tray (shared TrayController): a window-close hides/minimises to
-        # the tray and keeps the LCD running; Exit quits.  Constructed here so
-        # ``is_app_visible`` can read its state; ``install()`` runs below.
+        # System tray (shared TrayController): a window-close hides to the
+        # tray and keeps the LCD running; Exit quits.  ``install()`` runs below.
         _tray_icon = Path(__file__).resolve().parents[2] / 'assets' / 'icons' / 'trcc.png'
         self._tray = TrayController(
-            self, minimize_on_close=self._minimize_on_close,
-            icon=QIcon(str(_tray_icon)) if _tray_icon.exists() else QIcon(),
+            self, icon=QIcon(str(_tray_icon)) if _tray_icon.exists() else QIcon(),
         )
         self._data_dir = Path(platform_info.user_content_dir)
 
@@ -381,59 +237,60 @@ class TRCCApp(QMainWindow):
         # Per-device handlers keyed by ``device.info.key`` ("vid:pid")
         self._handlers: dict[str, BaseHandler] = {}
         self._active_key = ''         # vid:pid of currently active device
+        self._lcd_selection = DeviceSelection(self)   # the LCD picked; kept by full-window views
+        # Which device is on screen: every GUI's rules (presentation/device_choice).
+        self._choice = DeviceChoice(self._ui_state.state.last_device_key,
+                                    self._ui_state.set_last_device_key)
 
         self._handshake_pending = False
         self._cut_mode = 'background'
         self._mask_upload_filename = ''
         self._pixmap_refs: list = []
 
+        # EventBus → Qt signals, before the UI: a page follows the App as built.
+        self._bus = BusBridge(app.events)
         # Build UI
         self._apply_dark_theme()
         self._setup_ui()
 
-        # Screencast handler
-        # Built HERE, not fetched from ``app.platform`` — that raises under
-        # TRCC_DAEMON=1, and the screen being captured belongs to THIS
-        # session, not to whichever one owns USB.
-        from ...adapters.screencast import build_screen_capture
-        # The config dir comes off the BUS, not off ``app.platform`` — the
-        # latter is an AttributeError under TRCC_DAEMON=1.  It is only used to
-        # keep the portal's restore token, so a denied Query costs a consent
-        # prompt next launch and nothing else.
-        paths = self._app.dispatch(GetPaths())
-        self._screencast = ScreencastHandler(
-            self, self._on_screencast_frame,
-            capture=build_screen_capture(
-                Path(paths.config_dir) if paths.ok and paths.config_dir
-                else None))
-
         # Connect widget signals
         self._connect_view_signals()
 
-        # ── EventBus → BusBridge → Qt signals (QueuedConnection ensures
-        # delivery on the Qt main thread regardless of publish thread).
-        self._bus = BusBridge(app.events)
         #: Token of the export THIS window started, so a second
         #: client's export cannot drive this progress bar.
         self._video_export_token = ""
-        # Screencast lifecycle subscribes through the bus — TRCCApp keeps
-        # owning the handler, but Start/Stop now arrive as events so
-        # CLI / API / daemon callers drive screencast through the same
-        # Command bus as the GUI toggle.
-        self._screencast.subscribe(self._bus)
         qconn = Qt.ConnectionType.QueuedConnection
+        # A cast started or stopped by ANY UI -- the panel shows the selected
+        # device's, read from the App (``_show_cast``), never a copy of its own.
+        self._bus.screencast_started.connect(self._on_bus_cast_changed, type=qconn)
+        self._bus.screencast_stopped.connect(self._on_bus_cast_changed, type=qconn)
         self._bus.device_connected.connect(self._on_bus_device_connected, type=qconn)
         self._bus.device_disconnected.connect(self._on_bus_device_disconnected, type=qconn)
-        self._bus.frame_sent.connect(self._on_bus_frame_sent, type=qconn)
+        self._follow_frames(qconn)
         self._bus.sensors_updated.connect(self._on_bus_sensors_updated, type=qconn)
+        # The frame round each casting device's region (C# FormScreenshot),
+        # shared with qtgui and following the App, not this window.
+        self._viewfinders = ViewfinderFleet(app, self._bus)
         self._bus.video_started.connect(self._on_bus_video_started, type=qconn)
         self._bus.video_stopped.connect(self._on_bus_video_stopped, type=qconn)
+        self._bus.theme_loaded.connect(self._on_bus_theme_loaded, type=qconn)
+        self._bus.slideshow_changed.connect(
+            self._on_bus_slideshow_changed, type=qconn)
+        self._bus.video_advanced.connect(self._on_bus_video_advanced, type=qconn)
+        self._bus.video_pause_changed.connect(
+            self._on_bus_video_pause_changed, type=qconn)
         self._bus.video_export_progress.connect(
             self._on_bus_video_export_progress, type=qconn)
         self._bus.video_export_finished.connect(
             self._on_bus_video_export_finished, type=qconn)
-        self._bus.system_suspending.connect(self._on_bus_system_suspending, type=qconn)
         self._bus.data_installed.connect(self._on_bus_data_installed, type=qconn)
+        self._bus.themes_changed.connect(self._on_bus_themes_changed, type=qconn)
+        self._bus.settings_changed.connect(self._on_bus_settings_changed, type=qconn)
+        self._bus.app_settings_changed.connect(
+            self._on_bus_app_settings_changed, type=qconn)
+        # The App's answer about updates; the panel never asks for itself.
+        self._bus.update_checked.connect(self.uc_about.on_update_checked,
+                                         type=qconn)
         # Live errors → transient tray balloon (spam-safe; render/transport
         # errors can fire per-tick, so a dialog here would storm).
         self._bus.error_occurred.connect(self._on_bus_error, type=qconn)
@@ -450,15 +307,7 @@ class TRCCApp(QMainWindow):
         self._hs_notifier = _HandshakeNotifier(self)
         self._hs_notifier.done.connect(self._on_handshake_done)
 
-        # Restore temp unit from app settings.  Legacy widgets take int
-        # 0/1; next/'s AppSettings.temp_unit is a "C"/"F" literal.
-        saved_unit_int = (
-            1 if app.dispatch(ControlCenterSnapshot()).temp_unit == "F" else 0
-        )
-        self.uc_system_info.set_temp_unit(saved_unit_int)
-        self.uc_led_control.set_temp_unit(saved_unit_int)
-        if saved_unit_int == 1:
-            self.uc_about._set_temp('F')
+        self._show_app_settings(app.dispatch(ControlCenterSnapshot()))
 
         # Autostart — ensure_autostart dispatches; it used to be handed
         # ``app.platform.autostart()``, which raises under TRCC_DAEMON=1.
@@ -484,17 +333,16 @@ class TRCCApp(QMainWindow):
         minimized state and brings the window to the front + focus.
         """
         log.info(
-            "_on_raise_requested: visible=%s minimized=%s tray=%s",
-            self.isVisible(), self.isMinimized(), self._tray.minimized_to_taskbar,
+            "_on_raise_requested: visible=%s minimized=%s",
+            self.isVisible(), self.isMinimized(),
         )
-        self._tray.clear_minimized()
         self.showNormal()
         self.raise_()
         self.activateWindow()
 
     # ── BusBridge subscribers (run on the Qt main thread) ───────────
 
-    def _on_bus_error(self, event: Any) -> None:
+    def _on_bus_error(self, event: ErrorOccurred) -> None:
         """Live error from the bus → transient system-tray balloon.
 
         Spam-safe by construction: balloons are OS-transient, and we de-dup
@@ -511,7 +359,7 @@ class TRCCApp(QMainWindow):
         log.info("_on_bus_error: [%s] %s", event.kind, event.message)
         self._tray.notify("TRCC — device", text)
 
-    def _on_bus_device_connected(self, event: Any) -> None:
+    def _on_bus_device_connected(self, event: DeviceConnected) -> None:
         """One device just attached/handshaked (hotplug after startup).
 
         Add a handler, REFRESH THE SIDEBAR so the new device's button appears
@@ -525,9 +373,36 @@ class TRCCApp(QMainWindow):
             return
         self._add_handler(state)
         self._refresh_sidebar()
-        self._configure_inactive_lcd(event.key)
+        # The window may open on a panel the App has not connected yet: when
+        # it connects, it is the one on screen, not one in the background.
+        self._configure_lcd(event.key, on_screen=event.key == self._active_key)
+        # Back after leaving the screen, or the first into an empty window.
+        if target := self._choice.connected(event.key, self._attached()):
+            self._show_device(target)
 
-    def _on_bus_data_installed(self, event: Any) -> None:
+    def _on_bus_themes_changed(
+            self, event: ThemeSaved | ThemeImported | ThemeDeleted | ModuleChanged,
+    ) -> None:
+        """A theme was saved, imported or deleted -- or a module switched,
+        whose themes show only while it is on -- by this window or any other
+        UI.  The grid is shared by every LCD handler, so the active one
+        re-lists it; that is the only re-list, this window's own included."""
+        handler = self._active_lcd()
+        log.info("_on_bus_themes_changed: %s %s -> re-list %s",
+                 type(event).__name__, getattr(event, "theme_name", ""),
+                 handler.device_key if handler is not None else "(no LCD)")
+        if handler is not None:
+            handler.refresh_themes()
+
+    def _on_bus_video_pause_changed(self, event: VideoPauseChanged) -> None:
+        """Paused or resumed in ANY UI -- the device's handler shows it."""
+        handler = self._handlers.get(event.key)
+        log.info("_on_bus_video_pause_changed: %s paused=%s handler=%s",
+                 event.key, event.paused, type(handler).__name__)
+        if isinstance(handler, LCDHandler):
+            handler.on_video_pause_changed(event)
+
+    def _on_bus_data_installed(self, event: DataInstalled) -> None:
         """First-run archives landed — re-list every LCD device's grids.
 
         The install runs in the background now so the window opens without
@@ -542,12 +417,21 @@ class TRCCApp(QMainWindow):
             if isinstance(handler, LCDHandler):
                 handler.notify_data_ready()
 
-    def _on_bus_device_disconnected(self, event: Any) -> None:
+    def _on_bus_device_disconnected(self, event: DeviceDisconnected) -> None:
         """One device just detached.  Drop its handler."""
         log.debug("_on_bus_device_disconnected: key=%s", event.key)
         self._remove_handler(event.key)
 
-    def _on_bus_frame_sent(self, event: Any) -> None:
+    def _follow_frames(self, qconn: Qt.ConnectionType) -> None:
+        """Frames, and the previews that want them: the LCD, the LED and the
+        RGB page's follow preview.  Frames flow only while one of those is on
+        screen (see the bridge); a cooler's colours always do."""
+        log.debug("_follow_frames")
+        self._bus.frame_sent.connect(self._on_bus_frame_sent, type=qconn)
+        self._bus.frames_resumed.connect(self._on_frames_resumed, type=qconn)
+        self._bus.follow_previews(self.uc_preview, self.uc_led_control)
+
+    def _on_bus_frame_sent(self, event: FrameSent) -> None:
         """A frame just went out on the wire.
 
         ``FrameSent`` now carries the rendered surface (legacy's
@@ -575,7 +459,18 @@ class TRCCApp(QMainWindow):
         else:
             handler.rebuild_preview()
 
-    def _on_bus_video_started(self, event: Any) -> None:
+    def _on_frames_resumed(self) -> None:
+        """Back on screen: show the selected LCD's current frame at once.
+
+        A video's next frame is a few milliseconds away, but a still theme
+        may not send another until something changes.
+        """
+        handler = self._handlers.get(self._active_key)
+        log.info("_on_frames_resumed: %s", self._active_key or "no device")
+        if isinstance(handler, LCDHandler):
+            handler.rebuild_preview()
+
+    def _on_bus_video_started(self, event: VideoStarted) -> None:
         """Route a ``VideoStarted`` event to its device's handler.
 
         The handler owns its Qt animation timer; this bridge just hands
@@ -589,15 +484,146 @@ class TRCCApp(QMainWindow):
         handler = self._handlers.get(event.key)
         if handler is not None:
             handler.on_video_started(event)
+        self._follow_sources(event.key)
 
-    def _on_bus_video_stopped(self, event: Any) -> None:
+    def _on_bus_video_advanced(self, event: VideoAdvanced) -> None:
+        """Route a ``VideoAdvanced`` event to its device's handler (per-frame)."""
+        frame_log.debug("_on_bus_video_advanced: key=%s cursor=%d/%d",
+                  event.key, event.cursor, event.frame_count)
+        handler = self._handlers.get(event.key)
+        if handler is not None:
+            handler.on_video_advanced(event)
+
+    def _on_bus_video_stopped(self, event: VideoStopped) -> None:
         """Route a ``VideoStopped`` event to its device's handler."""
         log.info("_on_bus_video_stopped: key=%s", event.key)
         handler = self._handlers.get(event.key)
         if handler is not None:
             handler.on_video_stopped(event)
+        self._follow_sources(event.key)
 
-    def _on_bus_sensors_updated(self, event: Any) -> None:
+    def _on_bus_theme_loaded(self, event: ThemeLoaded) -> None:
+        """Route a ``ThemeLoaded`` event to its LCD's handler."""
+        log.info("_on_bus_theme_loaded: key=%s theme=%s",
+                 event.key, event.theme_name)
+        handler = self._handlers.get(event.key)
+        if isinstance(handler, LCDHandler):
+            handler.on_theme_loaded(event)
+        self._follow_sources(event.key)
+
+    def _follow_sources(self, key: str) -> None:
+        """A display source started, stopped or was replaced -- in any UI.
+
+        The mode switches show what the App holds (``LCDHandler.follow_app``
+        re-reads ``LcdSnapshot``; it draws only for the panel on screen).  A
+        theme load, a video and a cast are not settings events, so without
+        this the switches kept whatever this window last set.
+        """
+        handler = self._handlers.get(key)
+        log.debug("_follow_sources: %s -> %s", key, type(handler).__name__)
+        if isinstance(handler, LCDHandler):
+            handler.follow_app()
+
+    def _on_bus_settings_changed(self, event: DeviceSettingsEvent) -> None:
+        """A device setting changed — here, in another UI, or in the App.
+
+        The handler re-reads what the App holds rather than trusting what
+        this window last sent, so every open UI shows the same panel state.
+        """
+        # DEBUG: an LED slider drag sends one per move, and the Command it
+        # answers is already logged at INFO by the App.
+        log.debug("_on_bus_settings_changed: %s key=%s",
+                  type(event).__name__, event.key)
+        for page in self._module_pages.values():
+            cast(ModulePage, page).on_settings_changed(event)
+        for view in self._module_views.values():
+            cast(ModuleView, view).on_settings_changed(event)
+        handler = self._handlers.get(event.key)
+        if handler is not None:
+            handler.follow_app()     # the Settings panel included
+            self._show_brightness()
+
+    def _on_bus_app_settings_changed(self, event: Event) -> None:
+        """An app-wide setting changed — here, in another UI, or in the App.
+
+        The control-centre settings come back as one snapshot; the three that
+        live elsewhere are shown by the widget that owns them, so a temperature
+        unit change never re-reads a dashboard.
+        """
+        log.info("_on_bus_app_settings_changed: %s", type(event).__name__)
+        match event:
+            case AutostartChanged(enabled=enabled):
+                self.uc_about.show_autostart(enabled)
+            case DiskDeviceChanged():
+                self.uc_led_control.show_disk_identity()
+            case SensorDashboardChanged():
+                self.uc_system_info.show_dashboard()
+            case ModuleChanged():
+                self._sync_modules()
+            case _:
+                self._show_app_settings(self._app.dispatch(ControlCenterSnapshot()))
+
+    def _show_app_settings(self, cc: ControlCenterSnapshotResult) -> None:
+        """Put the App's control-centre settings on the window — sends nothing.
+
+        At startup and after every change, from any UI, so the two cannot
+        differ.  The sensor and LED widgets take the legacy int (0 = C, 1 = F).
+        """
+        code = 1 if cc.temp_unit == "F" else 0
+        log.info("_show_app_settings: unit=%s language=%s gpu=%s refresh=%ss "
+                 "hdd=%s", cc.temp_unit, cc.language, cc.active_gpu,
+                 cc.refresh_interval_s, cc.hdd_enabled)
+        self.uc_about.show_app_settings(cc)
+        self.uc_theme_setting.show_temp_unit(cc.temp_unit)
+        self.uc_system_info.set_temp_unit(code)
+        self.uc_led_control.set_temp_unit(code)
+        self._show_language(cc.language)
+
+    def _show_language(self, lang: str) -> None:
+        """Show the App's language in the picker and every translated text.
+
+        Tooltips keep their English (``say_tip``) and are said again here, in
+        one pass over the window.  The rest the gui translates in three
+        places, and all three re-translate here:
+        the labels made by ``_create_i18n_overlays`` (``_i18n_labels`` -- theme,
+        mask, background, video and settings panels), the panel-table titles
+        (``_i18n_panel_tables``), and the LED panel, which translates its own
+        texts (``set_language``).  Nothing else in ``ui/gui`` calls ``tr``.
+        """
+        from ...core.i18n import tr
+        log.info("_show_language: %s", lang)
+        self._lang_combo.blockSignals(True)
+        self._lang_combo.setCurrentIndex(self._lang_combo.findData(lang))
+        self._lang_combo.blockSignals(False)
+        # Every tooltip ``say_tip`` keeps (ui/qt_words) -- before the module
+        # pages below, which then say their own words over TRCC's.
+        retranslate(self, partial(tr, lang=lang))
+        self.uc_theme_local.set_language(lang)
+        self.uc_system_info.set_language(lang)
+        for label, key, module in self._i18n_labels:
+            if key is not None:
+                label.setText(tr(key, lang, module))
+        for panel, key in self._i18n_panel_tables:
+            panel.set_title(tr(key, lang))
+        self.uc_led_control.set_language(lang)
+        for key, page in self._module_pages.items():
+            cast(ModulePage, page).set_language(lang)
+            self._module_tabs[key].setToolTip(
+                tr(cast(ModulePage, page).TOOLTIP, lang, key))
+        for key, view in self._module_views.items():
+            self._translate_view(key, view, lang)
+        self.uc_modules.view.set_language(lang)
+        self.uc_theme_setting.set_language(lang)
+
+    def _on_bus_slideshow_changed(self, event: SlideshowChanged) -> None:
+        """Route a ``SlideshowChanged`` event to its LCD's handler."""
+        log.info("_on_bus_slideshow_changed: key=%s enabled=%s",
+                 event.key, event.enabled)
+        handler = self._handlers.get(event.key)
+        if isinstance(handler, LCDHandler):
+            handler.on_slideshow_changed(event)
+
+    def _on_bus_sensors_updated(self, event: SensorsUpdated) -> None:
         """Sensors broadcast — observe the OS snapshot + fan out to widgets.
 
         The OS dispatcher (``MetricsLoop`` at the refresh-rate interval)
@@ -605,9 +631,10 @@ class TRCCApp(QMainWindow):
         GUI just OBSERVES it.  Cache it so a view-switch between ticks can
         re-render the last reading without re-polling.
         """
-        log.debug("_on_bus_sensors_updated: %d readings",
+        frame_log.debug("_on_bus_sensors_updated: %d readings",
                   len(event.metrics.readings))
         self._last_metrics = event.metrics
+        self._last_temp_unit = event.temp_unit
         self._fan_out_metrics(reason="bus")
 
     def _fan_out_metrics(self, *, reason: str) -> None:
@@ -626,32 +653,29 @@ class TRCCApp(QMainWindow):
         metrics = self._last_metrics
         readings = metrics.readings
 
-        info_vis = self.uc_info_module.isVisible()
         sysinfo_vis = self.uc_system_info.isVisible()
-        sidebar_vis = self.is_app_visible() and self.uc_activity_sidebar.isVisible()
+        sidebar_vis = self.isVisible() and self.uc_activity_sidebar.isVisible()
         # INFO on first call after construction + on every visibility
         # state TRANSITION (panel opens or closes).  Per-tick stays
         # DEBUG so 2 s cadence doesn't flood.  Mirrors Phase 0's
         # transition-only skip-log shape.
-        vis_state = (info_vis, sysinfo_vis, sidebar_vis)
+        vis_state = (sysinfo_vis, sidebar_vis)
         if (not self._metrics_fanout_first_logged
                 or self._last_vis_state != vis_state):
             log.info(
                 "_fan_out_metrics: reason=%s readings=%d "
-                "info_vis=%s sysinfo_vis=%s sidebar_vis=%s",
-                reason, len(readings), info_vis, sysinfo_vis, sidebar_vis,
+                "sysinfo_vis=%s sidebar_vis=%s",
+                reason, len(readings), sysinfo_vis, sidebar_vis,
             )
             self._metrics_fanout_first_logged = True
             self._last_vis_state = vis_state
         else:
-            log.debug(
+            frame_log.debug(
                 "_fan_out_metrics: reason=%s readings=%d "
-                "info_vis=%s sysinfo_vis=%s sidebar_vis=%s",
-                reason, len(readings), info_vis, sysinfo_vis, sidebar_vis,
+                "sysinfo_vis=%s sidebar_vis=%s",
+                reason, len(readings), sysinfo_vis, sidebar_vis,
             )
 
-        if info_vis:
-            self.uc_info_module.update_from_metrics(metrics)
         if sysinfo_vis:
             self.uc_system_info.update_from_metrics(metrics)
         if sidebar_vis:
@@ -659,45 +683,38 @@ class TRCCApp(QMainWindow):
 
         handler = self._handlers.get(self._active_key)
         if handler is not None:
-            handler.update_metrics(metrics)
+            handler.update_metrics(metrics, temp_unit=self._last_temp_unit)
 
-    def _on_bus_system_suspending(self, _event: Any) -> None:
-        """OS is about to suspend — stop the screencast pipeline.
+    def notify_device_failures(self, result: ConnectionIssuesResult) -> None:
+        """Surface a scan that failed, and devices found but not connected.
 
-        Routed through ``StopScreencast`` for the active device when
-        possible so daemon/CLI/API observers see the same lifecycle
-        event the GUI just acted on.  Falls back to the local emergency
-        ``ScreencastHandler.stop`` when there's no active device handle
-        (suspend during a transient state shouldn't crash on no-handler).
+        Called once after ``show()`` with the App's ``DeviceConnectionIssues``
+        answer.  Each failed device carries an OS-correct hint the Platform
+        supplied via ``check_permissions()`` (e.g. "run as administrator" on
+        Windows, "run `trcc system setup`" on Linux), so the user sees *why*
+        the panel is blank instead of an empty window.  A failed scan found no
+        device at all -- no libusb, say -- and is said first.  No-op when
+        nothing failed.
         """
-        log.info("_on_bus_system_suspending: stopping screencast")
-        h = self._active_lcd()
-        if h is not None and self._screencast.active:
-            self._app.dispatch(StopScreencast(key=h.device_key))
-        else:
-            self._screencast.stop()
-
-    def notify_device_failures(self, failures: list[Any]) -> None:
-        """Surface devices that were found but failed to connect.
-
-        Called once after ``show()`` with the failures the splash-time
-        discover+connect collected.  Each carries an OS-correct hint the
-        Platform supplied via ``check_permissions()`` (e.g. "run as
-        administrator" on Windows, "run `trcc system setup`" on Linux), so the
-        user sees *why* the panel is blank instead of an empty window.  No-op
-        when nothing failed.
-        """
-        if not failures:
+        from .._errors import format_scan_error
+        failures = result.issues
+        if not failures and not result.scan_error:
             return
-        log.warning("notify_device_failures: %d device(s) did not connect",
-                    len(failures))
-        lines = [f"• {f.key}: {f.message}" for f in failures]
+        log.warning("notify_device_failures: scan_error=%r, %d device(s) did "
+                    "not connect", result.scan_error, len(failures))
+        parts: list[str] = []
+        if result.scan_error:
+            parts.append(format_scan_error(result.scan_error))
+        if failures:
+            lines = [f"• {f.key}: {f.message}" for f in failures]
+            parts.append("Some devices were found but did not connect:\n\n"
+                         + "\n".join(lines))
         hints: list[str] = []
         for f in failures:
             for hint in getattr(f, "hints", []):
                 if hint not in hints:
                     hints.append(hint)
-        body = "Some devices were found but did not connect:\n\n" + "\n".join(lines)
+        body = "\n\n".join(parts)
         if hints:
             body += "\n\n" + "\n".join(hints)
         from PySide6.QtWidgets import QMessageBox
@@ -712,24 +729,18 @@ class TRCCApp(QMainWindow):
         for entry in self._app.dispatch(ListDevices()).devices:
             self._add_handler(self._app.dispatch(DeviceState(key=entry.key)))
         self._refresh_sidebar()
-        # Restore last-active device or fall back to first LCD.
-        target_key = self._ui_state.state.last_device_key
-        if target_key not in self._handlers:
-            target_key = next(
-                (k for k, h in self._handlers.items() if isinstance(h, LCDHandler)),
-                next(iter(self._handlers), ''),
-            )
+        target_key = self._choice.opened(self._attached())
 
         # Render EVERY connected LCD, not just the active one — on real hardware
         # every cooler's screen shows its content simultaneously, so the mock
         # must too (and a reporter's device only renders here if it's loaded).
-        # Configure the non-target LCDs first (full load incl. first-install
-        # auto-load → active_themes → renders + metrics), then mark them inactive
+        # The session already loaded each panel's saved display (``PanelPrime.prime``);
+        # configure the non-target LCDs first, then mark them inactive
         # so they keep rendering to the wire without owning the shared preview.
         # The target activates LAST so its frame ends up in the shared widgets.
         for key in list(self._handlers):
             if key != target_key:
-                self._configure_inactive_lcd(key)
+                self._configure_lcd(key, on_screen=False)
 
         self._show_initial_view(target_key)
 
@@ -743,20 +754,22 @@ class TRCCApp(QMainWindow):
         per-OS 'no devices' hint (``Platform.no_devices_hint()``).
         """
         if target_key:
-            self._activate_device(target_key)
+            self._show_device(target_key)
         else:
             log.info("_show_initial_view: no devices — home/sysinfo empty state")
             self._show_view('sysinfo')
 
-    def _configure_inactive_lcd(self, key: str) -> None:
-        """Load + render a connected LCD without it owning the shared preview.
+    def _configure_lcd(self, key: str, *, on_screen: bool) -> None:
+        """Load + render a connected LCD; *on_screen* -- it is the device the
+        window shows -- owns the shared preview, any other does not.
 
         Used for non-target devices at startup AND for late (hotplug) connects,
         so EVERY connected cooler renders its content — matching real hardware
         where every screen shows at once.  No-op for non-LCD or already-
-        configured handlers.  ``set_inactive`` keeps it rendering to the wire
-        but drops ``_ui_active`` so it never fights the active device for the
-        shared preview widgets.
+        configured handlers.  One off screen is only prepared: it writes none
+        of the shared widgets until it is picked.  The one on screen was set
+        inactive too until 2026-10-21: a window opened before the App connected
+        the panel then dropped every preview frame -- a still preview.
         """
         handler = self._handlers.get(key)
         if not isinstance(handler, LCDHandler) or handler.is_configured:
@@ -767,9 +780,23 @@ class TRCCApp(QMainWindow):
         w, h = state.resolution
         if (w, h) == (0, 0):
             return
-        log.info("configure_inactive_lcd: %s %dx%d", key, w, h)
+        log.info("_configure_lcd: %s %dx%d on_screen=%s", key, w, h, on_screen)
+        self._configure(handler, key, w, h, on_screen=on_screen)
+
+    def _configure(self, handler: LCDHandler, key: str, w: int, h: int, *,
+                   on_screen: bool) -> None:
+        """First setup of an LCD's handler.  On screen it takes the shared
+        widgets, as ``_activate_device``'s first config; off screen it is only
+        prepared -- writing them then left that panel's mask library, device
+        line and brightness on screen while another panel showed (two panels
+        of one size, 2026-10-22)."""
+        log.debug("_configure: %s on_screen=%s", key, on_screen)
+        if not on_screen:
+            handler.prepare(key, w, h)
+            return
         handler.apply_device_config(key, w, h)
-        handler.set_inactive()
+        self._show_brightness()
+        self._show_cast()
 
     # ── Handler lifecycle ───────────────────────────────────────────
 
@@ -820,8 +847,8 @@ class TRCCApp(QMainWindow):
         }
         log.info("LCD handler added: %s", key)
         return LCDHandler(
-            key, widgets, self._make_timer, self._data_dir,
-            is_visible_fn=self.is_app_visible,
+            key, widgets, self._data_dir,
+            is_visible_fn=self.isVisible,
             app=self._app, lcd_idx=key,
         )
 
@@ -833,17 +860,33 @@ class TRCCApp(QMainWindow):
         handler.cleanup()
         log.info("%s handler removed: %s", type(handler).__name__, key)
 
+        if self._lcd_selection.key == key:      # gone, or re-keyed (#287)
+            self._lcd_selection.set_key('')
         if self._active_key == key:
             self._active_key = ''
-            remaining = list(self._handlers)
-            if remaining:
-                self._activate_device(remaining[0])
-            else:
-                # No device left — clear the fingerprint line so it doesn't
-                # show a removed device's bytes.
-                self.device_info_label.clear()
-
         self._refresh_sidebar()
+        target = self._choice.disconnected(key, self._attached())
+        if target:
+            self._show_device(target)
+        elif target == '':
+            # No device left — clear the fingerprint line so it doesn't
+            # show a removed device's bytes.
+            self.device_info_label.clear()
+
+    def _attached(self) -> dict[str, str]:
+        """Each device this window has, key -> kind -- what ``DeviceChoice`` reads."""
+        kinds = {k: "lcd" if isinstance(h, LCDHandler) else "led"
+                 for k, h in self._handlers.items()}
+        log.debug("_attached: %s", kinds)
+        return kinds
+
+    def _show_device(self, key: str) -> None:
+        """Put *key* on screen the way a click does, so the sidebar's highlight
+        follows -- this window's half of a ``DeviceChoice`` answer."""
+        log.info("_show_device: %s", key)
+        self.uc_device.select_path(key)
+        if self._active_key != key:     # not listed in the sidebar
+            self._activate_device(key)
 
     def _refresh_sidebar(self) -> None:
         """Update UCDevice from the current handler set.
@@ -894,12 +937,9 @@ class TRCCApp(QMainWindow):
             )
             return
 
-        # Persist last-active device for next launch (UI state — not
-        # domain settings, so it lives in UiStateStore not app.settings).
-        self._ui_state.set_last_device_key(key)
-
         state = self._app.dispatch(DeviceState(key=key))
         if isinstance(handler, LCDHandler):
+            self._lcd_selection.set_key(key)
             if state.ok and state.connected:
                 if state.resolution is not None:
                     w, h = state.resolution
@@ -909,10 +949,11 @@ class TRCCApp(QMainWindow):
                     elif not handler.is_configured:
                         log.debug("_activate_device: LCD %s first-time config %dx%d", key, w, h)
                         handler.apply_device_config(key, w, h)
-                        self._update_ldd_icon()
+                        self._show_brightness()
                     else:
                         log.debug("_activate_device: LCD %s reactivate %dx%d", key, w, h)
                         handler.reactivate(w, h)
+                        self._show_brightness()
                 else:
                     self._start_handshake(key)
         elif isinstance(handler, LEDHandler) and not handler.active:
@@ -920,17 +961,26 @@ class TRCCApp(QMainWindow):
             handler.show(key)
 
         self._show_view(handler.view_name)
+        if isinstance(handler, LCDHandler):
+            self._show_cast()
+
+    @cached_property
+    def _settings(self) -> ThemeSettings:
+        """What the Settings panel sends -- the one ``ThemeSettings`` every
+        GUI shares; this window draws the controls and calls it."""
+        log.debug("_settings: built")
+        return ThemeSettings(self._app)
+
+    def _remember_color(self, rgb: tuple[int, int, int]) -> None:
+        """An edit ended on *rgb*: the App remembers it for the active LCD."""
+        log.info("_remember_color: %s", rgb)
+        if not (h := self._active_lcd()):
+            return
+        if (colours := self._settings.remember_colour(h.device_key, rgb)) is not None:
+            self.uc_theme_setting.color_panel.set_recent_colors(colours)
 
     # ── Timers ──────────────────────────────────────────────────────
 
-    def _make_timer(self, callback: Any, *, single_shot: bool = False) -> QTimer:
-        timer = QTimer(self)
-        if single_shot:
-            timer.setSingleShot(True)
-        timer.timeout.connect(callback)
-        return timer
-
-    # ── Dark theme ──────────────────────────────────────────────────
 
     def _apply_dark_theme(self) -> None:
         palette = self.palette()
@@ -947,57 +997,71 @@ class TRCCApp(QMainWindow):
     # ── UI Setup ────────────────────────────────────────────────────
 
     def _setup_ui(self) -> None:
-        """Build main UI layout."""
+        """Build the main window -- FormCZTV's pieces in creation order,
+        which is their stacking order where they overlap."""
+        log.info("_setup_ui: building the main window")
         central = QWidget()
         self.setCentralWidget(central)
+        self._set_panel_bg(central, Assets.FORM1_BG,
+                           width=Sizes.WINDOW_W, height=Sizes.WINDOW_H,
+                           fallback_style=f"background-color: {Colors.WINDOW_BG};")
+        self._build_device_sidebar(central)
+        self._build_form(central)
+        self._create_mode_tabs()
+        self._build_theme_panels()
+        self.uc_activity_sidebar = self._place_hidden(
+            UCActivitySidebar(self.form_container), (532, 128, 250, 500))
+        self._create_bottom_controls()
+        self._create_title_buttons()
+        self._build_pages(central)
+        self._build_form1_buttons(central)
+        self._create_i18n_overlays()
+        # What the modules add: built once, after the stack and the labels.
+        self._module_pages: dict[str, QWidget] = {}
+        self._module_tabs: dict[str, QPushButton] = {}
+        self._module_views: dict[str, QWidget] = {}
+        self._sync_modules()
 
-        pix_form1 = set_background_pixmap(central, Assets.FORM1_BG,
-            width=Sizes.WINDOW_W, height=Sizes.WINDOW_H,
-            fallback_style=f"background-color: {Colors.WINDOW_BG};")
-        if pix_form1:
-            self._pixmap_refs.append(pix_form1)
+    def _place_hidden(self, widget: _W, rect: tuple[int, int, int, int]) -> _W:
+        """*widget* at *rect*, hidden until its view is shown."""
+        log.debug("_place_hidden: %s at %s", type(widget).__name__, rect)
+        widget.setGeometry(*rect)
+        widget.setVisible(False)
+        return widget
 
-        # Device sidebar — no detect_fn, populated via on_app_event
+    def _build_device_sidebar(self, central: QWidget) -> None:
+        """The device list down the left -- no detect_fn, populated via
+        on_app_event.  Its per-OS "no devices" guidance comes from the
+        Platform port (one source of truth), injected here so the panel
+        stays toolkit-pure."""
+        log.debug("_build_device_sidebar")
         self.uc_device = UCDevice(central)
         self.uc_device.setGeometry(*Layout.SIDEBAR)
-        # Per-OS "no devices" guidance comes from the Platform port (one
-        # source of truth), injected here so the panel stays toolkit-pure.
         self.uc_device.set_no_devices_hint(
             self._app.dispatch(GetPlatformInfo()).no_devices_hint)
 
-        # FormCZTV container
+    def _build_form(self, central: QWidget) -> None:
+        """The FormCZTV container, its preview and the image/video cutters.
+
+        The preview starts at a sensible default size; the LCD handler calls
+        ``preview.set_resolution(w, h)`` on connect with the real canvas, so
+        the initial dimensions only affect the brief pre-connect render."""
+        log.debug("_build_form")
         self.form_container = QWidget(central)
         self.form_container.setGeometry(*Layout.FORM_CONTAINER)
-        pix = set_background_pixmap(self.form_container, Assets.FORM_CZTV_BG,
-            fallback_style=f"background-color: {Colors.WINDOW_BG};")
-        if pix:
-            self._pixmap_refs.append(pix)
-
-        # Preview — pick a sensible default size; the LCD handler
-        # calls preview.set_resolution(w, h) on connect with the real
-        # canvas, so the initial dimensions only affect the brief
-        # pre-connect render.
+        self._set_panel_bg(self.form_container, Assets.FORM_CZTV_BG,
+                           fallback_style=f"background-color: {Colors.WINDOW_BG};")
         self.uc_preview = UCPreview(320, 320, self.form_container)
         self.uc_preview.setGeometry(*Layout.PREVIEW)
+        self.uc_image_cut = self._place_hidden(
+            UCImageCut(self.form_container), (16, 88, 500, 702))
+        self.uc_video_cut = self._place_hidden(
+            UCVideoCut(self.form_container, app=self._app), (16, 88, 500, 702))
 
-        # Info module
-        self.uc_info_module = UCInfoModule(self.form_container)
-        self.uc_info_module.setGeometry(16, 16, 500, 70)
-        self.uc_info_module.setVisible(False)
-
-        # Image/video cutters
-        self.uc_image_cut = UCImageCut(self.form_container)
-        self.uc_image_cut.setGeometry(16, 88, 500, 702)
-        self.uc_image_cut.setVisible(False)
-
-        self.uc_video_cut = UCVideoCut(self.form_container)
-        self.uc_video_cut.setGeometry(16, 88, 500, 702)
-        self.uc_video_cut.setVisible(False)
-
-        # Mode tabs
-        self._create_mode_tabs()
-
-        # Theme panel stack
+    def _build_theme_panels(self) -> None:
+        """The panel stack: Local themes, Cloud backgrounds, Settings, Cloud
+        masks -- in the order the mode tabs index them."""
+        log.debug("_build_theme_panels")
         self.panel_stack = QStackedWidget(self.form_container)
         self.panel_stack.setGeometry(*Layout.PANEL_STACK)
 
@@ -1005,123 +1069,260 @@ class TRCCApp(QMainWindow):
         self._set_panel_bg(self.uc_theme_local, Assets.THEME_LOCAL_BG)
         self.panel_stack.addWidget(self.uc_theme_local)
 
-        # Cloud theme download path — wraps next/'s CloudThemeService so
-        # the legacy UCThemeWeb widget keeps its (theme_id, resolution,
-        # cache_dir) → str|None signature.
-        #
-        # IMPORTANT: download only.  Legacy splits "download" and "select"
-        # into two events: the worker thread downloads (no playback),
-        # then ``_on_download_complete`` auto-selects the now-cached
-        # tile through the normal click handler — which routes to
-        # ``LCDHandler.select_cloud_theme`` → ``LoadCloudTheme`` →
-        # ``PlayVideo``.  If the download path itself dispatches
-        # ``LoadCloudTheme``, playback starts twice and the cached
-        # tile's QMovie thumb never gets a chance to be the trigger.
-        _app_local = self._app
-
-        def _download_theme(theme_id: str, resolution: str, cache_dir: str) -> str | None:
-            del cache_dir  # next/ owns the cache path
-            from ...core.models import parse_resolution
-            try:
-                w, h = parse_resolution(resolution)
-            except ValueError:
-                log.warning("_download_theme: bad resolution %r", resolution)
-                return None
-            # ``DownloadCloudTheme``, not ``LoadCloudTheme`` — see the note
-            # above: this is the download half only.  The widget's resolution
-            # is already the ORIENTED catalog size (lcd_handler sets it from
-            # the same bw x bh the theme browser uses), which is what the
-            # cloud catalog is keyed by.
-            result = _app_local.dispatch(
-                DownloadCloudTheme(theme_id=theme_id, resolution=(w, h)),
-            )
-            if not result.ok:
-                log.warning("_download_theme: %s failed — %s",
-                            theme_id, result.message)
-                return None
-            log.info("_download_theme: %s cached at %s",
-                     theme_id, result.theme_path)
-            return result.theme_path
-
-        def _extract_theme(archive: str, dest: str) -> None:
-            del archive, dest  # CloudThemeService downloads-and-extracts atomically
-
-        self.uc_theme_web = UCThemeWeb(download_fn=_download_theme, extract_fn=_extract_theme)
+        self.uc_theme_web = UCThemeWeb(download_fn=self._download_theme)
         self._set_panel_bg(self.uc_theme_web, Assets.THEME_WEB_BG)
         self.panel_stack.addWidget(self.uc_theme_web)
 
-        self.uc_theme_setting = UCThemeSetting(ui_state=self._ui_state)
+        self.uc_theme_setting = UCThemeSetting(skin=gui_skin())
         self.panel_stack.addWidget(self.uc_theme_setting)
 
         self.uc_theme_mask = UCThemeMask(app=self._app)
+        self.uc_theme_mask.set_device_key(self._lcd_selection.key)
+        self._lcd_selection.changed.connect(self.uc_theme_mask.set_device_key)
         self._set_panel_bg(self.uc_theme_mask, Assets.THEME_MASK_BG)
         self.panel_stack.addWidget(self.uc_theme_mask)
 
-        # Activity sidebar
-        self.uc_activity_sidebar = UCActivitySidebar(self.form_container)
-        self.uc_activity_sidebar.setGeometry(532, 128, 250, 500)
-        self.uc_activity_sidebar.setVisible(False)
+    def _download_theme(self, theme_id: str, resolution: str,
+                        cache_dir: str) -> str | None:
+        """The Cloud backgrounds tab's download: keeps ``UCThemeWeb``'s
+        (theme_id, resolution, cache_dir) -> str | None signature.
 
-        # Bottom controls + title buttons
-        self._create_bottom_controls()
-        self._create_title_buttons()
-        self._apply_settings_backgrounds()
+        IMPORTANT: download only.  Legacy splits "download" and "select" into
+        two events: the worker thread downloads (no playback), then
+        ``_on_download_complete`` auto-selects the now-cached tile through the
+        normal click handler -- which routes to
+        ``LCDHandler.select_cloud_theme`` -> ``LoadCloudTheme`` ->
+        ``PlayVideo``.  If this dispatched ``LoadCloudTheme``, playback would
+        start twice and the cached tile's QMovie thumb would never get a
+        chance to be the trigger.
 
-        # About panel — gpu_list via the ListGpus Command (the sensor
-        # aggregator's GPUs as (key, name) tuples).  Legacy fed this from
-        # the enumerator's get_gpu_list(); the new tree's equivalent is the
-        # ListGpus Command (the new SensorEnumerator port exposes gpus(),
-        # not the legacy get_gpu_list — calling that left it always empty,
-        # so the About panel wrongly showed "No GPU detected").
+        The widget's resolution is already the ORIENTED catalog size
+        (lcd_handler sets it from the same bw x bh the theme browser uses),
+        which is what the cloud catalog is keyed by."""
+        del cache_dir  # the App owns the cache path
+        from ...core.models import parse_resolution
+        try:
+            w, h = parse_resolution(resolution)
+        except ValueError:
+            log.warning("_download_theme: bad resolution %r", resolution)
+            return None
+        result = self._app.dispatch(
+            DownloadCloudTheme(theme_id=theme_id, resolution=(w, h)),
+        )
+        if not result.ok:
+            log.warning("_download_theme: %s failed — %s",
+                        theme_id, result.message)
+            return None
+        log.info("_download_theme: %s cached at %s",
+                 theme_id, result.theme_path)
+        return result.theme_path
+
+    def _build_pages(self, central: QWidget) -> None:
+        """The pages that cover the form, each hidden until its button:
+        About, Thanks, Modules, the system-info dashboard and the LED panel.
+
+        About's GPU list comes from the ListGpus Command (the sensor
+        aggregator's GPUs as (key, name) tuples); the legacy
+        ``get_gpu_list()`` left it always empty, so the panel wrongly showed
+        "No GPU detected".  The dashboard and the LED panel ask the bus for
+        everything else (``GetSensorDashboard``, ``ListMemorySlots``,
+        ``ListDiskSensors``) -- this window holds no sensor or Platform port.
+        The LED panel's language is injected so it never reaches into _boot
+        for global settings."""
+        log.debug("_build_pages")
         gpus_result = self._app.dispatch(ListGpus())
         gpu_list: list[tuple[str, str]] = (
             [(g.key, g.name) for g in gpus_result.gpus]
             if gpus_result.ok else []
         )
-        self.uc_about = UCAbout(
-            parent=central, gpu_list=gpu_list,
-            app=self._app, ui_state=self._ui_state,
-        )
-        self.uc_about.setGeometry(*Layout.FORM_CONTAINER)
-        self.uc_about.setVisible(False)
+        self.uc_about = self._place_hidden(
+            UCAbout(parent=central, gpu_list=gpu_list,
+                    app=self._app, ui_state=self._ui_state),
+            Layout.FORM_CONTAINER)
+        # About -- inspired by, what TRCC does, thanks to the community.
+        self.uc_thanks = self._place_hidden(UCThanks(central),
+                                            Layout.FORM_CONTAINER)
+        # Modules -- every module, switched on or off.
+        self.uc_modules = self._place_hidden(
+            UCModules(self._app, self._bus, central), Layout.FORM_CONTAINER)
+        self.uc_system_info = self._place_hidden(
+            UCSystemInfo(self._app, parent=central), Layout.SYSINFO_PANEL)
+        self.uc_led_control = self._place_hidden(
+            UCLedControl(central,
+                         self._app.dispatch(ControlCenterSnapshot()).language,
+                         app=self._app),
+            Layout.FORM_CONTAINER)
 
-        # System info dashboard — takes the App and asks the bus for its
-        # layout (``GetSensorDashboard``).  It used to be handed a live
-        # ``SensorEnumerator`` plus a ``SysInfoConfig`` built here, which it
-        # then passed on to the sensor picker; both are gone, so nothing in
-        # this window holds a sensor port any more.
-        self.uc_system_info = UCSystemInfo(self._app, parent=central)
-        self.uc_system_info.setGeometry(*Layout.SYSINFO_PANEL)
-        self.uc_system_info.setVisible(False)
-
-        # LED panel — Platform port supplies the memory/disk probes.
-        # Language is injected (composition root) so the panel never reaches
-        # into _boot for global settings.
-        self.uc_led_control = UCLedControl(
-            central, self._app.dispatch(ControlCenterSnapshot()).language,
-            app=self._app)
-        self.uc_led_control.setGeometry(*Layout.FORM_CONTAINER)
-        self.uc_led_control.setVisible(False)
-        # Memory and disk both come off the bus now (``ListMemorySlots`` /
-        # ``ListDiskSensors``).  The panel is handed no Platform port at all.
-
-        # Form1 buttons
+    def _build_form1_buttons(self, central: QWidget) -> None:
+        """Form1's power (close) and help buttons."""
+        log.debug("_build_form1_buttons")
         self.form1_close_btn = create_image_button(
             central, *Layout.FORM1_CLOSE_BTN,
             Assets.BTN_POWER, Assets.BTN_POWER_HOVER, fallback_text="X")
-        self.form1_close_btn.setToolTip("Close")
+        say_tip(self.form1_close_btn, "Close")
         self.form1_close_btn.clicked.connect(self.close)
 
         self.form1_help_btn = create_image_button(
             central, *Layout.FORM1_HELP_BTN,
             Assets.BTN_HELP, None, fallback_text="?")
-        self.form1_help_btn.setToolTip("Help")
+        say_tip(self.form1_help_btn, "Help")
         self.form1_help_btn.clicked.connect(self._on_help_clicked)
 
-        self._create_i18n_overlays()
+    def _i18n_label(self, parent: QWidget, text: str, x: int, y: int, w: int,
+                    h: int, pt: int, key: str | None = None,
+                    bold: bool = False, color: str = 'white',
+                    wrap: bool = False, center: bool = False,
+                    module: str = "") -> QLabel:
+        """A text label over the skin; with *key*, re-translated when the
+        language changes (``_show_language``) -- in *module*'s own words
+        when it is a module's."""
+        log.debug("_i18n_label: %r key=%r", text, key)
+        y_offset = max(2, pt // 4)
+        lbl = QLabel(text, parent)
+        lbl.setGeometry(x, y - y_offset, w, h)
+        weight = " font-weight: bold;" if bold else ""
+        lbl.setStyleSheet(
+            f"color: {color}; font-family: 'Microsoft YaHei';"
+            f" font-size: {pt}pt;{weight} background: transparent;")
+        if wrap:
+            lbl.setWordWrap(True)
+        if center:
+            lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lbl.raise_()
+        self._i18n_labels.append((lbl, key, module))
+        return lbl
 
-    def _set_panel_bg(self, widget: QWidget, asset_name: str) -> None:
-        pix = set_background_pixmap(widget, asset_name)
+    # ── Module tabs and views ───────────────────────────────────────
+
+    def _sync_modules(self) -> None:
+        """What the modules that are on add to this window -- after a switch
+        in any UI, and once at start."""
+        on = {m.key for m in self._app.dispatch(ListModules()).modules
+              if m.enabled}
+        log.info("_sync_modules: on %s", sorted(on))
+        self._sync_module_tabs(on)
+        self._sync_module_views(on)
+
+    def _sync_module_views(self, on: set[str]) -> None:
+        """A sidebar button for each module that is on and adds a gui view
+        (``ui/gui/``'s ``VIEW``); the buttons of the rest hidden.  A view is
+        built the first time its module is on and kept -- and one showing
+        when its module goes off gives way to the home view."""
+        from .._module_faces import contribution
+
+        log.info("_sync_module_views: built %s", sorted(self._module_views))
+        for key in sorted(on - set(self._module_views)):
+            view_class = contribution(key, "gui", "VIEW", optional=True)
+            if view_class is not None:
+                self._add_module_view(key, view_class)
+        for key, button in self.uc_device.view_buttons.items():
+            button.setVisible(key in on)
+        if any(view.isVisible() for key, view in self._module_views.items()
+               if key not in on):
+            log.info("_sync_module_views: the view showing is off -- home")
+            self.uc_device.sensor_btn.click()
+
+    def _add_module_view(self, key: str,
+                         view_class: Callable[..., ModuleView]) -> None:
+        """Build module *key*'s view and its sidebar button -- neither when
+        every slot is taken (logged by the sidebar)."""
+        from ...core.i18n import tr
+
+        lang = self._app.dispatch(ControlCenterSnapshot()).language
+        cls = cast(type[ModuleView], view_class)
+        button = self.uc_device.add_view_button(
+            key, tr(cls.BUTTON_TEXT, lang), tr(cls.TOOLTIP, lang))
+        if button is None:
+            return
+        view = view_class(app=self._app, bridge=self._bus)
+        widget = cast(QWidget, view)
+        widget.setParent(self.uc_modules.parentWidget())
+        widget.setGeometry(*Layout.FORM_CONTAINER)
+        widget.setVisible(False)
+        # Built after the window's own Help and Close, so it would cover them:
+        # they stay on top, as they are on every built-in page.
+        self.form1_help_btn.raise_()
+        self.form1_close_btn.raise_()
+        self._module_views[key] = widget
+        view.set_language(lang)
+        log.info("_add_module_view: %s", key)
+
+    def _translate_view(self, key: str, view: QWidget, lang: str) -> None:
+        """Module *key*'s view and its button, in *lang*."""
+        from ...core.i18n import tr
+
+        log.debug("_translate_view: %s %s", key, lang)
+        module_view = cast(ModuleView, view)
+        button = self.uc_device.view_buttons[key]
+        button.setText(tr(module_view.BUTTON_TEXT, lang, key))
+        button.setToolTip(tr(module_view.TOOLTIP, lang, key))
+        module_view.set_language(lang)
+
+    def _sync_module_tabs(self, on: set[str]) -> None:
+        """A mode tab for each module that is on and adds a page
+        (``module_page``: ``ui/qt/``'s ``PAGE``, the one every GUI shows); the
+        tabs of the rest hidden.  A page is
+        built the first time its module is on and kept, so switching it back
+        on brings the same page -- and a page showing when its module goes
+        off gives way to Local themes."""
+        from .._module_faces import module_page
+
+        log.info("_sync_module_tabs: on %s, built %s", sorted(on),
+                 sorted(self._module_pages))
+        for key in sorted(on - set(self._module_pages)):
+            page_class = module_page(key)
+            if page_class is not None:
+                self._add_module_page(key, page_class)
+        for key, button in self._module_tabs.items():
+            button.setVisible(key in on)
+        shown = self.panel_stack.currentWidget()
+        if any(page is shown for key, page in self._module_pages.items()
+               if key not in on):
+            log.info("_sync_module_tabs: the page showing is off -- Local")
+            self._show_panel(0)
+
+    def _add_module_page(self, key: str,
+                         page_class: Callable[..., ModulePage]) -> None:
+        """Build module *key*'s page, its title and its tab in the next free
+        slot -- none when every slot is taken (logged)."""
+        from ...core.i18n import ONLINE_THEME_POS, tr
+
+        if len(self._module_tabs) >= len(Layout.TAB_MODULE_SLOTS):
+            log.warning("_add_module_page: no free tab slot for module %s", key)
+            return
+        lang = self._app.dispatch(ControlCenterSnapshot()).language
+        page = page_class(app=self._app, look=gui_module_look())
+        for event_type in page.EVENTS:
+            self._bus.forward(event_type, "settings_changed")
+        widget = cast(QWidget, page)
+        self._set_panel_bg(widget, Assets.THEME_WEB_BG)
+        index = self.panel_stack.addWidget(widget)
+        x, y, w, h, pt = ONLINE_THEME_POS
+        self._i18n_label(widget, tr(page.TITLE, lang, key), x, y, w, h, pt, page.TITLE,
+                         module=key)
+        x, y, w, h = Layout.TAB_MODULE_SLOTS[len(self._module_tabs)]
+        button = create_image_button(self.form_container, x, y, w, h,
+                                     page.TAB_IMAGE, page.TAB_IMAGE_ACTIVE,
+                                     checkable=True)
+        button.setToolTip(tr(page.TOOLTIP, lang, key))
+        button.setProperty('panel_idx', index)
+        button.clicked.connect(self._on_mode_button_clicked)
+        button.show()
+        self.mode_buttons.append(button)
+        self._module_tabs[key] = button
+        self._module_pages[key] = widget
+        page.set_language(lang)
+        page.set_device_key(self._lcd_selection.key)
+        self._lcd_selection.changed.connect(page.set_device_key)
+        log.info("_add_module_page: %s at panel %d, tab at %s", key, index, (x, y))
+
+    def _set_panel_bg(self, widget: QWidget, asset_name: str, *,
+                      width: int | None = None, height: int | None = None,
+                      fallback_style: str | None = None) -> None:
+        """*asset_name* as *widget*'s background, its pixmap kept alive."""
+        log.debug("_set_panel_bg: %s on %s", asset_name, type(widget).__name__)
+        pix = set_background_pixmap(widget, asset_name, width=width,
+                                    height=height, fallback_style=fallback_style)
         if pix:
             self._pixmap_refs.append(pix)
 
@@ -1138,7 +1339,7 @@ class TRCCApp(QMainWindow):
             btn = create_image_button(
                 self.form_container, x, y, w, h,
                 normal_img, active_img, checkable=True)
-            btn.setToolTip(tooltip)
+            say_tip(btn, tooltip)
             btn.setProperty('panel_idx', panel_idx)
             btn.clicked.connect(self._on_mode_button_clicked)
             self.mode_buttons.append(btn)
@@ -1155,7 +1356,7 @@ class TRCCApp(QMainWindow):
             "QComboBox::drop-down { border: none; width: 20px; }"
             "QComboBox QAbstractItemView { background-color: #2A2A2A; color: white;"
             " selection-background-color: #4A6FA5; }")
-        self.rotation_combo.setToolTip("LCD rotation")
+        say_tip(self.rotation_combo, "LCD rotation")
         self.rotation_combo.currentIndexChanged.connect(self._on_rotation_change)
 
         # Device fingerprint line — name · vid:pid · FBL/PM/SUB, selectable so
@@ -1169,27 +1370,22 @@ class TRCCApp(QMainWindow):
         self.device_info_label.setWordWrap(True)
         self.device_info_label.setStyleSheet(
             "QLabel { color: #9AA0A6; font-family: monospace; font-size: 10px; }")
-        self.device_info_label.setToolTip("Device fingerprint (selectable)")
+        say_tip(self.device_info_label, "Device fingerprint (selectable)")
 
-        from ...core.registry import BRIGHTNESS_STEPS
-        self._ldd_pixmaps: dict = {}
-        for i, percent in enumerate(BRIGHTNESS_STEPS, start=1):
-            pix = Assets.load_pixmap(f'app_brightness_{i}.png')
-            if not pix.isNull():
-                self._ldd_pixmaps[i] = pix        # split mode key (1-3)
-                self._ldd_pixmaps[percent] = pix  # brightness key (25/50/100)
-
-        self.ldd_btn = QPushButton(self.form_container)
-        self.ldd_btn.setGeometry(*Layout.BRIGHTNESS_BTN)
-        self.ldd_btn.setToolTip("Cycle brightness (Low / Medium / High)")
-        self.ldd_btn.clicked.connect(self._on_ldd_click)
-        self._update_ldd_icon()
+        # The C#'s brightness slider (``UCScrollB``).  This spot held its
+        # HIDDEN dynamic-island button, repurposed as a 3-step brightness
+        # cycle; ``uc_brightness`` says why that was wrong.
+        self.uc_brightness = UCBrightness(self.form_container)
+        self.uc_brightness.setGeometry(*Layout.BRIGHTNESS_SLIDER)
+        say_tip(self.uc_brightness, "Brightness")
+        self.uc_brightness.changed.connect(self._on_brightness_changed)
+        self._show_brightness()
 
         self.theme_name_input = QLineEdit(self.form_container)
         self.theme_name_input.setGeometry(*Layout.THEME_NAME_INPUT)
         self.theme_name_input.setText("Theme1")
         self.theme_name_input.setMaxLength(10)
-        self.theme_name_input.setToolTip("Theme name for saving")
+        say_tip(self.theme_name_input, "Theme name for saving")
         self.theme_name_input.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.theme_name_input.setStyleSheet(
             "background-color: #232227; color: white; border: none;"
@@ -1198,16 +1394,8 @@ class TRCCApp(QMainWindow):
             QRegularExpressionValidator(QRE(r'[^/\\:*?"<>|\x00-\x1f]+')))
 
         self.save_btn = self._icon_btn(*Layout.SAVE_BTN, Assets.BTN_SAVE, "S")
-        self.save_btn.setToolTip("Save theme")
+        say_tip(self.save_btn, "Save theme")
         self.save_btn.clicked.connect(self._on_save_clicked)
-
-        self.export_btn = self._icon_btn(*Layout.EXPORT_BTN, Assets.BTN_EXPORT, "Exp")
-        self.export_btn.setToolTip("Export theme to file")
-        self.export_btn.clicked.connect(self._on_export_clicked)
-
-        self.import_btn = self._icon_btn(*Layout.IMPORT_BTN, Assets.BTN_IMPORT, "Imp")
-        self.import_btn.setToolTip("Import theme from file")
-        self.import_btn.clicked.connect(self._on_import_clicked)
 
     def _icon_btn(self, x: int, y: int, w: int, h: int,
                   icon_name: str, fallback_text: str) -> QPushButton:
@@ -1227,26 +1415,14 @@ class TRCCApp(QMainWindow):
     def _create_title_buttons(self) -> None:
         help_btn = create_image_button(
             self.form_container, *Layout.HELP_BTN, Assets.BTN_HELP, None, fallback_text="?")
-        help_btn.setToolTip("Help")
+        say_tip(help_btn, "Help")
         help_btn.clicked.connect(self._on_help_clicked)
 
         close_btn = create_image_button(
             self.form_container, *Layout.CLOSE_BTN,
             Assets.BTN_POWER, Assets.BTN_POWER_HOVER, fallback_text="X")
-        close_btn.setToolTip("Close")
+        say_tip(close_btn, "Close")
         close_btn.clicked.connect(self.close)
-
-    def _apply_settings_backgrounds(self) -> None:
-        s = self.uc_theme_setting
-        for panel, bg_name in [
-            (s.mask_panel, 'settings_background.png'),
-            (s.background_panel, 'settings_background.png'),
-            (s.screencast_panel, 'settings_background.png'),
-            (s.video_panel, 'settings_background.png'),
-            (s.overlay_grid, 'settings_overlay.png'),
-            (s.color_panel, 'settings_params.png'),
-        ]:
-            self._set_panel_bg(panel, bg_name)
 
     # ── i18n overlays ───────────────────────────────────────────────
 
@@ -1264,24 +1440,15 @@ class TRCCApp(QMainWindow):
             ABOUT_UNIT_POS,
             ABOUT_UPDATE_POS,
             ABOUT_VERSION_POS,
-            BACKGROUND_LOAD_IMG_POS,
-            BACKGROUND_LOAD_VIDEO_POS,
             DISPLAY_ANGLE_POS,
-            EXPORT_IMPORT_POS,
             GALLERY_TAB_FONT,
             GALLERY_TAB_H,
             GALLERY_TAB_Y,
             GALLERY_TITLE_POS,
+            LOCAL_GAME_CPU_POS,
+            LOCAL_GAME_CPU_TEXT,
             LOCAL_THEME_POS,
-            MASK_DESC_POS,
-            MASK_LOAD_POS,
-            MASK_UPLOAD_POS,
-            MEDIA_PLAYER_LOAD_POS,
             ONLINE_THEME_POS,
-            OVERLAY_GRID_HINT_POS,
-            PARAM_COLOUR_POS,
-            PARAM_COORDINATE_POS,
-            PARAM_FONT_POS,
             SAVE_AS_POS,
             TITLE_BAR_POS,
             TITLE_BAR_TEXT,
@@ -1289,26 +1456,10 @@ class TRCCApp(QMainWindow):
         )
         lang = self._app.dispatch(ControlCenterSnapshot()).language
         log.info("_create_i18n_overlays: lang=%s", lang)
-        self._i18n_labels: list[tuple[QLabel, str | None]] = []
+        #: Each label, its English, and the module whose words it is ("" for TRCC's).
+        self._i18n_labels: list[tuple[QLabel | QPushButton, str | None, str]] = []
 
-        def _lbl(parent: QWidget, text: str, x: int, y: int, w: int, h: int,
-                 pt: int, key: str | None = None,
-                 bold: bool = False, color: str = 'white',
-                 wrap: bool = False, center: bool = False) -> QLabel:
-            y_offset = max(2, pt // 4)
-            lbl = QLabel(text, parent)
-            lbl.setGeometry(x, y - y_offset, w, h)
-            weight = " font-weight: bold;" if bold else ""
-            lbl.setStyleSheet(
-                f"color: {color}; font-family: 'Microsoft YaHei';"
-                f" font-size: {pt}pt;{weight} background: transparent;")
-            if wrap:
-                lbl.setWordWrap(True)
-            if center:
-                lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            lbl.raise_()
-            self._i18n_labels.append((lbl, key))
-            return lbl
+        _lbl = self._i18n_label
 
         x, y, w, h, pt = TITLE_BAR_POS
         _lbl(self.form_container, TITLE_BAR_TEXT, x, y, w, h, pt, bold=True, color='#434343')
@@ -1316,59 +1467,31 @@ class TRCCApp(QMainWindow):
         for key, pos in [
             ('Display Angle', DISPLAY_ANGLE_POS),
             ('Save As', SAVE_AS_POS),
-            ('Export/Import', EXPORT_IMPORT_POS),
         ]:
             x, y, w, h, pt = pos
             _lbl(self.form_container, tr(key, lang), x, y, w, h, pt, key)
 
-        grid = self.uc_theme_setting.data_table
-        x, y, w, h, pt = OVERLAY_GRID_HINT_POS
-        _lbl(grid, tr('Double-click to delete card', lang), x, y, w, h, pt,
-             'Double-click to delete card')
-
-        rpanel = self.uc_theme_setting.right_stack
-        for key, pos in [
-            ('Coordinate', PARAM_COORDINATE_POS),
-            ('Font', PARAM_FONT_POS),
-            ('Colour', PARAM_COLOUR_POS),
-        ]:
-            x, y, w, h, pt = pos
-            _lbl(rpanel, tr(key, lang), x, y, w, h, pt, key)
-
+        # The Settings panel's words are its own, as in every GUI.
         s = self.uc_theme_setting
-        s.mask_panel.set_title(tr('Layer Mask', lang))
-        s.background_panel.set_title(tr('Background', lang))
-        s.screencast_panel.set_title(tr('Screencast', lang))
-        s.video_panel.set_title(tr('Media Player', lang))
+        s.set_language(lang)
+        self.uc_thanks.set_title(tr('About', lang))
+        self.uc_modules.set_title(tr('Modules', lang))
+        # The Control Center's top bar: its name, then Modules and About.
+        for widget, key in ((self.uc_about.title_label, 'Control Center'),
+                            (self.uc_about.modules_link, 'Modules'),
+                            (self.uc_about.about_link, 'About')):
+            widget.setText(tr(key, lang))
+            self._i18n_labels.append((widget, key, ""))
         self._i18n_panel_tables = [
-            (s.mask_panel, 'Layer Mask'),
-            (s.background_panel, 'Background'),
-            (s.screencast_panel, 'Screencast'),
-            (s.video_panel, 'Media Player'),
+            (self.uc_thanks, 'About'),
+            (self.uc_modules, 'Modules'),
         ]
-
-        mp = s.mask_panel
-        x, y, w, h, pt = MASK_LOAD_POS
-        _lbl(mp, tr('Masks', lang), x, y, w, h, pt, 'Masks', center=True)
-        x, y, w, h, pt = MASK_UPLOAD_POS
-        _lbl(mp, tr('Upload', lang), x, y, w, h, pt, 'Upload', center=True)
-        x, y, w, h, pt = MASK_DESC_POS
-        _lbl(mp, tr('PNG format, resolution must not exceed screen resolution', lang),
-             x, y, w, h, pt,
-             'PNG format, resolution must not exceed screen resolution', wrap=True)
-
-        bp = s.background_panel
-        for key, pos in [('Load Image', BACKGROUND_LOAD_IMG_POS),
-                         ('Load Video', BACKGROUND_LOAD_VIDEO_POS)]:
-            x, y, w, h, pt = pos
-            _lbl(bp, tr(key, lang), x, y, w, h, pt, key)
-
-        vp = s.video_panel
-        x, y, w, h, pt = MEDIA_PLAYER_LOAD_POS
-        _lbl(vp, tr('Load Video', lang), x, y, w, h, pt, 'Load Video')
 
         x, y, w, h, pt = LOCAL_THEME_POS
         _lbl(self.uc_theme_local, tr('Local Theme', lang), x, y, w, h, pt, 'Local Theme')
+        x, y, w, h, pt = LOCAL_GAME_CPU_POS
+        _lbl(self.uc_theme_local, LOCAL_GAME_CPU_TEXT, x, y, w, h, pt,
+             color='#b3b3b3')
 
         x, y, w, h, pt = ONLINE_THEME_POS
         _lbl(self.uc_theme_mask, tr('Cloud Masks', lang), x, y, w, h, pt, 'Cloud Masks')
@@ -1427,15 +1550,11 @@ class TRCCApp(QMainWindow):
             "QComboBox QAbstractItemView { background: #2A2A2A; color: white;"
             " selection-background-color: #3A3A3A; }")
         lang_combo.raise_()
+        self._lang_combo = lang_combo
 
         def _on_preview_lang(index: int) -> None:
-            new_lang = lang_combo.itemData(index)
-            for lbl, key in self._i18n_labels:
-                if key is not None:
-                    lbl.setText(tr(key, new_lang))
-            for panel, key in self._i18n_panel_tables:
-                panel.set_title(tr(key, new_lang))
-            self.uc_about._on_lang_clicked(new_lang)
+            # The labels change when the App says so (``_show_language``).
+            self.uc_about._on_lang_clicked(lang_combo.itemData(index))
 
         lang_combo.currentIndexChanged.connect(_on_preview_lang)
 
@@ -1453,11 +1572,11 @@ class TRCCApp(QMainWindow):
             self._show_panel(panel_idx)
 
     def _show_panel(self, index: int) -> None:
+        log.info("_show_panel: %d", index)
         self.panel_stack.setCurrentIndex(index)
-        panel_to_button = {0: 0, 1: 2, 2: 3, 3: 1}
-        active_btn = panel_to_button.get(index, 0)
-        for i, btn in enumerate(self.mode_buttons):
-            btn.setChecked(i == active_btn)
+        # Each tab carries the panel it opens, so no second table can drift.
+        for btn in self.mode_buttons:
+            btn.setChecked(btn.property('panel_idx') == index)
         if index != 2:
             self.uc_activity_sidebar.setVisible(False)
 
@@ -1470,6 +1589,18 @@ class TRCCApp(QMainWindow):
     def _on_about_clicked(self) -> None:
         log.info("_on_about_clicked")
         self._show_view('about')
+
+    def _on_thanks_clicked(self) -> None:
+        log.info("_on_thanks_clicked")
+        self._show_view('thanks')
+
+    def _on_modules_clicked(self) -> None:
+        log.info("_on_modules_clicked")
+        self._show_view('modules')
+
+    def _on_view_clicked(self, key: str) -> None:
+        log.info("_on_view_clicked: %s", key)
+        self._show_view(f"module:{key}")
 
     # ── Download status slots ───────────────────────────────────────
 
@@ -1508,6 +1639,10 @@ class TRCCApp(QMainWindow):
             self._active_key = ''  # allow re-selecting same device on return
         self.form_container.setVisible(view == 'form')
         self.uc_about.setVisible(view == 'about')
+        self.uc_thanks.setVisible(view == 'thanks')
+        self.uc_modules.setVisible(view == 'modules')
+        for key, module_view in self._module_views.items():
+            module_view.setVisible(view == f"module:{key}")
         self.uc_system_info.setVisible(view == 'sysinfo')
         self.uc_led_control.setVisible(view == 'led')
         self.uc_activity_sidebar.setVisible(False)
@@ -1525,11 +1660,15 @@ class TRCCApp(QMainWindow):
 
     def _connect_view_signals(self) -> None:
         self.uc_device.device_selected.connect(self._on_device_widget_clicked)
+        self.uc_device.device_clicked.connect(self._on_device_picked)
         self.uc_device.home_clicked.connect(self._on_home_clicked)
         self.uc_device.about_clicked.connect(self._on_about_clicked)
+        self.uc_device.view_clicked.connect(self._on_view_clicked)
 
         self.uc_theme_local.theme_selected.connect(self._on_local_theme_clicked)
         self.uc_theme_local.delete_requested.connect(self._on_delete_theme)
+        self.uc_theme_local.export_requested.connect(self._on_export_clicked)
+        self.uc_theme_local.import_requested.connect(self._on_import_clicked)
         self.uc_theme_local.delegate.connect(self._on_local_delegate)
         self.uc_theme_web.theme_selected.connect(self._on_cloud_theme_clicked)
         self.uc_theme_web.download_started.connect(self._on_theme_download_started)
@@ -1539,29 +1678,30 @@ class TRCCApp(QMainWindow):
         self.uc_theme_mask.download_finished.connect(self._on_mask_download_finished)
 
         self.uc_preview.delegate.connect(self._on_preview_delegate)
+        # A file dropped on the preview: what its picker would do (#265).
+        self._file_drop = FileDropTarget(self.uc_preview)
+        self._file_drop.dropped.connect(self._on_file_dropped)
+        self._file_drop.refused.connect(self.uc_preview.set_status)
         self.uc_preview.element_drag_start.connect(self._on_drag_start)
         self.uc_preview.element_drag_move.connect(self._on_drag_move)
         self.uc_preview.element_drag_end.connect(self._on_drag_end_noop)
         self.uc_preview.element_nudge.connect(self._on_nudge)
-        self._drag_origin_x = 0
-        self._drag_origin_y = 0
-        self._drag_elem_x = 0
-        self._drag_elem_y = 0
+        #: The element held under the pointer, while one is.
+        self._drag: ElementDrag | None = None
 
         self.uc_theme_setting.background_changed.connect(self._on_background_toggle)
         self.uc_theme_setting.screencast_changed.connect(self._on_screencast_toggle)
         self.uc_theme_setting.delegate.connect(self._on_settings_delegate)
-        self.uc_theme_setting.format_pref_changed.connect(self._on_format_pref_changed)
         self.uc_theme_setting.add_panel.hardware_requested.connect(
             self._on_overlay_add_requested)
         self.uc_theme_setting.add_panel.element_added.connect(self._on_element_added)
         self.uc_theme_setting.overlay_grid.toggle_changed.connect(self._on_overlay_toggle)
-        self.uc_theme_setting.overlay_grid.element_selected.connect(self._on_element_flash)
-        self.uc_theme_setting.screencast_params_changed.connect(self._screencast.set_params)
-        self.uc_theme_setting.screencast_panel.border_toggled.connect(self._screencast.set_border)
         self.uc_theme_setting.screencast_panel.audio_toggled.connect(
             self._on_screencast_audio_toggled)
-        self.uc_theme_setting.capture_requested.connect(self._on_capture_requested)
+        self.uc_theme_setting.screencast_panel.region_edited.connect(
+            self._on_screencast_region_edited)
+        self.uc_theme_setting.screencast_panel.border_toggled.connect(
+            self._on_screencast_border_toggled)
         self.uc_theme_setting.eyedropper_requested.connect(self._on_eyedropper_requested)
 
         self.uc_image_cut.image_cut_done.connect(self._on_image_cut_done)
@@ -1574,9 +1714,12 @@ class TRCCApp(QMainWindow):
         self.uc_about.close_requested.connect(self._on_about_close_requested)
         self.uc_about.language_changed.connect(self._set_language)
         self.uc_about.temp_unit_changed.connect(self._on_temp_unit_changed)
+        self.uc_theme_setting.temp_unit_changed.connect(self._on_temp_unit_changed)
         self.uc_about.hdd_toggle_changed.connect(self._on_hdd_toggle_changed)
         self.uc_about.refresh_changed.connect(self._on_refresh_changed)
         self.uc_about.gpu_changed.connect(self._on_gpu_changed)
+        self.uc_about.about_requested.connect(self._on_thanks_clicked)
+        self.uc_about.modules_requested.connect(self._on_modules_clicked)
 
     # ── Device Selection ────────────────────────────────────────────
 
@@ -1586,6 +1729,12 @@ class TRCCApp(QMainWindow):
         log.debug("_on_device_widget_clicked: path=%s", path)
         if path:
             self._activate_device(path)
+
+    def _on_device_picked(self, device_info: dict) -> None:
+        """The user pressed a device button: a returning device must not
+        take the screen back from their choice."""
+        log.debug("_on_device_picked: %s", device_info.get('path'))
+        self._choice.picked(device_info.get('path', ''))
 
     def _on_about_close_requested(self) -> None:
         """Close button on About/Control Center panel — return to form view."""
@@ -1657,10 +1806,8 @@ class TRCCApp(QMainWindow):
         if isinstance(handler, LCDHandler):
             log.debug("_on_handshake_done: handler is_configured=%r", handler.is_configured)
             if not handler.is_configured:
-                handler.apply_device_config(key, w, h)
-                self._update_ldd_icon()
-                if self._ui_state.state.show_info_module:
-                    self.uc_info_module.setVisible(True)
+                self._configure(handler, key, w, h,
+                                on_screen=key == self._active_key)
             else:
                 log.debug("_on_handshake_done: skipping apply_device_config — already initialized")
 
@@ -1727,6 +1874,45 @@ class TRCCApp(QMainWindow):
             h = self._active_lcd()
             if h:
                 h.on_slideshow_delegate()
+        elif cmd == UCThemeLocal.CMD_GAME_MODE:
+            h = self._active_lcd()
+            if h:
+                h.on_game_mode_delegate(data)
+
+    def _on_export_clicked(self) -> None:
+        """The C#'s export: a ``.tr`` named after the theme-name box
+        (``FormCZTV.buttonDaoChu_Click``); our zip keeps a video background."""
+        h = self._active_lcd()
+        log.info("_on_export_clicked: device=%s",
+                 h.device_key if h else None)
+        if h is None:
+            return
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Export Theme", f"{self.theme_name_input.text()}.tr",
+            "Theme files (*.tr);;TRCC theme archive (*.zip)")
+        if not path:
+            return
+        # A native dialog does not add the filter's extension, and the
+        # extension is what picks the format.
+        target = Path(path)
+        if target.suffix.lower() not in (".tr", ".zip"):
+            target = target.with_name(
+                target.name + (".zip" if "zip" in chosen else ".tr"))
+        h.export_theme(target)
+
+    def _on_import_clicked(self) -> None:
+        """The C#'s import: the theme lands on the panel
+        (``FormCZTV.buttonDaoRu_Click``)."""
+        h = self._active_lcd()
+        log.info("_on_import_clicked: device=%s",
+                 h.device_key if h else None)
+        if h is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Theme", "",
+            "Theme files (*.tr *.zip);;All Files (*)")
+        if path:
+            h.import_theme(Path(path))
 
     def _on_delete_theme(self, theme_info: Any) -> None:
         log.info("_on_delete_theme")
@@ -1739,8 +1925,9 @@ class TRCCApp(QMainWindow):
             return
         # Delete via the Command — the FS removal happens in the service,
         # confined to the user-content tree (shipped themes are refused), so
-        # the View does no filesystem work.  Then re-list through ListThemes
-        # and forget the name from the slideshow. (#theme-collision)
+        # the View does no filesystem work.  The grid re-lists on the
+        # ThemeDeleted that follows; forget the name from the slideshow.
+        # (#theme-collision)
         result = self._app.dispatch(DeleteTheme(path=Path(theme_info.path)))
         if not result.ok:
             self.uc_preview.set_status(result.message)
@@ -1748,7 +1935,6 @@ class TRCCApp(QMainWindow):
         self.uc_theme_local.forget_slideshow_theme(theme_info.name)
         h = self._active_lcd()
         if h is not None:
-            h.refresh_themes()
             # The Command dropped the scene cache for every device showing
             # this theme and reports which — so the panel only has to blank
             # the preview when the device it is displaying was one of them.
@@ -1768,13 +1954,7 @@ class TRCCApp(QMainWindow):
                 self._on_load_video_clicked()
             case UCThemeSetting.CMD_MASK_TOGGLE | UCThemeSetting.CMD_MASK_VISIBILITY:
                 if h:
-                    # ``SetMaskVisible`` persists the toggle, invalidates
-                    # the scene cache, and publishes ``MaskVisibilityChanged``
-                    # — ``DeviceRenderObserver`` picks that up and schedules
-                    # a render.  No direct ``_render_and_send`` needed.
-                    self._app.dispatch(SetMaskVisible(
-                        key=h.device_key, visible=bool(info),
-                    ))
+                    self._settings.set_mask_visible(h.device_key, bool(info))
             case UCThemeSetting.CMD_MASK_UPLOAD:
                 self._on_mask_upload_clicked()
             case UCThemeSetting.CMD_MASK_POSITION:
@@ -1784,19 +1964,18 @@ class TRCCApp(QMainWindow):
                 self._show_panel(3)
             case UCThemeSetting.CMD_VIDEO_LOAD:
                 self._on_media_player_load_clicked()
+            case UCThemeSetting.CMD_VIDEO_URL:
+                self._on_media_player_url_clicked()
             case 51:
                 self._show_panel(1)
             case UCThemeSetting.CMD_VIDEO_TOGGLE:
                 self._on_video_display_toggle(info)
             case UCThemeSetting.CMD_OVERLAY_CHANGED:
                 if h:
-                    # ``_on_elements_changed`` now dispatches the next/ element
-                    # LIST (id + flat font); ``on_overlay_changed`` accepts
-                    # list or dict.  Gating on dict-only here silently dropped
-                    # every edit (colour/drag) — the list fell to ``{}``.
-                    h.on_overlay_changed(
-                        info if isinstance(info, (dict, list)) else {},
-                    )
+                    # One element edit, waiting for this panel's key.
+                    h.on_overlay_edit(info)
+            case UCThemeSetting.CMD_COLOR_REMEMBER:
+                self._remember_color(info)
 
     def _on_preview_delegate(self, cmd: Any, info: Any, data: Any) -> None:
         log.info("_on_preview_delegate")
@@ -1814,17 +1993,61 @@ class TRCCApp(QMainWindow):
 
     # ── Background / Screencast / Video Toggles ─────────────────────
 
+    def _show_cast(self) -> None:
+        """Show the selected device's Settings panel -- its cast state with
+        the rest, from the one ``SettingsView``; sends nothing."""
+        log.debug("_show_cast: %s", self._active_key)
+        if (h := self._active_lcd()) is not None:
+            h.show_theme_settings()
+
+    def _on_screencast_region_edited(self, x: int, y: int, w: int, h: int) -> None:
+        """The user finished editing the region -- the App stores it, and a
+        running cast follows it."""
+        log.info("_on_screencast_region_edited: %s (%d,%d %dx%d)",
+                 self._active_key, x, y, w, h)
+        if self._active_key:
+            self._show_region_result(
+                self._settings.set_region(self._active_key, (x, y, w, h)))
+
+    def _on_screencast_border_toggled(self, hide: bool) -> None:
+        """The border button -- the App's flag, sent with the App's region.
+
+        Where no frame can be shown (Wayland) it picks a region instead, and
+        the button's own toggle is undone: no flag changed.
+        """
+        log.info("_on_screencast_border_toggled: %s hide=%s frames=%s",
+                 self._active_key, hide, self._viewfinders.enabled)
+        if not self._viewfinders.enabled:
+            if self._active_key:
+                open_picker(self).region_selected.connect(
+                    partial(store_picked_region, self._app, self._active_key))
+            self._show_cast()
+            return
+        if self._active_key and (
+                result := self._settings.set_hide_border(self._active_key, hide)):
+            self._show_region_result(result)
+
+    def _show_region_result(self, result: Any) -> None:
+        """A region edit's answer: a refusal shows, and the panel re-reads."""
+        log.debug("_show_region_result: %s", result.message)
+        if not result.ok:
+            self.uc_preview.set_status(f"Screencast: {result.message}")
+            self._show_cast()
+
+    def _on_bus_cast_changed(self, event: ScreencastStarted | ScreencastStopped) -> None:
+        """A cast started or stopped in any UI -- redraw if it is ours."""
+        log.info("_on_bus_cast_changed: %s %s (showing %s)",
+                 type(event).__name__, event.key, self._active_key)
+        if event.key == self._active_key:
+            self._show_cast()
+        self._follow_sources(event.key)
+
     def _on_background_toggle(self, enabled: bool) -> None:
         log.info("_on_background_toggle: enabled=%s", enabled)
         h = self._active_lcd()
         if not h:
             return
-        if enabled and self._screencast.active:
-            # User flipped to the theme-bg panel while a screencast was
-            # running — tear it down through the bus so daemon/CLI/API
-            # observers see the same transition the GUI just made.
-            self._app.dispatch(StopScreencast(key=h.device_key))
-        h.on_background_toggle(enabled)
+        self._settings.show_background(h.device_key, enabled)
 
     def _on_screencast_toggle(self, enabled: bool) -> None:
         log.info("_on_screencast_toggle: enabled=%s", enabled)
@@ -1838,16 +2061,9 @@ class TRCCApp(QMainWindow):
             # playback (via its internal ``StopVideo``) — bundling that
             # here would duplicate the call.
             h.deactivate()
-            h.is_background_active = False
-            w, hw = h.lcd_size
-            # LCD scaling target stays a direct setter: it's a Qt-only
-            # render hint, not a session-lifecycle fact.
-            self._screencast.set_lcd_size(w, hw)
-            x, y, sw, sh = self._screencast.params
-            result = self._app.dispatch(StartScreencast(
-                key=h.device_key, x=x, y=y, w=sw, h=sh,
-                audio=self._screencast.audio_enabled,
-            ))
+            panel = self.uc_theme_setting.screencast_panel
+            result = self._settings.start_cast(h.device_key, panel.values(),
+                                               panel.audio_on)
             if not result.ok:
                 log.warning(
                     "_on_screencast_toggle: StartScreencast failed: %s",
@@ -1856,7 +2072,7 @@ class TRCCApp(QMainWindow):
                 self.uc_preview.set_status(f"Screencast: {result.message}")
                 return
         else:
-            self._app.dispatch(StopScreencast(key=h.device_key))
+            self._settings.stop_cast(h.device_key)
         self.uc_preview.set_status(f"Screencast: {'On' if enabled else 'Off'}")
 
     def _on_screencast_audio_toggled(self, enabled: bool) -> None:
@@ -1870,20 +2086,18 @@ class TRCCApp(QMainWindow):
         that only this window could see, which is why a CLI or API screencast
         with ``audio=True`` never produced a bar.
 
-        Off-session it is just a flag; ``_on_screencast_toggle`` reads it when
-        the cast starts.
+        Off-session it is just the panel's button; ``_on_screencast_toggle``
+        reads it when the cast starts.  On-session it re-issues the SELECTED
+        device's own cast -- its live region, from the App -- so a cast another
+        UI started on a different device is never touched or copied.
         """
         log.info("_on_screencast_audio_toggled: enabled=%s", enabled)
-        self._screencast.set_audio_enabled(enabled)
         h = self._active_lcd()
-        if not (h and self._screencast.active):
-            log.debug("_on_screencast_audio_toggled: no live session — "
-                      "flag stored for the next start")
+        result = self._settings.set_cast_audio(h.device_key, enabled) if h else None
+        if result is None:
+            log.debug("_on_screencast_audio_toggled: no live session on the "
+                      "selected device — applies at the next start")
             return
-        x, y, w, sh = self._screencast.params
-        result = self._app.dispatch(StartScreencast(
-            key=h.device_key, x=x, y=y, w=w, h=sh, audio=enabled,
-        ))
         if not result.ok:
             log.warning("_on_screencast_audio_toggled: re-issue failed: %s",
                         result.message)
@@ -1894,23 +2108,7 @@ class TRCCApp(QMainWindow):
         if not h:
             return
         if not enabled:
-            # Turning the "video" mode panel OFF — clear the override
-            # video, then re-load the persisted theme so the device
-            # shows the theme's bundled bg (image, or its own video).
-            # StopVideo's VideoStopped event already stops the timer
-            # through the bus_bridge observer chain.
-            if h.has_video_playback:
-                self._app.dispatch(StopVideo(key=h.device_key))
-                self.uc_preview.set_playing(False)
-                self.uc_preview.show_video_controls(False)
-            if (last_path := h.current_theme_path):
-                h.select_theme_from_path(Path(last_path))
-
-    def _on_screencast_frame(self, image: Any) -> None:
-        log.info("_on_screencast_frame")
-        h = self._active_lcd()
-        if h:
-            h.on_screencast_frame(image)
+            self._settings.stop_media(h.device_key)
 
     # ── File Dialogs ────────────────────────────────────────────────
 
@@ -1925,7 +2123,9 @@ class TRCCApp(QMainWindow):
         if path and h:
             w, hw = h.lcd_size
             self.uc_video_cut.set_resolution(w, hw)
-            self.uc_video_cut.load_video(path)
+            # The App probes it, as qtgui's trimmer asks -- a window ran ffprobe.
+            self.uc_video_cut.load_video(
+                path, self._app.dispatch(ProbeVideoDuration(path=Path(path))))
             self._show_cutter('video')
 
     def _on_media_player_load_clicked(self) -> None:
@@ -1938,27 +2138,35 @@ class TRCCApp(QMainWindow):
         h = self._active_lcd()
         if not path or not h:
             return
-        if self._screencast.active:
-            self._app.dispatch(StopScreencast(key=h.device_key))
-        h.is_background_active = False
-        # ``SetBackground`` persists the pick as the device's background
-        # override THEN delegates to ``PlayVideo`` (decode, populate
-        # MediaService playback, publish ``VideoStarted`` so the handler's
-        # timer observer takes over) — without the persist step a later
-        # ``SaveTheme`` has no override to bake in and the saved theme
-        # reloads without this video.  Overlay-off is part of "play
-        # arbitrary video" UX — disable through the Command bus so
-        # persistence + render chain stays in sync.
-        self._app.dispatch(EnableOverlay(key=h.device_key, enabled=False))
-        result = self._app.dispatch(SetBackground(
-            key=h.device_key, path=Path(path),
-        ))
-        if not result.ok:
-            self.uc_preview.set_status(f"Error: {result.message}")
+        self._play_media_file(h, path)
+
+    def _play_media_file(self, h: Any, path: str) -> None:
+        """The media player plays *path* -- from its picker, or dropped on the
+        preview (#265)."""
+        log.info("_play_media_file: %s on %s", path, h.device_key)
+        # The media player's Command, as the CLI's and the API's: the App
+        # records it AS a media player (save, restore, every UI's switch) and
+        # ends a running cast itself.  This window used to play it as a
+        # background and switch the overlay off, which the C# never does.
+        result = self._settings.play_media(h.device_key, path)
+        self.uc_preview.set_status(
+            f"Playing: {Path(path).name}" if result.ok
+            else f"Error: {result.message}")
+
+    def _on_media_player_url_clicked(self) -> None:
+        """The media player's web source: an address, played live by the App."""
+        from ...core.i18n import tr
+        h = self._active_lcd()
+        url, accepted = QInputDialog.getText(
+            self, tr("Web Video", self._lang_combo.currentData() or "en"),
+            "An http, https or rtsp address (a video file or a live stream):")
+        url = url.strip()
+        log.info("_on_media_player_url_clicked: accepted=%s url=%r", accepted, url)
+        if not (accepted and url and h):
             return
-        self.uc_preview.set_playing(True)
-        self.uc_preview.show_video_controls(True)
-        self.uc_preview.set_status(f"Playing: {Path(path).name}")
+        result = self._settings.play_media(h.device_key, url)
+        self.uc_preview.set_status(
+            f"Streaming: {url}" if result.ok else f"Error: {result.message}")
 
     def _video_picker_start_dir(self, h: Any) -> str:
         """Resolve the QFileDialog start directory for a video pick.
@@ -1996,14 +2204,33 @@ class TRCCApp(QMainWindow):
             f"Image Files ({MEDIA.patterns(MediaKind.IMAGE)});;All Files (*)")
         h = self._active_lcd()
         if path and h:
-            from PySide6.QtGui import QImage as _QImage
-            img = _QImage(path)
-            if img.isNull():
-                self.uc_preview.set_status("Error: could not load image")
-            else:
-                w, hw = h.lcd_size
-                self.uc_image_cut.load_image(img, w, hw)
-                self._show_cutter('image')
+            self._open_image_cutter(h, path)
+
+    def _open_image_cutter(self, h: Any, path: str) -> None:
+        """Crop *path* to the panel as its background -- from the picker, or
+        dropped on the preview (#265)."""
+        log.info("_open_image_cutter: %s on %s", path, h.device_key)
+        self._cut_mode = 'background'
+        from PySide6.QtGui import QImage as _QImage
+        img = _QImage(path)
+        if img.isNull():
+            self.uc_preview.set_status("Error: could not load image")
+        else:
+            w, hw = h.lcd_size
+            self.uc_image_cut.load_image(img, w, hw)
+            self._show_cutter('image')
+
+    def _on_file_dropped(self, path: Path, kind: MediaKind) -> None:
+        """A file dropped on the preview does what its picker does: a video
+        plays in the media player, an image opens the cropper (#265)."""
+        log.info("_on_file_dropped: %s (%s)", path, kind.value)
+        h = self._active_lcd()
+        if h is None:
+            self.uc_preview.set_status("Select an LCD first")
+        elif kind is MediaKind.ANIMATED:
+            self._play_media_file(h, str(path))
+        else:
+            self._open_image_cutter(h, str(path))
 
     def _on_mask_upload_clicked(self) -> None:
         log.info("_on_mask_upload_clicked")
@@ -2050,24 +2277,6 @@ class TRCCApp(QMainWindow):
                 self.uc_preview.set_status(
                     "Save cancelled — choose a different name")
 
-    def _on_export_clicked(self) -> None:
-        log.info("_on_export_clicked")
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Theme", "",
-            "Theme files (*.tr);;JSON (*.json);;All Files (*)")
-        h = self._active_lcd()
-        if path and h:
-            h.export_config(Path(path))
-
-    def _on_import_clicked(self) -> None:
-        log.info("_on_import_clicked")
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import Theme", "",
-            "Theme files (*.tr);;JSON (*.json);;All Files (*)")
-        h = self._active_lcd()
-        if path and h:
-            h.import_config(Path(path))
-
     # ── Image/Video Cutters ─────────────────────────────────────────
 
     def _show_cutter(self, kind: str) -> None:
@@ -2099,9 +2308,7 @@ class TRCCApp(QMainWindow):
             if bg_path is None:
                 self.uc_preview.set_status("Error: could not save background")
             else:
-                outcome = self._app.dispatch(SetBackground(
-                    key=h.device_key, path=bg_path,
-                ))
+                outcome = self._settings.set_background(h.device_key, bg_path)
                 if outcome.ok:
                     self.uc_preview.set_status("Image loaded")
                 else:
@@ -2127,15 +2334,7 @@ class TRCCApp(QMainWindow):
             return None
         if not (w and hw):
             return None
-        # Scope the file per device so two LCDs don't trample each
-        # other's backgrounds.  ``user_content_dir`` is the data-port
-        # owner for user-supplied content.
-        target_dir = (
-            Path(self._app.dispatch(GetPaths()).user_content_dir) / "backgrounds"
-        )
-        target_dir.mkdir(parents=True, exist_ok=True)
-        safe_key = h.device_key.replace(":", "_") or "default"
-        target = target_dir / f"{safe_key}.png"
+        target = self._user_background_target(h, ".png")
         scaled = image.convertToFormat(_QImage.Format.Format_ARGB32)
         if scaled.width() != w or scaled.height() != hw:
             scaled = scaled.scaled(
@@ -2214,16 +2413,39 @@ class TRCCApp(QMainWindow):
             self.uc_theme_mask.refresh_masks()
         self.uc_preview.set_status(f"Custom mask '{mask_name}' uploaded")
 
+    def _user_background_target(self, h: Any, suffix: str) -> Path:
+        """Per-device file under the user-content tree for a cut background.
+
+        Scoped per device so two LCDs don't trample each other's
+        backgrounds.  ``user_content_dir`` is the data-port owner for
+        user-supplied content — and unlike the export's ``/tmp`` staging
+        dir, it is still there after a reboot.
+        """
+        target_dir = (
+            Path(self._app.dispatch(GetPaths()).user_content_dir) / "backgrounds"
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        safe_key = h.device_key.replace(":", "_") or "default"
+        target = target_dir / f"{safe_key}{suffix}"
+        log.debug("_user_background_target: %s", target)
+        return target
+
     def _on_video_export_requested(
         self, start_ms: int, end_ms: int, rotation: int,
+        fit_mode: FitMode | None = None, fps: int = CUTTER_DEFAULT_FPS,
     ) -> None:
         """The trimmer asked for an encode — dispatch it for the active LCD.
 
         The panel owns the trim, the window owns the device.  ``ExportVideoClip``
         resolves the canvas itself, so nothing here has to know the panel size.
+
+        ``fit_mode`` is the panel's W/H button, or ``None`` when the user
+        never pressed one — the auto arm, which is what every export did
+        before it could be carried at all (#291).
         """
-        log.info("_on_video_export_requested: start=%d end=%d rotation=%d",
-                 start_ms, end_ms, rotation)
+        log.info("_on_video_export_requested: start=%d end=%d rotation=%d "
+                 "fit_mode=%s fps=%d", start_ms, end_ms, rotation,
+                 fit_mode.value if fit_mode else "auto", fps)
         h = self._active_lcd()
         path = getattr(self.uc_video_cut, "_video_path", None)
         if h is None or not path:
@@ -2234,6 +2456,7 @@ class TRCCApp(QMainWindow):
         result = self._app.dispatch(ExportVideoClip(
             key=h.device_key, path=Path(path),
             start_ms=start_ms, end_ms=end_ms, rotation=rotation,
+            fit_mode=fit_mode, fps=fps,
         ))
         if not result.ok:
             log.warning("_on_video_export_requested: refused — %s",
@@ -2246,7 +2469,7 @@ class TRCCApp(QMainWindow):
         log.info("_on_video_export_requested: queued token=%s at %dx%d",
                  result.token, result.target_w, result.target_h)
 
-    def _on_bus_video_export_progress(self, event: Any) -> None:
+    def _on_bus_video_export_progress(self, event: VideoExportProgress) -> None:
         # DEBUG, not INFO: an encode publishes a handful of these per run but
         # a long clip publishes many, and the one-shot lines a report is read
         # for must not be buried under them.
@@ -2257,7 +2480,7 @@ class TRCCApp(QMainWindow):
             return
         self.uc_video_cut.set_export_progress(event.percent, event.message)
 
-    def _on_bus_video_export_finished(self, event: Any) -> None:
+    def _on_bus_video_export_finished(self, event: VideoExportFinished) -> None:
         if getattr(event, "token", "") != self._video_export_token:
             return
         log.info("_on_bus_video_export_finished: ok=%s path=%s",
@@ -2271,16 +2494,19 @@ class TRCCApp(QMainWindow):
         self._hide_cutters()
         h = self._active_lcd()
         if zt_path and h:
-            # ``SetBackground`` persists the .zt as the device's
-            # background override (``DeviceSettings.background_path``)
+            # The export arrives already in the user's background library,
+            # which survives a reboot (#271) -- core keeps it there for every
+            # UI.  This handler copied it out of /tmp itself, a decision no
+            # other UI made, until the runner started storing it.
+            target = Path(zt_path)
+            # ``SetBackground`` records the .zt as the device's
+            # background choice (``DeviceSettings.background``)
             # THEN delegates to ``PlayVideo`` for the decode/animate
             # pipeline — same as the image cutter's ``_on_image_cut_done``.
             # Dispatching ``PlayVideo`` directly here (the old code) left
             # no override for ``SaveTheme`` to bake in, so a saved theme
             # lost the video and reloaded with a black background.
-            result = self._app.dispatch(SetBackground(
-                key=h.device_key, path=Path(zt_path),
-            ))
+            result = self._settings.set_background(h.device_key, target)
             if result.ok:
                 self.uc_preview.set_playing(True)
                 self.uc_preview.show_video_controls(True)
@@ -2294,6 +2520,14 @@ class TRCCApp(QMainWindow):
 
     def _on_overlay_add_requested(self) -> None:
         log.info("_on_overlay_add_requested")
+        # The dashboard's rows, read when the list opens -- so an edit made in
+        # any UI since is what the user picks from.
+        # With every module's own readings (ReadSensors: in the user's units,
+        # with their explanations) and the modules' titles to name them by.
+        self.uc_activity_sidebar.set_panels(
+            list(self._app.dispatch(GetSensorDashboard()).panels),
+            self._app.dispatch(ReadSensors()).readings,
+            {m.key: m.title for m in self._app.dispatch(ListModules()).modules})
         self.uc_activity_sidebar.setVisible(True)
         self.uc_activity_sidebar.raise_()
 
@@ -2306,18 +2540,7 @@ class TRCCApp(QMainWindow):
         log.debug("_on_overlay_toggle: enabled=%s", enabled)
         h = self._active_lcd()
         if h:
-            # ``EnableOverlay`` Command persists the toggle, invalidates
-            # the scene cache, and publishes ``OverlayChanged`` — same
-            # path every UI uses.  No more direct device-method calls.
-            self._app.dispatch(EnableOverlay(
-                key=h.device_key, enabled=enabled,
-            ))
-
-    def _on_element_flash(self, index: int, config: dict) -> None:
-        log.info("_on_element_flash: index=%s", index)
-        h = self._active_lcd()
-        if h:
-            h.flash_element(index)
+            self._settings.set_overlay(h.device_key, enabled)
 
     # ── Drag / Nudge ────────────────────────────────────────────────
 
@@ -2333,20 +2556,16 @@ class TRCCApp(QMainWindow):
             cfg = grid.get_selected_config()
             if cfg is None:
                 return
-        self._drag_origin_x = lcd_x
-        self._drag_origin_y = lcd_y
-        self._drag_elem_x = cfg.x
-        self._drag_elem_y = cfg.y
+        if (h := self._active_lcd()) is not None:
+            self._drag = ElementDrag(origin=(lcd_x, lcd_y), start=(cfg.x, cfg.y),
+                                     canvas=h.lcd_size)
 
     def _on_drag_move(self, lcd_x: int, lcd_y: int) -> None:
         log.info("_on_drag_move: lcd_x=%s lcd_y=%s", lcd_x, lcd_y)
         cfg = self.uc_theme_setting.overlay_grid.get_selected_config()
-        h = self._active_lcd()
-        if cfg is None or not h:
+        if cfg is None or self._drag is None:
             return
-        w, hw = h.lcd_size
-        new_x = max(0, min(self._drag_elem_x + (lcd_x - self._drag_origin_x), w))
-        new_y = max(0, min(self._drag_elem_y + (lcd_y - self._drag_origin_y), hw))
+        new_x, new_y = self._drag.to(lcd_x, lcd_y)
         self.uc_theme_setting.color_panel.set_position(new_x, new_y)
         self.uc_theme_setting._on_position_changed(new_x, new_y)
 
@@ -2356,9 +2575,7 @@ class TRCCApp(QMainWindow):
         h = self._active_lcd()
         if cfg is None or not h:
             return
-        w, hw = h.lcd_size
-        new_x = max(0, min(cfg.x + dx, w))
-        new_y = max(0, min(cfg.y + dy, hw))
+        new_x, new_y = nudge((cfg.x, cfg.y), dx, dy, h.lcd_size)
         self.uc_theme_setting.color_panel.set_position(new_x, new_y)
         self.uc_theme_setting._on_position_changed(new_x, new_y)
 
@@ -2371,126 +2588,39 @@ class TRCCApp(QMainWindow):
             h.set_rotation(index * 90)
             self.uc_preview.set_status(f"Rotation: {index * 90}°")
 
-    def _on_ldd_click(self) -> None:
-        log.info("_on_ldd_click")
+    def _on_brightness_changed(self, percent: int) -> None:
+        """The slider settled on *percent*: the panel the window shows takes it.
+        The slider then shows what the App holds, as it does for any UI's
+        change (``_show_brightness`` on ``BrightnessChanged``)."""
         h = self._active_lcd()
-        if not h:
-            return
-        if h.ldd_is_split:
-            mode = (h.split_mode % 3) + 1
-            h.set_split_mode(mode)
-            self._update_ldd_icon()
-            self.uc_preview.set_status(f"Split mode: {mode}")
-        else:
-            from ...core.registry import BRIGHTNESS_STEPS
-            steps = BRIGHTNESS_STEPS
-            cur = h.brightness_level
-            nxt = steps[(steps.index(cur) + 1) % len(steps)] if cur in steps else steps[0]
-            h.set_brightness(nxt)
-            self._update_ldd_icon()
-            self.uc_preview.set_status(f"Brightness: {nxt}%")
+        log.info("_on_brightness_changed: %d%% -> %s", percent,
+                 h.device_key if h is not None else "(no LCD)")
+        if h is not None:
+            h.set_brightness(percent)
+            self.uc_preview.set_status(f"Brightness: {percent}%")
 
-    def _update_ldd_icon(self) -> None:
+    def _show_brightness(self) -> None:
+        """Put the shown panel's brightness on the slider -- sends nothing."""
         h = self._active_lcd()
-        if h is None:
-            # Pre-activation default — show the highest-brightness icon
-            # instead of a blank button.  The icon updates again as
-            # soon as ``_activate_device`` runs and the handler reports
-            # its restored level.
-            from ...core.registry import BRIGHTNESS_STEPS
-            default_level = BRIGHTNESS_STEPS[-1]
-            pix = self._ldd_pixmaps.get(default_level)
-            if pix and not pix.isNull():
-                self.ldd_btn.setIcon(QIcon(pix))
-                self.ldd_btn.setIconSize(QSize(52, 24))
-                self.ldd_btn.setStyleSheet(Styles.ICON_BUTTON_HOVER)
-            else:
-                self.ldd_btn.setText(f"L{default_level}")
-                self.ldd_btn.setStyleSheet(Styles.TEXT_BUTTON)
-            return
-        level = h.split_mode if h.ldd_is_split else h.brightness_level
-        pix = self._ldd_pixmaps.get(level)
-        if pix and not pix.isNull():
-            self.ldd_btn.setIcon(QIcon(pix))
-            self.ldd_btn.setIconSize(QSize(52, 24))
-            self.ldd_btn.setStyleSheet(Styles.ICON_BUTTON_HOVER)
-        else:
-            label = f"S{level}" if h.ldd_is_split else f"L{level}"
-            self.ldd_btn.setText(label)
-            self.ldd_btn.setStyleSheet(Styles.TEXT_BUTTON)
+        level = h.brightness_level if h is not None else 100
+        log.debug("_show_brightness: %s -> %d",
+                  h.device_key if h is not None else "(no LCD)", level)
+        self.uc_brightness.show_value(level)
 
     # ── Global Settings ─────────────────────────────────────────────
 
     def _on_temp_unit_changed(self, unit: str) -> None:
         log.debug("_on_temp_unit_changed: unit=%s", unit)
-        temp_unit = 1 if unit == 'F' else 0
-
-        # Persist via the unified command bus — CLI / API / GUI all
-        # route through the same SetTempUnit Command.  Command takes
-        # the literal "C" / "F" string, not the int code.
-        # SetTempUnit publishes ``TempUnitChanged`` and
-        # ``DeviceRenderObserver`` re-renders every connected LCD;
-        # no manual loop here (DRY: one re-render path).
-        self._app.dispatch(SetTempUnit(unit=unit))
-
-        # GUI-only widget updates
-        self.uc_system_info.set_temp_unit(temp_unit)
-        self.uc_led_control.set_temp_unit(temp_unit)
+        # SetTempUnit publishes ``TempUnitChanged``: ``DeviceRenderObserver``
+        # re-renders every LCD, and ``_on_bus_app_settings_changed`` shows the
+        # unit here the same way it does for a change from another UI.
+        self._settings.set_temp_unit(unit)
         self.uc_preview.set_status(f"Temperature: °{unit}")
 
     def _on_hdd_toggle_changed(self, on: bool) -> None:
         log.debug("_on_hdd_toggle_changed: on=%s", on)
         result = self._app.dispatch(SetHddEnabled(enabled=on))
         self.uc_preview.set_status(result.message)
-
-    def _on_format_pref_changed(self, kind: str, value: int) -> None:
-        """User changed time / date / temp-unit format in the overlay editor.
-
-        Dispatched as ONE Command with ``key=None`` — :class:`SetTimeFormat`
-        or :class:`SetDateFormat` in global scope — which fans the value
-        out to every existing :class:`DeviceSettings` and publishes one
-        per-device ``*FormatChanged`` event so ``DeviceRenderObserver``
-        re-renders each LCD.  Multi-LCD users expect ONE toggle that
-        applies everywhere; ``key=None`` is the single dispatch site
-        for that semantic (pass a key for a per-device override).
-
-        ``kind ∈ {'time', 'date', 'temp_unit'}``.  ``temp_unit`` is
-        owned by the About-panel's dedicated ``°C/°F`` toggle
-        (``_on_temp_unit_changed`` → :class:`SetTempUnit`); ignored
-        here to avoid double-dispatch.
-        """
-        from ...core.commands import SetDateFormat, SetTimeFormat
-        log.info("_on_format_pref_changed: kind=%s value=%d", kind, value)
-        if kind == 'time':
-            # GUI int → "12h" / "24h" literal.  TIME_FORMATS dict
-            # uses 0,2=24h and 1=12h.
-            fmt = "12h" if value == 1 else "24h"
-            self._app.dispatch(SetTimeFormat(fmt=fmt))
-        elif kind == 'date':
-            # DeviceSettings.date_format takes an ICU-ish pattern.
-            # Map the GUI int codes (defined alongside DATE_FORMATS
-            # in core/models.py) to the canonical pattern string.
-            _DATE_INT_TO_PATTERN: dict[int, str] = {
-                0: "yyyy/MM/dd",
-                1: "yyyy/MM/dd",
-                2: "dd/MM/yyyy",
-                3: "MM/dd",
-                4: "dd/MM",
-            }
-            self._app.dispatch(SetDateFormat(
-                fmt=_DATE_INT_TO_PATTERN.get(value, "yyyy/MM/dd"),
-            ))
-        else:
-            # NB: the HARDWARE button0 no longer routes here.  It is the C#
-            # per-element unit-switch (show/hide the unit glyph) and now
-            # persists on the element as ``mode_sub`` → ``show_unit`` via
-            # ``SetOverlayConfig`` (uc_theme_setting._on_format_changed).  The
-            # GLOBAL °C/°F unit stays with the About-panel toggle
-            # (``_on_temp_unit_changed`` → SetTempUnit).
-            log.debug(
-                "_on_format_pref_changed: kind=%r — no Command dispatch",
-                kind,
-            )
 
     def _on_refresh_changed(self, interval: int) -> None:
         log.info("_on_refresh_changed: interval=%ss", interval)
@@ -2508,14 +2638,12 @@ class TRCCApp(QMainWindow):
 
     def _set_language(self, lang: str) -> None:
         log.debug("_set_language: %s", lang)
-        # SetLanguage propagates to every LCD overlay through the
-        # Command's execute(), same path as CLI/API.
+        # SetLanguage propagates to every LCD overlay through the Command's
+        # execute(), same path as CLI/API, and publishes LanguageChanged, which
+        # ``_show_language`` answers here as it does for another UI's change.
+        # It used to re-apply the settings and About backgrounds too; neither
+        # is localized, and each call grew ``_pixmap_refs``.
         self._app.dispatch(SetLanguage(language=lang))
-        # GUI-only follow-ups: re-render backgrounds + refresh About +
-        # LED-panel localized background.
-        self._apply_settings_backgrounds()
-        self.uc_about.sync_language()
-        self.uc_led_control.set_language(lang)
 
     def _on_help_clicked(self) -> None:
         log.info("_on_help_clicked")
@@ -2523,27 +2651,6 @@ class TRCCApp(QMainWindow):
         webbrowser.open(
             'https://github.com/Lexonight1/thermalright-trcc-linux'
             '/blob/main/doc/GUIDE_TROUBLESHOOTING.md')
-
-    def _on_capture_requested(self) -> None:
-        log.info("_on_capture_requested")
-        from .screen_capture import ScreenCaptureOverlay
-        self._capture_overlay = ScreenCaptureOverlay()
-        self._capture_overlay.captured.connect(self._on_screen_captured)
-        self._capture_overlay.show()
-
-    def _on_screen_captured(self, pixmap: Any) -> None:
-        log.info("_on_screen_captured")
-        self._capture_overlay = None
-        h = self._active_lcd()
-        if pixmap is None or not h:
-            return
-        from PySide6.QtGui import QPixmap as _QPixmap
-        img = pixmap.toImage() if isinstance(pixmap, _QPixmap) else pixmap
-        if img.isNull():
-            return
-        w, hw = h.lcd_size
-        self.uc_image_cut.load_image(img, w, hw)
-        self._show_cutter('image')
 
     def _on_eyedropper_requested(self) -> None:
         log.info("_on_eyedropper_requested")
@@ -2565,10 +2672,10 @@ class TRCCApp(QMainWindow):
 
     # ── Window Events ───────────────────────────────────────────────
 
-    def showEvent(self, event: Any) -> None:
+    def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
 
-    def mousePressEvent(self, event: Any) -> None:
+    def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._decorated or event.button() != Qt.MouseButton.LeftButton:
             return super().mousePressEvent(event)
         pos = event.position().toPoint()
@@ -2577,25 +2684,28 @@ class TRCCApp(QMainWindow):
                 event.globalPosition().toPoint() - self.frameGeometry().topLeft())
         event.accept()
 
-    def mouseMoveEvent(self, event: Any) -> None:
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_pos is not None:
             self.move(event.globalPosition().toPoint() - self._drag_pos)
         event.accept()
 
-    def mouseReleaseEvent(self, event: Any) -> None:
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self._drag_pos = None
         event.accept()
 
-    def closeEvent(self, event: Any) -> None:
+    def closeEvent(self, event: QCloseEvent) -> None:
         if self._tray.intercept_close(event):
             return
         # Genuine quit (Exit / force): the controller already hid the tray.
-        self._screencast.cleanup()
         for h in list(self._handlers.values()):
             h.cleanup()
         self.uc_system_info.stop_updates()
-        self.uc_info_module.stop_updates()
         self.uc_activity_sidebar.stop_updates()
+        # The widescreen pop-out is its own top-level: hide-to-tray leaves it
+        # up, as the C# does, but quitting must not leave it on screen holding
+        # the preview label.
+        self.uc_preview.popout.dock()
+        self._viewfinders.close()
         # App teardown belongs to ``run_gui``'s ``finally``, which runs
         # unconditionally once ``qapp.quit()`` below returns from ``exec()`` —
         # the same split qtgui states in its own closeEvent ("App teardown

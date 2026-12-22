@@ -28,6 +28,7 @@ from ..presentation.panel_spec import (
     Label,
     PanelSpec,
 )
+from ..qt_words import say_tip
 from .assets import Assets
 from .base import create_image_button, make_icon_button, set_background_pixmap
 
@@ -47,7 +48,8 @@ def _asset(name: str) -> str:
     than via an ``Assets`` attribute, and warning about those would be
     noise about correct code.
     """
-    if "." in name:
+    if not name or "." in name:
+        log.debug("_asset: %r passes through", name)
         return name
     value = getattr(Assets, name, None)
     if value is None:
@@ -185,7 +187,7 @@ def _build(control: Any, parent: QWidget,
             fallback_text=control.fallback_text,
         )
         if control.tooltip:
-            widget.setToolTip(control.tooltip)
+            say_tip(widget, control.tooltip)
         return widget
 
     if isinstance(control, IconButton):

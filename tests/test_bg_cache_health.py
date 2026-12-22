@@ -40,6 +40,7 @@ from pathlib import Path
 
 import pytest
 
+from trcc.adapters.media.ffmpeg import FfmpegTool
 from trcc.adapters.render.qt import QtRenderer
 from trcc.adapters.theme.filesystem import FileContentStore
 from trcc.core.models import Kind, ProductInfo, RawFrame, Theme, Wire
@@ -73,7 +74,7 @@ def display(tmp_home: Path) -> DisplayService:
     return DisplayService(
         renderer=renderer, themes=FileContentStore(paths),
         overlay=OverlayService(renderer), settings=Settings(paths),
-        media=MediaService(), backgrounds=BackgroundSlot(), paths=paths,
+        media=MediaService(video_tool=FfmpegTool()), backgrounds=BackgroundSlot(), paths=paths,
     )
 
 
@@ -95,17 +96,11 @@ def theme(tmp_home: Path) -> Theme:
 
 
 def _jpeg(value: int) -> bytes:
-    from PySide6.QtCore import QBuffer, QByteArray
     from PySide6.QtGui import QColor, QImage
 
     img = QImage(*SIZE, QImage.Format.Format_RGB888)
     img.fill(QColor(value, value, value))
-    ba = QByteArray()
-    buf = QBuffer(ba)
-    buf.open(QBuffer.OpenModeFlag.WriteOnly)
-    img.save(buf, "JPEG", 90)
-    buf.close()
-    return bytes(ba)
+    return QtRenderer().encode_jpeg(img, 90)
 
 
 def _cache(display: DisplayService):

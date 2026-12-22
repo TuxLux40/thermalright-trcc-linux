@@ -14,6 +14,15 @@ on the device, with the work counted independently.
     # the workload the CPU hunt used
     PYTHONPATH=src python3.12 dev/tools/glass_bench.py --video ~/.trcc/data/web/320320/a008.mp4
 
+    # no panel: a scripted 320x320 one -- the render path, no USB
+    PYTHONPATH=src python3.12 dev/tools/glass_bench.py --mock --against /tmp/base/src
+
+``--mock`` measures everything a frame costs up to the wire -- render, the
+App's per-frame work, logging -- on a scripted panel, so it compares builds
+without touching the user's hardware.  It cannot see the real send (USB
+transfer, the panel's pace): for a change to the send path, use the device.
+Ratios between trees only, never CPU%.
+
 NEVER measure CPU% to compare builds on a scaling box.  ``ps %cpu``, ``utime``
 and ``task-clock`` measure TIME ON CPU, and `intel_pstate`/`powersave` moves the
 clock with the load: silencing logging once measured 24%% fewer instructions and
@@ -57,9 +66,21 @@ import compileall
 import re
 import statistics
 import subprocess
+import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
+
+# dev/, for the side-effect-free check (NOT the bootstrap -- see main()).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _refuse import refuse_while_trcc_runs
+
+# In-process on purpose: this measures the App's work in THIS process, and the
+# production default would hand it a proxy to a daemon doing the work elsewhere.
+# In-process measurement, whatever the shell exports: through the shared App
+# this would time a different process.  ``main`` refuses while one runs.
+os.environ["TRCC_DAEMON"] = "0"
 
 _RESULT = re.compile(r"RESULT requested=(\d+) sent=(\d+)")
 
@@ -144,7 +165,8 @@ def _warm_bytecode(src: str | None) -> None:
 
 
 def _slope(src: str | None, lo: int, hi: int, video: Path | None,
-           reps: int, label: str, gui: bool = False) -> float:
+           reps: int, label: str, gui: bool = False, mock: bool = False,
+           live: str | None = None) -> float:
     """Median instructions/frame across *reps* differential pairs."""
     _warm_bytecode(src)
     inner = [sys.executable, str(Path(__file__).resolve()), "--run", "0"]
@@ -158,6 +180,10 @@ def _slope(src: str | None, lo: int, hi: int, video: Path | None,
                 cmd += ["--video", str(video)]
             if gui:
                 cmd += ["--gui"]
+            if mock:
+                cmd += ["--mock"]
+            if live:
+                cmd += [f"--{live}"]
             instr, requested, sent = _perf_instructions(cmd, src)
             # Divide by OBSERVED work, never requested.  The GUI arm cannot stop
             # mid-tick -- the event loop processes a build or two after quit() --
@@ -308,7 +334,7 @@ def _run_gui_arm(n: int) -> None:
         counter["frames"] += 1
         return real_build(self, *a, **kw)
 
-    DisplayService.build_frame = counting_build   # type: ignore[method-assign]
+    DisplayService.build_frame = counting_build
 
     state: dict = {}
 
@@ -341,8 +367,35 @@ def _run_gui_arm(n: int) -> None:
     print(f"RESULT requested={n} sent={counter['frames']}", file=sys.stderr)
 
 
-def _run_arm(n: int, video: Path | None) -> None:
-    """Inner mode: build *n* frames on the real device and report the count."""
+def _mock_app() -> object:
+    """A session App on a scripted 320x320 panel, in a throwaway root holding a
+    copy of the user's Theme1 -- never their ``~/.trcc``, which the App would
+    write its settings and log into.  The mock is imported from the tree under
+    measurement (``--against``'s own ``tests/``), never this one."""
+    import shutil
+    import tempfile
+
+    import trcc
+
+    sys.path.insert(0, str(Path(trcc.__file__).resolve().parents[2]))
+    from tests.mock_platform import MockPlatform
+    from trcc.adapters.render.qt import QtRenderer
+    from trcc.app import App
+
+    root = Path(tempfile.mkdtemp(prefix="glass-bench-mock-"))
+    platform = MockPlatform([{"vid": "0402", "pid": "3922", "fbl": 100}], root)
+    shutil.copytree(Path.home() / ".trcc" / "data" / "theme320320" / "Theme1",
+                    platform.paths().data_dir() / "theme320320" / "Theme1")
+    app = App(platform, renderer=QtRenderer())
+    app.start_session()
+    return app
+
+
+def _run_arm(n: int, video: Path | None, mock: bool = False,
+             live: str | None = None) -> None:
+    """Inner mode: build *n* frames on the real device -- or the scripted one
+    (*mock*) -- and report the count.  *live* (``"cast"`` / ``"stream"``):
+    live-picture ticks instead of theme renders (mock only)."""
     import inspect
     import logging
     import os
@@ -361,18 +414,21 @@ def _run_arm(n: int, video: Path | None) -> None:
     from trcc.services.display import DisplayService
 
     # See docstring note 1: build_frame, never DeviceSender._raw_write.
+    # A live frame (cast or stream) is built by ``build_screencast_frame``,
+    # once per tick.
+    counted = "build_screencast_frame" if live else "build_frame"
     counter = {"frames": 0}
-    real_build = DisplayService.build_frame
+    real_build = getattr(DisplayService, counted)
 
     def counting_build(self, *a, **kw):
         counter["frames"] += 1
         return real_build(self, *a, **kw)
 
-    DisplayService.build_frame = counting_build   # type: ignore[method-assign]
+    setattr(DisplayService, counted, counting_build)
 
     # ``trcc()`` auto-detects the platform: ``current_platform`` moved between
     # releases, so importing it by path would measure the import, not the drift.
-    app = trcc()
+    app: Any = _mock_app() if mock else trcc()
     platform = app.platform
 
     # Configure logging exactly as the shipping app does at default verbosity
@@ -419,6 +475,11 @@ def _run_arm(n: int, video: Path | None) -> None:
             playback.advance()
         app.dispatch(RenderAndSend(key=key))
 
+    if live == "cast":
+        tick = _cast_tick(app, key)
+    elif live == "stream":
+        tick = _stream_tick(app, key)
+
     for _ in range(20):        # warm-up; identical at both sizes, so it cancels
         tick()
 
@@ -427,6 +488,86 @@ def _run_arm(n: int, video: Path | None) -> None:
         tick()
 
     print(f"RESULT requested={n} sent={counter['frames'] - start}", file=sys.stderr)
+
+
+
+def _cast_tick(app: Any, key: str) -> Any:
+    """One screencast tick for *key*, as the tree under measurement spells it.
+
+    The region is SAVED, not started: ``StartScreencast`` would start the
+    App's own driver ticking beside this loop and double the work.  Before the
+    live-picture family a cast tick was ``CaptureScreencastFrame``; after it,
+    ``CaptureSourceFrame`` of kind SCREENCAST -- feature-detected, so one bench
+    measures both trees."""
+    from trcc.core import commands
+
+    app.settings.set_screencast_region(key, (0, 0, 320, 320, False))
+    # By name: it exists only in a tree from before the family.
+    before = getattr(commands, "CaptureScreencastFrame", None)
+    if before is not None:
+        command = before(key=key)
+    else:
+        from trcc.core.models import PanelSource
+        command = commands.CaptureSourceFrame(key=key, kind=PanelSource.SCREENCAST)
+    print(f"cast tick: {type(command).__name__}", file=sys.stderr)
+
+    def tick() -> None:
+        app.dispatch(command)
+
+    return tick
+
+
+def _stream_tick(app: Any, key: str) -> Any:
+    """One web-stream tick for *key*, as the tree under measurement spells it.
+
+    The reader is a stand-in serving the mock's screen grab, so a stream frame
+    costs what a cast frame does to produce and the two compare: a real one
+    decodes in ffmpeg, a separate process ``perf`` would count, which the
+    live-picture family did not touch.  Installed straight into the panel's
+    slot -- ``SetMediaPlayer`` would start the App's own driver ticking beside
+    this loop.  Before the family the tick was ``CaptureStreamFrame`` over
+    ``media._streams`` keyed by ``url``; after it ``CaptureSourceFrame`` of
+    kind MEDIA over the live slot, by ``name`` -- feature-detected, so one
+    bench measures both trees."""
+    from trcc.core import commands
+
+    url = "http://glass-bench.invalid/stream"
+    capture = app.platform.capture
+
+    class _Reader:
+        """The stream reader's shape in both trees: ``url`` and ``name``."""
+
+        def __init__(self) -> None:
+            self.url = self.name = url
+
+        def latest(self) -> Any:
+            return capture.grab_region(0, 0, 320, 320)
+
+        def close(self) -> None:
+            pass
+
+    # By name: a tree from before the one background choice (schema 8) has
+    # only the media-player field; this one has only the choice.
+    if hasattr(app.settings, "set_background"):
+        from trcc.core.models import MediaPlayerBackground
+        app.settings.set_background(key, MediaPlayerBackground(url))
+    else:
+        app.settings.set_media_player_uri(key, url)
+    # By name: it exists only in a tree from before the family.
+    before = getattr(commands, "CaptureStreamFrame", None)
+    if before is not None:
+        app.media._streams[key] = _Reader()
+        command = before(key=key)
+    else:
+        from trcc.core.models import PanelSource
+        app.media.open_live(key, PanelSource.MEDIA, _Reader())
+        command = commands.CaptureSourceFrame(key=key, kind=PanelSource.MEDIA)
+    print(f"stream tick: {type(command).__name__}", file=sys.stderr)
+
+    def tick() -> None:
+        app.dispatch(command)
+
+    return tick
 
 
 def main() -> None:
@@ -441,6 +582,12 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=3, help="replicates per arm")
     ap.add_argument("--gui", action="store_true",
                     help="measure the REAL GUI shell, not just the render path")
+    ap.add_argument("--mock", action="store_true",
+                    help="a scripted 320x320 panel, no USB: the render path only")
+    ap.add_argument("--cast", action="store_true",
+                    help="screencast ticks (the live-picture path); needs --mock")
+    ap.add_argument("--stream", action="store_true",
+                    help="web-stream ticks, TRCC's side only; needs --mock")
     ap.add_argument("--selftest", action="store_true",
                     help="validate perf counting against a known answer, then exit")
     args = ap.parse_args()
@@ -448,25 +595,40 @@ def main() -> None:
     if args.selftest:
         _selftest()
         return
+    if args.cast and args.stream:
+        raise SystemExit("--cast or --stream, not both")
+    live = "cast" if args.cast else "stream" if args.stream else None
     if args.run is not None:
         if args.gui:
             _run_gui_arm(args.run)
         else:
-            _run_arm(args.run, args.video)
+            _run_arm(args.run, args.video, args.mock, live)
         return
 
-    workload = f"advancing video ({args.video.name})" if args.video else "static theme"
+    # The orchestrator only: a ``--run`` child may be ANOTHER tree's src
+    # (``--against``), and importing the dev bootstrap there would put this
+    # tree's src first on its path and measure the wrong build.
+    if live and not args.mock:
+        raise SystemExit(f"--{live} needs --mock: on the real platform it would "
+                         "send onto your real panel")
+    if not args.mock:               # a mock run reaches no USB, so no contention
+        refuse_while_trcc_runs("glass_bench")
+    workload = ("screencast" if live == "cast"
+                else "web stream (TRCC's side)" if live == "stream"
+                else f"advancing video ({args.video.name})" if args.video
+                else "static theme")
     workload += " · REAL GUI" if args.gui else " · headless"
+    workload += " · MOCK panel (no USB)" if args.mock else " · real panel"
     print(f"workload: {workload}   span: {args.lo} → {args.hi} frames   "
           f"reps: {args.reps}")
 
     here = _slope(None, args.lo, args.hi, args.video, args.reps, "this tree",
-                  args.gui)
+                  args.gui, args.mock, live)
     print(f"\nthis tree : {here / 1e6:7.3f} M instructions/frame (median)")
 
     if args.against:
         there = _slope(args.against, args.lo, args.hi, args.video, args.reps,
-                       "--against", args.gui)
+                       "--against", args.gui, args.mock, live)
         print(f"--against : {there / 1e6:7.3f} M instructions/frame (median)")
         faster = "cheaper" if here < there else "MORE EXPENSIVE"
         print(f"\nthis tree is {max(here, there) / min(here, there):.1f}x "

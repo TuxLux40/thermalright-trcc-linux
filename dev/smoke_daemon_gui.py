@@ -47,6 +47,7 @@ sys.path.insert(0, str(_DEV.parent))
 
 from _mock_bootstrap import DEV_TRCC
 from _mock_daemon import SPECS
+from _smoke_runtime import output_tail, spawn_to_file
 
 _FAILURES: list[str] = []
 
@@ -75,15 +76,15 @@ def main() -> int:
     from trcc.daemon import kill_daemon
     from trcc.proxy import AppProxy
 
-    daemon = subprocess.Popen(
-        [sys.executable, str(_DEV / "_mock_daemon.py")],
-        env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
+    output = runtime_dir / "daemon.out"
+    daemon = spawn_to_file([sys.executable, str(_DEV / "_mock_daemon.py")],
+                           output, env=child_env)
     try:
         if not ipc.wait_for_daemon(timeout=15.0):
-            out, err = daemon.communicate(timeout=2)
+            daemon.kill()
+            daemon.wait()
             print("daemon failed to come up.")
-            print(f"  stdout: {out}\n  stderr: {err}")
+            print(f"  output: {output_tail(output)}")
             return 1
 
         proxy = AppProxy()
@@ -122,20 +123,25 @@ def main() -> int:
                getattr(bright, "message", ""))
 
         # ── TEST 4: the event crossed the socket as a typed instance ──────
+        # Ours, not the first: the App answers before its own coldplug (#314),
+        # so the fleet's other panel can connect -- and publish -- first.
+        # Reading observed[0] made this fail whenever it did.
+        def ours() -> list[object]:
+            return [e for e in observed if getattr(e, "key", None) == key]
+
         deadline = time.time() + 5.0
-        while not observed and time.time() < deadline:
+        while not ours() and time.time() < deadline:
             time.sleep(0.05)
         _check(bool(observed),
                "TEST 4: DeviceConnected arrived over the event stream",
                "no event received — the observe half is not working")
-        if observed:
-            evt = observed[0]
-            _check(isinstance(evt, DeviceConnected),
-                   "TEST 4: it decoded to a typed Event, not a dict",
-                   f"got {type(evt).__name__}")
-            _check(getattr(evt, "key", None) == key,
-                   "TEST 4: the event's key survived the wire",
-                   f"expected {key}, got {getattr(evt, 'key', None)!r}")
+        _check(all(isinstance(e, DeviceConnected) for e in observed),
+               "TEST 4: it decoded to a typed Event, not a dict",
+               f"got {[type(e).__name__ for e in observed]}")
+        _check(bool(ours()),
+               "TEST 4: the event's key survived the wire",
+               f"no DeviceConnected for {key}; got keys "
+               f"{[getattr(e, 'key', None) for e in observed]}")
 
         if _FAILURES:
             print(f"\nFAIL: {len(_FAILURES)} assertion(s) failed: {_FAILURES}")

@@ -4,9 +4,15 @@ Pure string generation + atomic file I/O.  Called from
 `LinuxOS.setup()` so first-run users get non-root access to
 devices registered in `core.registry.ALL_DEVICES`.
 
+Who reaches the coolers: the user at the seat (``uaccess``) and members of
+the ``trcc`` group -- the App running as a user service after a logout
+(#311), a headless box.  Nobody else: it was every user (``MODE="0666"``)
+until 2026-10-22, so any local account could read a hidraw node or send raw
+SCSI to whatever device matched a cooler's vid:pid.
+
 Per-wire subsystem mapping:
 
-    Wire   | subsystems granted 0666
+    Wire   | subsystems granted
     -------+-------------------------------
     SCSI   | scsi_generic, usb
     HID    | hidraw, usb
@@ -20,8 +26,10 @@ Every device also gets `power/control="auto"` +
 to the USB suspend (the mechanism the Windows app relies on — #143).  The
 EXCEPTION is `_NO_AUTOSUSPEND` devices, whose firmware re-enumerates instead of
 sleeping under suspend (a reconnect loop — #201); they pin `power/control="on"`.
-This MUST match packaging/udev/99-trcc-lcd.rules — the two are the same rule
-from two sources and drifting them re-breaks panel sleep / the loop fix.
+The packages install the same files: ``packaging/`` is GENERATED from
+:func:`host_files` by ``dev/gen_packaging_setup.py`` and gated equal by
+``tests/test_udev.py``.  It used to be hand-kept "in step", and drifted: after
+0416:5406 became HID the packaged rules still granted it scsi_generic only.
 
 For SCSI devices we additionally write /etc/modprobe.d/trcc-lcd.conf
 forcing `usb-storage` Bulk-Only (not UAS) so /dev/sgN is reliably
@@ -31,7 +39,10 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 from ...core.models import Wire
@@ -41,13 +52,47 @@ from ._elevate import reexec_as_root
 log = logging.getLogger(__name__)
 
 
-# Public: the health check reads this rather than restating the filename.
-# It restated it once, got it wrong ("99-trcc.rules"), and every correctly
-# installed Linux box was told its udev rules were missing (#258).
-RULES_PATH = Path("/etc/udev/rules.d/99-trcc-lcd.rules")
+# Public: the health check reads these rather than restating them.  It
+# restated the filename once, got it wrong ("99-trcc.rules"), and every
+# correctly installed Linux box was told its udev rules were missing (#258).
+# Numbered below 73: ``uaccess`` is a tag that 73-seat-late.rules turns into
+# an ACL, so a tag set in a 99- file is never applied.
+RULES_PATH = Path("/etc/udev/rules.d/70-trcc-lcd.rules")
+# Its name until 2026-10-22, when it granted every user.  Setup removes TRCC's
+# own copy: read after the new one, its MODE="0666" would win over it.  A NAME,
+# placed beside RULES_PATH at call time, so a test that moves one moves both --
+# a second full path here once let a test reach the real /etc.
+LEGACY_RULES_NAME = "99-trcc-lcd.rules"
+# The motherboard RGB rule core setup wrote until 2026-11-04.  The RGB module
+# now asks for its own devices when it is switched on, as every module does
+# (``70-trcc-module-rgb.rules``, written by trcc-module-devices).
+RETIRED_RGB_RULES_NAME = "70-trcc-rgb.rules"
+#: TRCC's rule files it no longer writes, and why each went.  Setup removes
+#: TRCC's own copy of each -- never an admin's file of that name.
+RETIRED_RULES = {
+    LEGACY_RULES_NAME: "every user's grant",
+    RETIRED_RGB_RULES_NAME: "the RGB module asks for its own devices now",
+}
+# The group that reaches the coolers without a seat.
+DEVICE_GROUP = "trcc"
+# Every directory udev reads rules from (udev(7), "RULES FILES"), highest
+# priority first, plus /lib for distros without a merged /usr -- where the
+# deb installs.  `trcc system setup` writes the first; the packages under
+# packaging/ install the same file into one of the others.
+RULES_DIRS = (
+    RULES_PATH.parent,
+    Path("/run/udev/rules.d"),
+    Path("/usr/local/lib/udev/rules.d"),
+    Path("/usr/lib/udev/rules.d"),
+    Path("/lib/udev/rules.d"),
+)
 _MODPROBE_PATH = Path("/etc/modprobe.d/trcc-lcd.conf")
 _MODULES_LOAD_PATH = Path("/etc/modules-load.d/trcc-sg.conf")
 _MODULES_LOAD_RAPL_PATH = Path("/etc/modules-load.d/trcc-rapl.conf")
+# SteamOS (3.6+) resets /etc on every OS update, except the paths a keep list
+# names; a drop-in here is itself on SteamOS's own list
+# (/usr/lib/rauc/atomic-update-keep.conf).  No other distro has the folder.
+KEEP_LIST_DIR = Path("/etc/atomic-update.conf.d")
 
 # `intel_rapl_msr` exposes the powercap RAPL energy counter on BOTH Intel and
 # AMD (Zen) — the vendor-agnostic `/sys/class/powercap/intel-rapl:*` node trcc
@@ -83,9 +128,14 @@ _WIRE_SUBSYSTEMS: dict[Wire, tuple[str, ...]] = {
 # power/control="on" (never autosuspend) instead of the "auto" the other panels
 # use for idle-sleep (#143).  87ad:70db (USB/bulk) is reporter-confirmed;
 # 87cd:70db (its SCSI sibling, same product family) is included by inference.
+# 0416:5406 is reporter-confirmed too (#330, WillVinzant's Frozen Warframe 360
+# Pro): it came back exactly 15 s after TRCC let go, every time, and a rule
+# pinning "on" stopped it.  The Elite Vision 360 shares the id, so it gives up
+# idle-sleep through suspend -- a panel that flaps is worse than one that stays lit.
 _NO_AUTOSUSPEND: frozenset[tuple[int, int]] = frozenset({
     (0x87ad, 0x70db),
     (0x87cd, 0x70db),
+    (0x0416, 0x5406),
 })
 
 
@@ -96,8 +146,9 @@ def build_udev_rules() -> str:
     """Return the full udev rules file contents (no side effects)."""
     log.info("build_udev_rules: called")
     lines = [
-        "# Thermalright TRCC devices — auto-generated by trcc.next setup",
-        "# Removing this file reverts all registered devices to root-only",
+        "# Thermalright TRCC devices — generated by `trcc system setup` (and packaged)",
+        "# The user at this seat and the trcc group reach them; removing this file",
+        "# reverts them to root-only",
         "",
     ]
     for (vid, pid), product in sorted(ALL_DEVICES.items()):
@@ -111,7 +162,7 @@ def build_udev_rules() -> str:
                 f'SUBSYSTEM=="{subsystem}", '
                 f'{attr}{{idVendor}}=="{vid:04x}", '
                 f'{attr}{{idProduct}}=="{pid:04x}", '
-                f'MODE="0666"'
+                f'MODE="0660", GROUP="{DEVICE_GROUP}", TAG+="uaccess"'
             )
         control = "on" if (vid, pid) in _NO_AUTOSUSPEND else "auto"
         lines.append(
@@ -126,6 +177,17 @@ def build_udev_rules() -> str:
     return f"{body}\n{_POWERCAP_RULES}"
 
 
+def rule_files() -> dict[Path, Callable[[], str]]:
+    """Every udev rule file TRCC writes, and what it holds -- the ONE list
+    that setup, its dry run, the packages and every "are the rules current?"
+    read.  Built at call time, never at import: a table captured at import
+    kept the real /etc paths after a test pointed ``RULES_PATH`` at a temp
+    dir, and setup then reached for the real files."""
+    files = {RULES_PATH: build_udev_rules}
+    log.debug("rule_files: %s", [str(path) for path in files])
+    return files
+
+
 def build_modprobe_conf() -> str:
     """usb-storage quirks — force BOT on every SCSI device so /dev/sgN exists."""
     log.info("build_modprobe_conf: called")
@@ -138,36 +200,129 @@ def build_modprobe_conf() -> str:
         return ""
     return (
         "# Thermalright TRCC SCSI LCDs — bypass UAS so /dev/sgN is created.\n"
-        "# Auto-generated by trcc.next setup.\n"
+        "# Generated by `trcc system setup` (and packaged).\n"
         f"options usb-storage quirks={','.join(scsi_entries)}\n"
     )
+
+
+def _written_by_trcc(text: str | None) -> bool:
+    """Whether a rule file is one TRCC wrote -- before setup removes one.
+
+    Every version's first line starts ``# Thermalright`` and says "generated
+    by" trcc: "auto-generated by trcc setup-udev" (legacy), "auto-generated by
+    trcc.next setup", "generated by `trcc system setup`".  An admin's own
+    file under our name is never touched.
+    """
+    first = (text or "").partition("\n")[0]
+    ours = first.startswith("# Thermalright") and "generated by" in first and "trcc" in first
+    log.debug("_written_by_trcc: %r -> %s", first[:60], ours)
+    return ours
+
+
+@dataclass(frozen=True, slots=True)
+class RulesState:
+    """The rule file udev reads, whether it is this version's, what it hides."""
+    path: Path | None                 # None: no copy anywhere
+    current: bool | None              # None: present but unreadable
+    shadowed: tuple[Path, ...] = ()   # lower-priority copies udev skips
+
+
+def rules_state(rules: Path | None = None) -> RulesState:
+    """Which copy of the rule file *rules* (default: the devices' rules) is
+    in force -- the ONE answer for every check.
+
+    udev reads the highest-priority directory's file and skips the same name
+    elsewhere ("Skipping overridden file", #201).  Checking ``/etc`` alone
+    told every deb and Arch user their packaged rules were missing; checking
+    existence alone hid a stale ``/etc`` copy shadowing a newer packaged one.
+    """
+    rules = rules or RULES_PATH       # at call time, as rule_files is
+    present = [d / rules.name for d in RULES_DIRS
+               if (d / rules.name).is_file()]
+    if not present:
+        log.info("rules_state: no %s in any rules directory", rules.name)
+        return RulesState(path=None, current=None)
+    path = present[0]
+    try:
+        current: bool | None = (path.read_text(encoding="utf-8")
+                                == rule_files()[rules]())
+    except OSError as e:
+        log.debug("rules_state: %s unreadable (%s)", path, e)
+        current = None
+    state = RulesState(path=path, current=current, shadowed=tuple(present[1:]))
+    log.info("rules_state: %s", state)
+    return state
+
+
+def host_files() -> dict[Path, str]:
+    """Every host file setup writes, and its contents -- the ONE list.
+
+    ``install`` writes it, ``--dry-run`` prints it, and the distro packages
+    ship it (``dev/gen_packaging_setup.py``), so the three cannot disagree.
+    """
+    files = {path: build() for path, build in rule_files().items()}
+    if modprobe := build_modprobe_conf():
+        files[_MODPROBE_PATH] = modprobe
+    files[_MODULES_LOAD_PATH] = "sg\n"
+    files[_MODULES_LOAD_RAPL_PATH] = f"{_RAPL_MODULE}\n"
+    log.debug("host_files: %s", [str(path) for path in files])
+    return files
+
+
+def sysusers_conf() -> str:
+    """The distro packages' ``sysusers.d`` entry for the device group --
+    created on install, before udev resolves the rules' GROUP.  Setup makes
+    the group itself (``_join_device_group``)."""
+    log.debug("sysusers_conf: %s", DEVICE_GROUP)
+    return (f"# Thermalright TRCC -- members reach the coolers without a seat\n"
+            f"g {DEVICE_GROUP} -\n")
+
+
+def keep_list(paths: Iterable[Path]) -> dict[Path, str]:
+    """On SteamOS, the drop-in that keeps *paths* through an OS update; else
+    nothing.
+
+    Without it the first update after setup threw the rules away, and the
+    panel stopped answering until setup ran again.  One path per line is the
+    format SteamOS reads.  Read at call time, as ``rule_files`` is, so a test
+    can point ``KEEP_LIST_DIR`` elsewhere.
+    """
+    if not KEEP_LIST_DIR.is_dir():
+        log.debug("keep_list: no %s -- not SteamOS", KEEP_LIST_DIR)
+        return {}
+    listed = [str(path) for path in paths]
+    log.info("keep_list: SteamOS -- keeping %s through updates", listed)
+    return {KEEP_LIST_DIR / "trcc-linux.conf": (
+        "# Thermalright TRCC -- generated by `trcc system setup`: keep its files\n"
+        "# through SteamOS updates, which reset /etc to the new image.\n"
+        + "".join(f"{path}\n" for path in listed))}
 
 
 # ── Installation ─────────────────────────────────────────────────────
 
 
 def install(dry_run: bool = False) -> int:
-    """Write the three config files and reload udev.
+    """Write the host config files and reload udev.
 
     Returns 0 on success, non-zero on failure.  Requires root; when
     called as non-root, re-execs via sudo.  `dry_run=True` prints what
     would be written and returns 0.
     """
     log.info("install: dry_run=%s", dry_run)
-    rules = build_udev_rules()
-    modprobe = build_modprobe_conf()
+    files = host_files()
+    files |= keep_list(files)
 
     if dry_run:
-        print(f"--- would write {RULES_PATH} ---")
-        print(rules, end="")
-        if modprobe:
-            print(f"\n--- would write {_MODPROBE_PATH} ---")
-            print(modprobe, end="")
-        print(f"\n--- would write {_MODULES_LOAD_PATH} ---")
-        print("sg\n")
-        print(f"--- would write {_MODULES_LOAD_RAPL_PATH} ---")
-        print(f"{_RAPL_MODULE}\n")
+        for path, content in files.items():
+            print(f"--- would write {path} ---")
+            print(content)
         print(f"--- would modprobe {_RAPL_MODULE} (CPU power, now) ---")
+        print(f"--- would create group {DEVICE_GROUP} and add "
+              f"{_invoking_user() or 'no one (no sudo user)'} to it ---")
+        for name, why in RETIRED_RULES.items():
+            retired = RULES_PATH.with_name(name)
+            if _written_by_trcc(_reads(retired)):
+                print(f"--- would remove {retired} ({why}) ---")
         return 0
 
     if os.geteuid() != 0:
@@ -175,17 +330,14 @@ def install(dry_run: bool = False) -> int:
             "from trcc.adapters.system._udev import install; sys.exit(install())"
         )
 
+    _defer_to_packaged_rules(files)
+    _retire_legacy_rules()
+    _join_device_group(_invoking_user())
+
     try:
-        _write_atomic(RULES_PATH, rules)
-        log.info("Wrote %s", RULES_PATH)
-        if modprobe:
-            _write_atomic(_MODPROBE_PATH, modprobe)
-            log.info("Wrote %s", _MODPROBE_PATH)
-        _write_atomic(_MODULES_LOAD_PATH, "sg\n")
-        log.info("Wrote %s (auto-load sg kernel module)", _MODULES_LOAD_PATH)
-        _write_atomic(_MODULES_LOAD_RAPL_PATH, f"{_RAPL_MODULE}\n")
-        log.info("Wrote %s (auto-load %s for CPU power)",
-                 _MODULES_LOAD_RAPL_PATH, _RAPL_MODULE)
+        for path, content in files.items():
+            _write_atomic(path, content)
+            log.info("Wrote %s", path)
     except OSError:
         log.exception("Could not write udev/modprobe config")
         return 1
@@ -200,6 +352,134 @@ def install(dry_run: bool = False) -> int:
                     _RAPL_MODULE)
 
     return _reload_udev()
+
+
+def _defer_to_packaged_rules(files: dict[Path, str]) -> None:
+    """Leave a current packaged rule in force instead of shadowing it (#201).
+
+    An /etc copy of the same name hides the package's file for good, so every
+    rule fix a package ships would stop at this machine.  When a current copy
+    is packaged elsewhere, setup writes none, and removes an /etc copy only if
+    TRCC wrote it -- never an admin's own.
+    """
+    for rules in rule_files():
+        expected = files[rules]
+        packaged = [d / rules.name for d in RULES_DIRS[1:]
+                    if _reads(d / rules.name) == expected]
+        if not packaged:
+            log.debug("_defer_to_packaged_rules: no current packaged %s",
+                      rules.name)
+            continue
+        del files[rules]
+        log.info("_defer_to_packaged_rules: %s is current — not writing %s",
+                 packaged[0], rules)
+        if _written_by_trcc(_reads(rules)):
+            rules.unlink()
+            log.info("_defer_to_packaged_rules: removed our old %s, which "
+                     "hid it", rules)
+
+
+def _retire_legacy_rules() -> None:
+    """Remove TRCC's rule files it no longer writes (``RETIRED_RULES``) --
+    never an admin's own.
+
+    The 99- file granted every user, and udev reads it after the new one, so
+    its mode would win.  The RGB rule left with the RGB module asking for its
+    own.  A package's copy goes with the package's upgrade.
+    """
+    for name, why in RETIRED_RULES.items():
+        retired = RULES_PATH.with_name(name)
+        text = _reads(retired)
+        if text is None:
+            log.debug("_retire_legacy_rules: no %s", retired)
+            continue
+        if not _written_by_trcc(text):
+            log.warning("_retire_legacy_rules: %s is not TRCC's -- left as it "
+                        "is; if it sets MODE for these devices it decides who "
+                        "reaches them", retired)
+            continue
+        retired.unlink()
+        log.info("_retire_legacy_rules: removed %s (%s)", retired, why)
+
+
+def _invoking_user() -> str | None:
+    """The account setup runs for: sudo's or pkexec's caller, else None."""
+    if user := os.environ.get("SUDO_USER"):
+        log.debug("_invoking_user: %s (sudo)", user)
+        return user
+    if uid := os.environ.get("PKEXEC_UID"):
+        import pwd  # Unix only; this module is Linux's
+        try:
+            name = pwd.getpwuid(int(uid)).pw_name
+        except (KeyError, ValueError):
+            log.debug("_invoking_user: PKEXEC_UID %r names no account", uid)
+            return None
+        log.debug("_invoking_user: %s (pkexec)", name)
+        return name
+    log.debug("_invoking_user: none -- a root login")
+    return None
+
+
+def _join_device_group(user: str | None) -> None:
+    """Create the ``trcc`` group if missing and add *user* to it.
+
+    Best effort: setup never fails over it -- the user at the seat reaches
+    the coolers through ``uaccess`` regardless.  The group is what keeps them
+    reachable after a logout (the App's user service) and on a headless box;
+    a new member has it from their next login.
+    """
+    import grp  # Unix only; this module is Linux's
+
+    try:
+        members = grp.getgrnam(DEVICE_GROUP).gr_mem
+    except KeyError:
+        members = []
+        made = _run_first((["groupadd", "--system", DEVICE_GROUP],
+                           ["addgroup", "-S", DEVICE_GROUP]))
+        log.info("_join_device_group: group %s %s", DEVICE_GROUP,
+                 "created" if made else "could NOT be created")
+        if not made:
+            return
+    if user is None or user in members:
+        log.info("_join_device_group: %s -- nothing to add",
+                 "no user" if user is None else f"{user} is a member")
+        return
+    added = _run_first((["usermod", "-aG", DEVICE_GROUP, user],
+                        ["addgroup", user, DEVICE_GROUP]))
+    if added:
+        log.warning("setup: %s joined the %s group -- it takes effect at the "
+                    "next login (the panel works meanwhile while you are "
+                    "logged in at this computer)", user, DEVICE_GROUP)
+    else:
+        log.warning("setup: could not add %s to the %s group -- run: "
+                    "sudo usermod -aG %s %s", user, DEVICE_GROUP,
+                    DEVICE_GROUP, user)
+
+
+def _run_first(commands: Iterable[list[str]]) -> bool:
+    """Run the first of *commands* whose program exists; whether it succeeded."""
+    for cmd in commands:
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            ok = subprocess.run(cmd, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            log.exception("_run_first: %s failed", cmd[0])
+            return False
+        log.info("_run_first: %s -> %s", " ".join(cmd), "ok" if ok else "failed")
+        return ok
+    log.warning("_run_first: none of %s is installed",
+                [cmd[0] for cmd in commands])
+    return False
+
+
+def _reads(path: Path) -> str | None:
+    """*path*'s text, or None when it is absent or unreadable."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        log.debug("_reads: %s not readable", path)
+        return None
 
 
 def _write_atomic(path: Path, content: str) -> None:

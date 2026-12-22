@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
-from ...core.logs import per_frame
+from ...core.logs import per_frame, recurring_failure
 from ...core.ports import CpuSource, GpuSource, MemorySource
 
 log = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ class CpuSourceChain(CpuSource):
         """
         frame_log.debug("name")
         for source in self._sources:
-            if source.temp() is not None or source.usage() is not None:
+            if _reads(source, "temp") or _reads(source, "usage"):
                 return source.name
         return self._sources[0].name
 
@@ -80,6 +80,17 @@ class CpuSourceChain(CpuSource):
     def temp(self) -> float | None:
         frame_log.debug("CpuSourceChain.temp: called")
         return _first_not_none(self._sources, "temp")
+
+    def temp_label(self) -> str:
+        """What the temperature reads -- the label of the member whose
+        ``temp()`` answers, so "Package" or "Tctl" names the reading actually
+        shown.  Empty when no member reads one yet: a member that merely
+        COULD read (HWiNFO not running) would name the wrong sensor."""
+        frame_log.debug("CpuSourceChain.temp_label: called")
+        for source in self._sources:
+            if _reads(source, "temp"):
+                return source.temp_label()
+        return ""
 
     def usage(self) -> float | None:
         frame_log.debug("CpuSourceChain.usage: called")
@@ -171,6 +182,10 @@ class GpuSourceChain(GpuSource):
         frame_log.debug("GpuSourceChain.fan: key=%s", self._sources[0].key)
         return _first_not_none(self._sources, "fan")
 
+    def fan_rpm(self) -> float | None:
+        frame_log.debug("GpuSourceChain.fan_rpm: key=%s", self._sources[0].key)
+        return _first_not_none(self._sources, "fan_rpm")
+
     def vram_used(self) -> float | None:
         frame_log.debug("GpuSourceChain.vram_used: key=%s", self._sources[0].key)
         return _first_not_none(self._sources, "vram_used")
@@ -178,6 +193,14 @@ class GpuSourceChain(GpuSource):
     def vram_total(self) -> float | None:
         frame_log.debug("GpuSourceChain.vram_total: key=%s", self._sources[0].key)
         return _first_not_none(self._sources, "vram_total")
+
+    def hotspot(self) -> float | None:
+        frame_log.debug("GpuSourceChain.hotspot: key=%s", self._sources[0].key)
+        return _first_not_none(self._sources, "hotspot")
+
+    def mem_temp(self) -> float | None:
+        frame_log.debug("GpuSourceChain.mem_temp: key=%s", self._sources[0].key)
+        return _first_not_none(self._sources, "mem_temp")
 
 
 class MemorySourceChain(MemorySource):
@@ -206,6 +229,15 @@ class MemorySourceChain(MemorySource):
         return _first_not_none(self._sources, "percent")
 
 
+def _reads(source: object, method: str) -> bool:
+    """Whether *source* answers *method* now -- a member that raises answers
+    no, as in :func:`_first_not_none`: one flaky strategy must not take the
+    sensor list down (``name`` and ``temp_label`` called members bare)."""
+    reads = _first_not_none([source], method) is not None
+    frame_log.debug("_reads: %s.%s -> %s", type(source).__name__, method, reads)
+    return reads
+
+
 def _first_not_none(sources: Sequence[object], method: str) -> float | None:
     """Walk *sources*, call ``getattr(source, method)()``, return first non-None.
 
@@ -216,8 +248,8 @@ def _first_not_none(sources: Sequence[object], method: str) -> float | None:
         try:
             value = getattr(source, method)()
         except Exception:
-            log.debug("Chain source %r raised on %s()",
-                      type(source).__name__, method, exc_info=True)
+            recurring_failure(log, "Chain source %r raised on %s()",
+                      type(source).__name__, method)
             continue
         if value is not None:
             return value

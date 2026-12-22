@@ -14,6 +14,7 @@ A panel owns an updater; its two public methods stay exactly where they were.
 from __future__ import annotations
 
 import logging
+import weakref
 from collections.abc import Callable
 
 from PySide6.QtCore import QTimer
@@ -29,12 +30,30 @@ class PeriodicUpdater:
     and a closed panel can't keep ticking.
     """
 
-    __slots__ = ("_owner", "_timer")
+    __slots__ = ("_owner", "_owner_name", "_timer", "_wanted")
 
     def __init__(self, owner: QWidget) -> None:
         log.debug("__init__: owner=%s", owner)
-        self._owner = owner
+        # WEAK.  A strong reference here closes a cycle that spans both object
+        # graphs -- the panel holds this updater, this updater held the panel,
+        # and the QTimer below is parented INTO the panel -- so Qt tears the C++
+        # half down on a different schedule than CPython frees the Python half.
+        # Measured 2026-09-20: that is what segfaulted the suite, in
+        # ``sendThroughObjectEventFilters`` -> ``getWrapperForQObject`` ->
+        # ``QObject::property`` on freed memory.
+        #
+        # The owner is needed as an OBJECT exactly once, to parent the timer.
+        # Every other use was ``self._owner_name`` for a log line, so
+        # the name is cached as a plain string and the reference can go weak
+        # without costing a single diagnostic.
+        self._owner = weakref.ref(owner)
+        self._owner_name = type(owner).__name__
         self._timer: QTimer | None = None
+        # Whether the OWNER wants ticks at all, as opposed to whether the
+        # timer happens to be running.  ``suspend``/``resume`` move the
+        # second without touching the first, so a panel hidden and shown
+        # again resumes while one that deliberately stopped stays stopped.
+        self._wanted = False
 
     def start(self, interval_ms: int, callback: Callable[[], None]) -> None:
         """Call *callback* every *interval_ms* ms on the Qt main thread.
@@ -44,11 +63,17 @@ class PeriodicUpdater:
         """
         log.info(
             "%s.start_periodic_updates: interval_ms=%d callback=%s",
-            type(self._owner).__name__, interval_ms,
+            self._owner_name, interval_ms,
             getattr(callback, "__qualname__", repr(callback)),
         )
         if self._timer is None:
-            self._timer = QTimer(self._owner)
+            owner = self._owner()
+            if owner is None:
+                log.warning("%s.start_periodic_updates: owner is gone — "
+                            "not starting a timer for a dead panel",
+                            self._owner_name)
+                return
+            self._timer = QTimer(owner)
         else:
             self._timer.stop()
             try:
@@ -57,14 +82,43 @@ class PeriodicUpdater:
                 # Nothing was connected — a fresh timer, nothing to undo.
                 pass
         self._timer.timeout.connect(callback)
+        self._wanted = True
         self._timer.start(interval_ms)
 
     def stop(self) -> None:
-        """Stop ticking.  A no-op if never started."""
-        log.info("%s.stop_periodic_updates: active=%s",
-                 type(self._owner).__name__, self.is_active)
+        """Stop ticking for good.  A no-op if never started.
+
+        Clears the WANT, so a later ``resume`` will not restart it — that is
+        what separates this from :meth:`suspend`.
+        """
+        log.info("%s periodic updates: stop (active=%s)",
+                 self._owner_name, self.is_active)
+        self._wanted = False
         if self._timer is not None:
             self._timer.stop()
+
+    def suspend(self) -> None:
+        """Pause ticking WITHOUT forgetting that the owner wants it.
+
+        For a panel that has left the screen: qtgui shows one panel at a time
+        in a ``QStackedWidget``, and measured 2026-09-19 the hidden ones kept
+        dispatching ``BuildPreview`` (a real composite) and ``ReadSensors`` at
+        exactly the same rate as the visible one.
+        """
+        log.debug("%s.suspend: active=%s wanted=%s",
+                  self._owner_name, self.is_active, self._wanted)
+        if self._timer is not None:
+            self._timer.stop()
+
+    def resume(self) -> None:
+        """Tick again at the cadence already set, if the owner still wants it.
+
+        ``QTimer.start()`` with no argument reuses the interval, and ``stop``
+        does not drop the connection, so nothing needs re-plumbing here.
+        """
+        log.debug("%s.resume: wanted=%s", self._owner_name, self._wanted)
+        if self._wanted and self._timer is not None:
+            self._timer.start()
 
     @property
     def is_active(self) -> bool:

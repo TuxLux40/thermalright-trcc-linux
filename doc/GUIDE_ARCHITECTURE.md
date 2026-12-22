@@ -10,9 +10,9 @@ client that builds a **Command** and dispatches it, then renders the typed
 **Result**. Nothing else crosses the boundary.
 
 ```text
-   trcc gui     trcc qtgui      trcc api        trcc <cmd>
-       │            │               │               │
-       └────────────┴───────┬───────┴───────────────┘
+   trcc gui  trcc hud  trcc qtgui   trcc api     trcc <cmd>
+       │         │         │           │             │
+       └─────────┴─────────┴─────┬─────┴─────────────┘
                             │   app.dispatch(SomeCommand(...)) -> Result
                             ▼
                           App                    (app.py)
@@ -26,7 +26,9 @@ client that builds a **Command** and dispatches it, then renders the typed
                                 SensorsUpdated, ErrorOccurred, …
 ```
 
-A UI never imports a service or an adapter. If it needs something the bus does
+A UI reaches the App only through the bus. It may import core and pure service
+helpers; adapter imports are limited to composition roots plus a shrinking
+baseline (`test_no_new_ui_adapter_imports`). If it needs something the bus does
 not expose, the answer is a new Command, not an import — see
 [`doc/REFERENCE_COMMANDS.md`](REFERENCE_COMMANDS.md) for the full surface.
 
@@ -38,17 +40,18 @@ imports no adapter, ever.
 | Path | What lives there |
 |---|---|
 | `core/models.py` | domain data — enums, VID/PID types, constants. No logic, no I/O. |
-| `core/ports.py` | the ABCs: `Platform`, `Renderer`, `Paths`, `Device` transports, `SensorEnumerator`, … See [`REFERENCE_PORTS.md`](REFERENCE_PORTS.md). |
+| `core/ports/` | the ABCs, one module per port family: `Platform`, `Renderer`, `Paths`, `Device` transports, `SensorEnumerator`, … See [`REFERENCE_PORTS.md`](REFERENCE_PORTS.md). |
 | `core/commands/` | every Command and Query. One file per domain; `__init__.py` re-exports them all. |
 | `core/results.py` | every Result dataclass. All carry `ok` and `message`. |
 | `core/events.py` | the `Event` hierarchy and `EventBus`. |
 | `services/` | business logic, pure Python — display, overlay, theme, LED effects, metrics. No Qt, no framework. |
 | `adapters/device/` | one class per wire: `ScsiLcd`, `HidLcd`, `BulkLcd`, `LyLcd`, `Led`. |
 | `adapters/system/` | one class per OS: `LinuxOS`, `WindowsPlatform`, `MacOSPlatform`, `BsdOS`. |
-| `adapters/render/qt.py` | `QtRenderer` — the only place Qt touches rendering. |
-| `ui/{cli,api,gui,qtgui}/` | the four front-ends. Thin. |
+| `adapters/render/qt.py` | `QtRenderer` — composites, draws text, rotates and encodes every frame. (The Audio Visualizer module's visuals, in `modules/visualizer/`, also paint with Qt.) |
+| `ui/{cli,api,gui,hudgui,qtgui}/` | the five front-ends. Thin. |
+| `ui/settings_panel/` | the settings panel gui and hudgui share. |
 | `ui/presentation/` | toolkit-free presentation models shared by the graphical UIs. |
-| `app.py` | the `App`: owns devices, services, the bus, and `dispatch`. |
+| `app.py` | the `App`: owns devices, services, the bus, and `dispatch`. Each job it does is a class of its own: `Connections` (attach, connect, hotplug, reconnect) and its `SendWorkers`, `PanelPrime` (a connecting panel shows its saved display), `PanelDrawing` / `ModuleFeeds` / `ModuleResources` (what modules draw, read and borrow), `PreviewBackfill`, `UpdateCheck` -- in `services/` -- and `ModuleCatalog` and `OrientationReload` beside `app.py`. |
 | `_boot.py` | the one factory every UI calls. |
 | `ipc.py` · `proxy.py` · `daemon.py` | the daemon and its wire. |
 
@@ -58,29 +61,47 @@ imports no adapter, ever.
 
 ```python
 from trcc._boot import trcc
-app = trcc()                     # in-process App, or a daemon client
+app = trcc()                     # the shared App's proxy, or an in-process App
 ```
 
 It takes an optional `platform` and `renderer` for injection — that seam is what
-lets `dev/mock.py` drive any UI against a `MockPlatform` with no hardware.
+lets `dev/mock.py` drive any UI against a simulated platform
+(`DevMockPlatform`, built by `dev/_mock_bootstrap.py`) with no hardware.
 
-## In-process vs daemon mode
+## The shared App vs in-process
 
-| | default | `TRCC_DAEMON=1` |
+| | default | in-process |
 |---|---|---|
-| `trcc()` returns | `App` | `AppProxy` |
-| a dispatch is | a method call | one JSON round-trip over a Unix socket |
-| who owns USB | this process | the daemon |
+| `trcc()` returns | `AppProxy` | `App` |
+| a dispatch is | one JSON round-trip to the shared App: a Unix socket, or a named pipe on Windows | a method call |
+| who owns USB | the shared App (`trcc daemon`), started by the first UI that needs it | this process |
 
-`AppProxy` exposes **`dispatch(cmd) -> Result` and nothing else** — every other
-attribute raises. That is deliberate: a UI that reaches for `app.settings` or
-`app.devices` works locally and breaks remotely, so the proxy makes the mistake
-loud rather than silent.
+A UI builds its own in-process App only when `_boot._local_reason` names a
+reason:
 
-**Events do not cross the socket yet.** `AppProxy` has no `.events`, so the two
-graphical UIs cannot currently run as daemon clients. The wire codec for events
-exists (`encode_event` / `decode_event`); the server fan-out and the client
-reader do not.
+- `TRCC_DAEMON` is set to anything but `1`.
+- This OS has no IPC channel (`Platform.IPC_CHANNEL`), or the channel cannot
+  load here.
+- The process is root raised from a user's session (`SUDO_UID`, `PKEXEC_UID`
+  or `DOAS_USER` is set). A root login or a root service shares an App like
+  any other user.
+- The platform is a stand-in (a mock or fake), not this host's own class.
+
+If the shared App fails to start, the UI logs a warning and runs in-process.
+
+`AppProxy` implements the `CommandBus` port: `dispatch(cmd) -> Result`, `events`
+(the App's events, streamed over the channel and republished on a local bus),
+`remote`, and `on_app_gone` (told when the App stops on purpose or dies). Beyond
+the port it has only `close`, a logged no-op `start_session`, and
+`discover_and_connect`, which only asks the App for its fleet — the App already
+did that work. Every other
+attribute raises. That is deliberate: a
+UI that reaches for `app.settings` or `app.devices` works locally and breaks
+remotely, so the proxy makes the mistake loud rather than silent.
+
+When the App stops on purpose (`trcc kill`), the last line of every event
+stream says so and every open UI closes. When it dies, the stream just ends:
+each open UI starts again, which starts a new App.
 
 ## The IPC wire
 
@@ -94,21 +115,29 @@ One line of JSON per message. Three shapes:
 
 Serialization is reflective over `dataclasses.fields`, so adding a Command and
 its Result is zero-touch for IPC. `Path` travels as a string, `bytes` as
-`{"__bytes__": "<base64>"}`, and a value that cannot be represented (a live
-renderer surface) is dropped to `null` with a warning rather than crashing the
+`{"__bytes__": "<base64>"}`. A field marked `IN_PROCESS_ONLY` (a live renderer
+surface, a frame's raw pixels) is left off the wire. Any other value that cannot
+be represented is dropped to `null` with a warning, rather than crashing the
 call.
 
 Devices are addressed by **`key`** — the `"vid:pid"` string, e.g.
-`"0402:3922"` — everywhere: in Commands, on the wire, and in `app.devices`.
+`"0402:3922"`, plus `@port` (e.g. `"87ad:70db@1-13"`) when two units of one model
+are attached — everywhere: in Commands, on the wire, and in `app.devices`.
 
 ## Command bus
 
-The contract is **135 types: 101 Commands and 34 Queries**. A `Query` is a read
+The contract is a set of Commands and Queries, counted and listed in
+[`doc/REFERENCE_COMMANDS.md`](REFERENCE_COMMANDS.md). A `Query` is a read
 and nothing else; naming the kind is what makes a missing read obvious rather
 than archaeological.
 
-Dispatch is pure polymorphism — `App.dispatch` is `cmd.execute(self)`. There is
-no handler map and no registration table, so **adding a capability is one frozen
+Dispatch is pure polymorphism — `App.dispatch` ends in `cmd.execute(self)`.
+Before that it does three things each Command declares for itself. If the
+Command's `MODULE` is off or not installed, dispatch returns the refusal. If the
+Command's `REQUIRES` names a capability the device lacks, dispatch returns the
+Command's own failed Result without running it. If `USES_DEVICE` is set,
+dispatch connects the device first. There is no handler map and no registration
+table, so **adding a capability is one frozen
 dataclass with an `execute` method**, plus its Result in `core/results.py` and a
 re-export from `core/commands/__init__.py`. That last step is gated: a Command
 that is not re-exported works in-process but is undispatchable over IPC, so a
@@ -141,7 +170,7 @@ class ScsiLcd(BaseDevice[ScsiTransport], wire=Wire.SCSI): ...
 ```text
 current_platform()                 sys.platform  -> Platform
   Platform.scan_devices()                        -> list[DeviceInfo]
-    App.attach(vid, pid)
+    Connections.attach(vid, pid)
       DEVICES[info.wire]           Wire enum     -> Device subclass
         Platform.open_transport(wire, ...)       -> Transport
 ```
@@ -158,12 +187,13 @@ changes.
 
 `DisplayService` orchestrates rendering: composite background and mask, draw
 overlay elements, apply brightness and split, then hand the frame to the device.
-`RenderPipeline` in the same module owns the pure rendering half.
+The pure pieces it reuses (`bg_fit`, `encode_payload`) are concrete methods on
+the `Renderer` port in `core/ports/render.py`.
 
-Geometry is per-device and rotation-aware: `output_resolution`,
-`canvas_resolution`, and the theme/mask directories all derive from the device's
-profile and its orientation, so a portrait panel and a landscape one read the
-same code.
+Geometry is per-device and rotation-aware: the canvas, the rotation and the
+theme/mask directories all derive from the device's profile and its orientation
+(`core/geometry.py`, `plan_orientation`), so a portrait panel and a landscape
+one read the same code.
 
 The preview the GUI shows is captured **before** the device-mount rotation, so
 what you see upright is what the panel displays upright.
@@ -178,8 +208,9 @@ without a pile of `if device.is_led` branches scattered across the GUI is the
 
 ### One device → one `DevicePresentation`
 
-`ui/presentation/device_presentation.py::presentation_for(info)` maps a device's
-resolved `ProductInfo` to a toolkit-free contract: its `kind` (LED vs LCD), the
+`ui/presentation/device_presentation.py::presentation_for(kind)` maps a device's
+`Kind` (taken from its resolved `ProductInfo`, or from a Result that carries it)
+to a toolkit-free contract: its `kind` (LED vs LCD), the
 `view_name` the UI should show (`"led"` segment panel vs `"form"` theme/preview),
 and whether it has metric gauges to populate. Every graphical front-end asks this
 one function "what does this device present?" instead of each re-deriving it.
@@ -200,8 +231,8 @@ widgets**:
 
 Because they hold no toolkit, they unit-test with plain `pytest` (no
 `QApplication`), and a different presentation — the native-skin `ui/qtgui`
-rebuild, a future TUI or web UI — can bind the *same* logic. Both `ui/gui`
-(PySide6 legacy skin) and `ui/qtgui` are thin View layers that read these models
+rebuild, a future TUI or web UI — can bind the *same* logic. `ui/gui`
+(PySide6 legacy skin), `ui/hudgui` and `ui/qtgui` are thin View layers that read these models
 and poke their own widgets; neither owns the decisions.
 
 ### The boundary gate
@@ -218,10 +249,11 @@ data change (a registry row + its geometry/PM/SUB), not new UI branching.
 
 ## Settings
 
-`app.settings` holds app-wide and per-device state — resolution, orientation,
-language, temperature unit, format preferences, current theme and mask —
-persisted to `trcc.json`. Widgets read it through Commands and never keep their
-own copy.
+`app.settings` holds app-wide and per-device state — orientation, language,
+temperature unit, current theme and mask (clock formats belong to each overlay
+element) — persisted to
+`trcc.json`. Widgets read it through Commands and never keep their
+own copy. Resolution is not a setting: it comes from the device's handshake.
 
 ## Verification
 
@@ -240,7 +272,8 @@ documents below.
 ## Conventions
 
 - **Dependencies point inward.** `core/` imports nothing above it. A UI reaching
-  into `services/` or `adapters/` is a bug with a test that names it.
+  into `adapters/` outside a composition root is a bug with a test that names
+  it (`test_no_new_ui_adapter_imports`).
 - **Inject collaborators**, do not import them at the point of use. That is what
   makes the mock platform possible.
 - **Every function gets a log line.** Diagnosis happens through `trcc report`,
@@ -250,7 +283,7 @@ documents below.
 - **Type hints on public APIs**, `pathlib` over `os.path`, `dataclass` over
   dict, `Enum` over strings.
 - **Generated docs are generated.** Do not hand-edit `REFERENCE_CLI.md`,
-  `REFERENCE_PORTS.md`, `REFERENCE_COMMANDS.md` or the man pages — the
+  `REFERENCE_PORTS.md`, `REFERENCE_COMMANDS.md`, `REFERENCE_API.md` or the man pages — the
   pre-commit hook rebuilds them and a test fails if the committed copy is stale.
 
 ## Reference

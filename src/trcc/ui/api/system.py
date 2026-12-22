@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from ...core.commands import (
+    BrowseModules,
     CheckForUpdate,
     ControlCenterSnapshot,
     DisableAutostart,
@@ -17,6 +17,7 @@ from ...core.commands import (
     GetFirstRunStatus,
     GetPlatformInfo,
     GetSensorDashboard,
+    InstallModule,
     ListDevices,
     ListDisks,
     ListDiskSensors,
@@ -25,10 +26,13 @@ from ...core.commands import (
     ListGpus,
     ListLanguages,
     ListMemorySlots,
+    ListModules,
     ListSensors,
     MarkFirstRunDone,
+    ModuleIcon,
     ReadSensors,
     RefreshAutostart,
+    RemoveModule,
     RunDoctor,
     RunHealthCheck,
     RunQuickstart,
@@ -36,9 +40,11 @@ from ...core.commands import (
     RunUpgrade,
     SetDiskDevice,
     SetHddEnabled,
+    SetModuleEnabled,
     SetSensorDashboard,
+    UnlockModuleDevices,
 )
-from ...core.models import Kind, PanelConfig, SensorBinding
+from ...core.models import Kind, ModuleAsks, PanelConfig, SensorBinding
 from ...core.results import (
     AutostartResult,
     ControlCenterSnapshotResult,
@@ -56,6 +62,9 @@ from ...core.results import (
     LanguageResult,
     LanguagesListResult,
     MemorySlotsResult,
+    ModuleCatalogResult,
+    ModuleResult,
+    ModulesResult,
     QuickstartResult,
     SensorDashboardResult,
     SensorsListResult,
@@ -72,6 +81,8 @@ from .schemas import (
     DebugReportRequest,
     DiskDeviceRequest,
     HddEnabledRequest,
+    ModuleInstallRequest,
+    ModuleSwitchRequest,
     SensorDashboardRequest,
     UpgradeRequest,
 )
@@ -232,6 +243,79 @@ def list_disk_sensors(request: Request) -> DiskSensorsResult:
     """Drive thermal sensors — the list ``disk_temp`` comes from."""
     log.info("api GET /system/disk-sensors")
     return request.app.state.trcc.dispatch(ListDiskSensors())
+
+
+@router.get("/modules")
+def list_modules(request: Request) -> ModulesResult:
+    """Every module, on or off -- the API's Modules page.  ``icon`` says
+    whether ``GET /system/modules/{key}/icon`` has a symbol to serve."""
+    log.info("api GET /system/modules")
+    return request.app.state.trcc.dispatch(ListModules())
+
+
+@router.get("/modules/{key}/icon")
+def module_icon(key: str, request: Request) -> Response:
+    """Module *key*'s symbol, as the App reads it (``ModuleIcon``) -- the
+    API opens no file; 404 for a key with none."""
+    log.info("api GET /system/modules/%s/icon", key)
+    result = request.app.state.trcc.dispatch(ModuleIcon(key=key))
+    http_error_if_failed(result, status_code=404)
+    return Response(content=result.image, media_type=result.media_type)
+
+
+@router.get("/modules/available")
+def available_modules(request: Request) -> ModuleCatalogResult:
+    """Every module the signed index lists, and where this machine stands
+    with each; 502 when the index cannot be read."""
+    log.info("api GET /system/modules/available")
+    result = request.app.state.trcc.dispatch(BrowseModules())
+    http_error_if_failed(result, status_code=502)
+    return result
+
+
+@router.post("/modules/{key}/install")
+def install_module(key: str, body: ModuleInstallRequest,
+                   request: Request) -> ModuleResult:
+    """Install or update module *key*.  The body is what the user accepted;
+    409 when that is not exactly what the index lists, or it is refused."""
+    log.info("api POST /system/modules/%s/install: %s %s", key, body.capabilities,
+             body.network_hosts)
+    result = request.app.state.trcc.dispatch(InstallModule(key=key, asks=ModuleAsks(
+        capabilities=tuple(body.capabilities), network_hosts=tuple(body.network_hosts),
+        devices=tuple(body.devices))))
+    http_error_if_failed(result, status_code=409)
+    return result
+
+
+@router.delete("/modules/{key}")
+def remove_module(key: str, request: Request) -> ModuleResult:
+    """Remove installed module *key*; 409 for a built-in or one not installed."""
+    log.info("api DELETE /system/modules/%s", key)
+    result = request.app.state.trcc.dispatch(RemoveModule(key=key))
+    http_error_if_failed(result, status_code=409)
+    return result
+
+
+@router.post("/modules/{key}/unlock")
+def unlock_module(key: str, request: Request) -> ModuleResult:
+    """Let module *key* reach its USB devices -- the App asks for the
+    password; 404 for a key no module has, 409 when it is off or still
+    locked."""
+    log.info("api POST /system/modules/%s/unlock", key)
+    result = request.app.state.trcc.dispatch(UnlockModuleDevices(key=key))
+    http_error_if_failed(result, status_code=404 if not result.found else 409)
+    return result
+
+
+@router.post("/modules/{key}")
+def set_module(key: str, body: ModuleSwitchRequest,
+               request: Request) -> ModuleResult:
+    """Switch module *key* on or off; 404 for a key no module has."""
+    log.info("api POST /system/modules/%s: enabled=%s", key, body.enabled)
+    result = request.app.state.trcc.dispatch(
+        SetModuleEnabled(key=key, enabled=body.enabled))
+    http_error_if_failed(result, status_code=404 if not result.found else 409)
+    return result
 
 
 @router.post("/disk-sensors/active")
@@ -418,6 +502,26 @@ def refresh_autostart(request: Request) -> AutostartResult:
     return request.app.state.trcc.dispatch(RefreshAutostart())
 
 
+@router.get("/credits")
+def credits() -> dict[str, object]:
+    """The About every UI shows -- ``core.credits``: who TRCC is inspired by,
+    what it does, and the licensing of every work it uses."""
+    from ...core.credits import GROUPS, INSPIRATIONS, WE_LOVE, WHAT_TRCC_DOES
+    log.info("api GET /system/credits: %d group(s)", len(GROUPS))
+    return {
+        "inspired_by": [{"name": p.name, "did": p.did, "picture_by": p.picture_by,
+                         "picture_licence": p.picture_licence,
+                         "picture_page": p.picture_page} for p in INSPIRATIONS],
+        "what_trcc_does": WHAT_TRCC_DOES,
+        "we_love": WE_LOVE,
+        "groups": [{"title": title,
+                    "credits": [{"name": c.name, "author": c.author, "licence": c.licence,
+                                 "licence_url": c.licence_url, "used_for": c.used_for}
+                                for c in credits]}
+                   for title, credits in GROUPS],
+    }
+
+
 @router.get("/health")
 def health(request: Request) -> HealthReportResult:
     """Run the health check suite + return structured results."""
@@ -452,19 +556,16 @@ def quickstart(request: Request) -> QuickstartResult:
 @router.post("/debug-report")
 def debug_report(body: DebugReportRequest,
                  request: Request) -> DebugReportPayload:
-    """Generate a debug report bundle.
+    """Generate a debug report; the rendered text comes back in the body.
 
-    With ``output_path`` set, the report is also written to that
-    server-side path; without it, the rendered text comes back in the
-    response body only.
+    It took an ``output_path`` too, and wrote there — anywhere the process
+    could, over an existing file included — until the trust-boundary pass.
+    ``trcc report -o`` still writes a file, locally.
     """
-    log.info(
-        "api POST /system/debug-report: output_path=%s log_tail_lines=%s",
-        body.output_path, body.log_tail_lines,
-    )
-    out = Path(body.output_path) if body.output_path else None
+    log.info("api POST /system/debug-report: log_tail_lines=%s",
+             body.log_tail_lines)
     result = request.app.state.trcc.dispatch(GenerateDebugReport(
-        output_path=out, log_tail_lines=body.log_tail_lines,
+        log_tail_lines=body.log_tail_lines,
     ))
     http_error_if_failed(result)
     return result
@@ -481,15 +582,14 @@ def check_update(request: Request) -> UpdateCheckResult:
 @router.post("/upgrade")
 def upgrade(body: UpgradeRequest,
             request: Request) -> UpgradeResult:
-    """Upgrade trcc-linux via the detected package manager.
+    """The command that upgrades this TRCC install — returned, never run.
 
-    Pass ``dry_run=true`` to get the command without executing it —
-    GUIs should always probe with dry-run first and confirm before
-    running with sudo.
+    It used to run the OS package manager as root from this request.
+    ``dry_run`` in the body is still accepted and changes nothing.
     """
     log.info("api POST /system/upgrade: dry_run=%s", body.dry_run)
     result = request.app.state.trcc.dispatch(
-        RunUpgrade(dry_run=body.dry_run),
+        RunUpgrade(),
     )
     return result
 

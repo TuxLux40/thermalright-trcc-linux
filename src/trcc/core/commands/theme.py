@@ -2,42 +2,62 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
 from .._safe import is_safe_user_name, is_under
 from ..errors import (
+    DeviceNotConnectedError,
+    DeviceNotFoundError,
     HttpFetchError,
     ThemeError,
     TransportError,
     TrccError,
+    VideoExportError,
 )
 from ..events import (
+    DataInstalled,
     ErrorOccurred,
     FrameSent,
+    ThemeDeleted,
     ThemeExported,
     ThemeImported,
     ThemeLoaded,
     ThemeSaved,
 )
 from ..geometry import content_is_portrait, save_folder_resolution
-from ..models import ZT_MAX_DURATION_MS, ThemeDir, VideoExportRequest
+from ..logs import per_frame
+from ..models import (
+    CUTTER_DEFAULT_FPS,
+    CUTTER_FPS_CHOICES,
+    ZT_MAX_DURATION_MS,
+    Capability,
+    FitMode,
+    ModuleBackground,
+    PanelSource,
+    ThemeBackground,
+    ThemeDir,
+    VideoExportRequest,
+)
 from ..ports import ContentStore
-from ..registry import find_product
 from ..results import (
+    ClipPreviewResult,
     CloudCategoryEntry,
     CloudThemeEntryResult,
     CloudThemeLoadResult,
     CloudThemesListResult,
+    CreateThemeResult,
     DeleteThemeResult,
     EnsureDataDownloadResult,
-    ExportConfigResult,
     FileEntry,
-    ImportConfigResult,
     MasksListResult,
     MaskUploadResult,
+    Result,
     ThemeDcExportResult,
     ThemeExportResult,
     ThemeImportResult,
@@ -50,32 +70,44 @@ from ..results import (
 )
 from ._base import Command, Query
 from ._helpers import (
+    _drive_game_mode,
+    _drive_slideshow,
     _invalidate_scene,
-    _json_default_tuple,
+    _live_sensors,
+    _publish_background,
     _publish_if_disconnect,
+    _require_connected_device,
     _resolve_oriented_resolution,
     _search_theme_by_name,
     as_working_layer,
+    decoded_size,
     device_overlay_layout,
+    enter_orientation,
+    fit_mask_upload,
+    native_canvas,
     oriented_theme_path,
     overlay_elements_to_dc,
+    screencast_dc_flags,
+    seed_screencast_rect,
+    user_mask_flags,
+    user_theme_dirs,
+    user_theme_path,
 )
-from .device import (
-    ApplyMask,
-    PlayVideo,
-    SetMaskPosition,
-    SetMediaPlayer,
-    StartScreencast,
-    StopVideo,
-)
+from .background import SetBackground, SetBackgroundMode, SetMediaPlayer
+from .cast import StartScreencast, _stop_cast
+from .frames import DeviceCanvas
+from .overlay import ApplyMask, EnableOverlay, SetMaskPosition, SetOverlayConfig
+from .video import PlayVideo, StopVideo
 
 if TYPE_CHECKING:
     from ...app import App
     from ..models import DeviceSettings, Theme
+    from ..ports import Device
 
 from ..models import MEDIA, MediaKind
 
 log = logging.getLogger(__name__)
+frame_log = per_frame(__name__)
 
 
 def _theme_preview(themes: ContentStore, theme_dir: Path) -> str:
@@ -101,6 +133,38 @@ def _cloud_preview(web_dir: Path | None, theme_id: str) -> str:
     return str(png) if png.is_file() else ""
 
 
+def _layer_laid_out_elsewhere(app: App, key: str, catalog: str) -> str | None:
+    """Why *key*'s working layer does not belong to theme folder *catalog*.
+
+    ``None`` when it does, or when there is no layer.  The C# keys every layout
+    by its theme folder (``ThemeML``: resolution and orientation) and a
+    rotation reloads the rotated folder's own theme (FormCZTV.cs:1927-1960);
+    a layer laid out in another folder has coordinates for another canvas.
+
+    A layer saved before the folder was recorded is judged by where it lies:
+    an element outside the device's canvas is the mark of the rotation bug
+    this rule fixes, and the one state that must not be kept.
+    """
+    dev = app.settings.for_device(key)
+    if dev.user_overlay_elements is None:
+        return None
+    if dev.user_overlay_catalog is not None:
+        answer = (None if dev.user_overlay_catalog == catalog
+                  else f"laid out in {dev.user_overlay_catalog}, not {catalog}")
+        log.debug("_layer_laid_out_elsewhere: %s → %s", key, answer)
+        return answer
+    canvas = _resolve_oriented_resolution(app, key)
+    if canvas is None:
+        log.debug("_layer_laid_out_elsewhere: %s has no canvas yet", key)
+        return None
+    w, h = canvas
+    outside = [e.id for e in dev.user_overlay_elements if e.x >= w or e.y >= h]
+    log.debug("_layer_laid_out_elsewhere: %s unrecorded, %d outside %dx%d",
+              key, len(outside), w, h)
+    return (f"an unrecorded layer with {len(outside)} element(s) outside "
+            f"{w}x{h}") if outside else None
+
+
 @dataclass(frozen=True, slots=True)
 class LoadTheme(Command[ThemeResult]):
     """Parse a theme, persist it, render the first frame, and send it.
@@ -109,16 +173,64 @@ class LoadTheme(Command[ThemeResult]):
     takes effect on next connect.  If no Renderer is attached to the
     App, the send step is skipped (parse + persist only).
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
     key: str
     path: Path
     # Explicit user theme switch (default) establishes the theme's own state
     # and DROPS the device's overrides — live overlay edits, the applied mask,
     # AND the cloud-background / video override — so the new theme starts
-    # clean from its bundled assets.  RestoreLastTheme passes
+    # clean from its bundled assets.  RestoreDeviceState passes
     # ``reset_overrides=False`` — a reconnect / restart / view-switch keep-
     # alive PRESERVES those overrides (all persisted in config.json) instead
     # of reverting to the theme's bundled layout/background.
     reset_overrides: bool = True
+    # False when TRCC shows the theme by itself -- a restore with nothing saved
+    # falls back to Theme1.  Nobody picked it, so the panel's background choice
+    # (a module's, e.g. the Audio Visualizer) stays: only a picked theme ends it.
+    picked: bool = True
+
+    def _play_module_background(self, app: App, theme: Theme, ref: str,
+                                prefix: str, payload: dict[str, Any]) -> Result | None:
+        """Hand *theme*'s module background to the module that draws it --
+        or, while that module is off, keep it waiting for it.  None when it
+        did not play."""
+        kind = app.drawing.background_kind(prefix)
+        if kind is not None:
+            log.info("LoadTheme: %s's background is %s — the module plays it",
+                     theme.name, ref)
+            played = kind.play(self.key, payload)
+            if not played.ok:
+                log.warning("LoadTheme: %s's background cannot play (%s) — "
+                            "showing the theme without it", theme.name,
+                            played.message)
+            return played
+        owner = app.catalog.background_owner(prefix)
+        if owner is None:
+            log.warning("LoadTheme: %s's background %s is drawn by no installed "
+                        "module — showing the theme without it", theme.name, ref)
+            return None
+        log.info("LoadTheme: %s's background waits for the %s module",
+                 theme.name, owner)
+        app.settings.set_pending_background(self.key, ref)
+        return None
+
+    def _apply_background_switch(self, app: App, theme: Theme) -> None:
+        """A picked theme sets the background switch to its own, as the C#'s
+        theme click does: ``Theme_Click_Event`` -> ``ReadSystemConfiguration``
+        reads ``myBjxs`` (FormCZTV.cs:6956) and ``SetDrawBkImage`` draws the
+        background or not.  A mask's file does not (``ThemeMask`` reads with
+        ``readMyMode: false``), nor does a restore.  Off is ``transparent``;
+        on brings the theme's background back if it was off -- a ``color``
+        fill, which the C# has no switch for, is left as it is."""
+        shown = theme.config.get("background_display", True) is not False
+        mode = app.settings.for_device(self.key).background_mode
+        wanted = ("transparent" if not shown
+                  else "theme" if mode == "transparent" else mode)
+        log.info("LoadTheme: %s's background switch is %s -- mode %s -> %s",
+                 theme.name, "on" if shown else "off", mode, wanted)
+        if wanted != mode:
+            app.dispatch(SetBackgroundMode(key=self.key, mode=wanted))
 
     def _loaded(
         self, theme: Theme, path: str, *, ok: bool, message: str,
@@ -142,6 +254,25 @@ class LoadTheme(Command[ThemeResult]):
         )
 
     def execute(self, app: App) -> ThemeResult:
+        """Load the theme -- and say so when its background needs a module
+        that is off: the theme shows its mask and readings, and its
+        background plays the moment that module is on."""
+        result = self._load(app)
+        # Its module element (#328), after ``_load`` adopted the layout --
+        # ThemeLoaded is published before that, so it cannot be the hook.
+        app.drawing.sync_element(self.key)
+        needs = waiting_module(app, self.key)
+        if not needs or not result.theme_name:
+            return result
+        log.info("LoadTheme: %s needs the %s module for its background",
+                 result.theme_name, needs)
+        return replace(result, needs_module=needs,
+                       message=f"{result.message} -- its background needs "
+                               f"{needs}: turn it on in Modules")
+
+    def _load(self, app: App) -> ThemeResult:
+        """Load in order: make the theme active, settle the panel's background
+        choice, adopt its layout, masks and cast region, then show it."""
         log.info("LoadTheme: key=%s path=%s reset_overrides=%s",
                  self.key, self.path, self.reset_overrides)
         try:
@@ -152,86 +283,118 @@ class LoadTheme(Command[ThemeResult]):
             app.events.publish(ErrorOccurred(message=str(e), kind="theme",
                                              key=self.key))
             return ThemeResult(ok=False, key=self.key, message=str(e))
-
-        # Persist the absolute path — names are display strings, paths
-        # are the stable reference RestoreLastTheme needs.
-        app.settings.set_current_theme(self.key, str(theme.path.resolve()))
-        # Set the new theme BEFORE StopVideo: StopVideo's VideoStopped
-        # publish is handled synchronously by _DeviceRenderObserver, which
-        # re-renders using whatever theme is currently in ``active_themes``.
-        # If the old (about-to-be-replaced) theme were still active at that
-        # point, and it had a bundled video, DisplayService._resolve_background
-        # would decode + cache that video into MediaService as a side effect
-        # of the read — then LoadTheme's own render just below would see that
-        # stale playback and use it instead of the new theme's background
-        # (animated→static switches silently kept showing the old animation
-        # until a second click finally cleared it).
-        app.active_themes[self.key] = theme
-        # Single source of truth for "stop the previous video + clear the
-        # cloud-background override + invalidate the scene cache": ``StopVideo``
-        # (publishes VideoStopped, clears background_path, unloads playback).
-        # ONLY on an explicit load — on a restore (reconnect / view-switch
-        # keep-alive) the user's current cloud background + playback must
-        # survive, otherwise picking the System-Info tab silently reverted the
-        # background to the theme's bundled one (StopVideo cleared the override).
-        #
-        # A video-backed new theme is a REPLACE, not a stop-then-start, so it
-        # skips the unload: ``PlayVideo`` below overwrites the playback AND the
-        # background_path override atomically (``MediaService.load_video``
-        # assigns ``_playbacks[key]``; ``PlayVideo`` persists the new path).
-        # Unloading first opened a window where the device was mid-load with no
-        # playback at all — every render fired in that window (MaskApplied,
-        # MaskPositionChanged, and any SensorsUpdated off the metrics thread)
-        # found none and re-decoded the whole video just to paint one frame,
-        # which is what made one theme apply cost three full decodes.  The
-        # static path still stops, so an animated→static switch clears the old
-        # animation exactly as before.
-        video_path = app.themes.video_path(theme)
-        if self.reset_overrides and video_path is None:
-            StopVideo(key=self.key).execute(app)
-        elif video_path is not None:
-            log.info(
-                "LoadTheme: %s is video-backed (%s) — replacing the playback "
-                "in place, not stopping it first",
-                theme.name, video_path.name,
-            )
+        # The absolute path: names are display strings, the path is the
+        # stable reference RestoreDeviceState needs.
+        path = str(theme.path.resolve())
+        video_path = self._make_active(app, theme, path)
+        drawing, module_bg = self._settle_background_choice(app, theme)
         app.events.publish(ThemeLoaded(key=self.key, theme_name=theme.name))
         log.info(
             "LoadTheme: %s loaded — prior playback + cloud-bg override "
             "cleared, scene cache invalidated, active theme persisted",
             theme.name,
         )
+        catalog = theme.path.parent.name
+        self._adopt_layout(app, theme, catalog)
+        self._apply_masks(app, theme, catalog)
+        # The theme's screencast region (the C#'s Jp*, read from every DC it
+        # loads).  AFTER the bundled mask, so the theme's own wins over its
+        # mask's; on a restore only when the device never had one, so a
+        # reconnect does not undo the user's edit.
+        if (self.reset_overrides
+                or app.settings.for_device(self.key).screencast_rect is None):
+            seed_screencast_rect(app, self.key, theme.config,
+                                 f"theme {theme.name}")
+        self._place_own_mask(app, theme)
+        return self._show(app, theme, path, video_path, module_bg, drawing)
 
-        # Explicit switch establishes the theme's own overlay layout as the
-        # device's WORKING layer — the C#'s model, where loading a theme reads
-        # its config1.dc straight into the one array the editor shows, the
-        # renderer draws and the save writes back
-        # (2.1.6 FormCZTV.cs:6951 → ReadSystemConfiguration →
-        # UCXiTongXianShiSet_UCXiTongXianShiSubArray, which clears then re-adds).
-        #
-        # This REPLACED a clear-to-empty.  Both make the render show this
-        # theme's elements instead of edits made against the theme the user
-        # just left, because an empty user layer falls through to the theme —
-        # but only a populated one can tell "the user has no layout" apart from
-        # "the user emptied their layout", which is what an empty clear could
-        # never express (#276).
-        #
-        # Still skipped on restore (reset_overrides=False): a reconnect must
-        # keep the persisted edits, not overwrite them with the theme's.
-        if self.reset_overrides:
+    def _make_active(self, app: App, theme: Theme, path: str) -> Path | None:
+        """Persist *theme* as the device's theme, make it active, end a pushed
+        frame's hold and stop the previous video.  Returns the theme's own
+        video, which decides the stop here and the play in :meth:`_show`.
+
+        Active BEFORE ``StopVideo``: its ``VideoStopped`` re-renders at once
+        from ``active_themes``, and with the old theme still there its video
+        was decoded back into the cache and shown instead of the new
+        background.  A video theme is not stopped at all -- ``PlayVideo``
+        replaces the playback in place; unloading first left a window where
+        every render re-decoded the whole video.  A restore stops nothing, so
+        the user's background and playback survive a reconnect."""
+        app.settings.set_current_theme(self.key, path)
+        app.active_themes[self.key] = theme
+        if self.key in app.held:     # a theme load ends a push's hold (#306)
+            log.info("LoadTheme: %s released from a pushed frame's hold",
+                     self.key)
+            app.held.discard(self.key)
+        video_path = app.themes.video_path(theme)
+        if self.reset_overrides and video_path is None:
+            # Unload only: a picked load ends the choice itself, in
+            # :meth:`_settle_background_choice` (an unpicked one keeps it).
+            StopVideo(key=self.key, keep_override=True).execute(app)
+        elif video_path is not None:
+            log.info(
+                "LoadTheme: %s is video-backed (%s) — replacing the playback "
+                "in place, not stopping it first",
+                theme.name, video_path.name,
+            )
+        return video_path
+
+    def _settle_background_choice(
+        self, app: App, theme: Theme,
+    ) -> tuple[str | None, tuple[str, str, dict[str, Any]] | None]:
+        """A picked theme ends the panel's background choice: its own
+        background takes the panel -- or the media player, module or cast it
+        carries, each choosing itself in :meth:`_show`.  One TRCC shows by
+        itself (``picked=False``) leaves the choice alone.
+
+        A module's background (an audio visual) is a background like any
+        other: a theme picked without one ends the one drawing -- its driver
+        ends itself within a tick -- and one waiting for its module stops
+        waiting.  Returns the module that was drawing, read BEFORE the reset
+        that ends it, and the theme's own module background."""
+        drawing = app.settings.for_device(self.key).chosen_module
+        if self.reset_overrides and self.picked:
+            app.settings.set_background(self.key, ThemeBackground())
+            self._apply_background_switch(app, theme)
+        module_bg = app.themes.module_background(theme)
+        if self.reset_overrides and module_bg is None and not self.picked:
+            log.info("LoadTheme: %s shown by TRCC, not picked -- the panel's "
+                     "background choice stays", theme.name)
+        if self.reset_overrides and self.picked and module_bg is None:
+            if drawing is not None:
+                log.info("LoadTheme: %s has no module background — ending "
+                         "the %s one drawing", theme.name, drawing)
+                _publish_background(app, self.key)
+            if app.settings.for_device(self.key).pending_background is not None:
+                app.settings.set_pending_background(self.key, None)
+        return drawing, module_bg
+
+    def _adopt_layout(self, app: App, theme: Theme, catalog: str) -> None:
+        """Make the theme's overlay elements the device's WORKING layer -- the
+        C#'s model, where loading a theme reads its config1.dc straight into
+        the one array the editor shows, the renderer draws and the save writes
+        back (2.1.6 FormCZTV.cs:6951 → ReadSystemConfiguration →
+        UCXiTongXianShiSet_UCXiTongXianShiSubArray, which clears then re-adds).
+        A populated layer, not an empty one, so "the user has no layout" stays
+        apart from "the user emptied their layout" (#276).
+
+        A restore keeps the persisted edits -- unless they were laid out in
+        another catalog, where they do not fit this theme."""
+        elsewhere = (None if self.reset_overrides
+                     else _layer_laid_out_elsewhere(app, self.key, catalog))
+        if self.reset_overrides or elsewhere:
             adopted = as_working_layer(theme.config.get("elements"))
             log.info(
                 "LoadTheme: adopting %s's %d overlay element(s) as the "
-                "working layer for %s (explicit theme switch)",
-                theme.name, len(adopted), self.key,
+                "working layer for %s (%s)", theme.name, len(adopted), self.key,
+                elsewhere or "explicit theme switch",
             )
-            app.settings.set_user_overlay_elements(self.key, adopted)
+            app.settings.set_user_overlay_elements(self.key, adopted, catalog)
         elif app.settings.for_device(self.key).user_overlay_elements is None:
             # Restore, and the working layer is empty — the state every
             # config written before the layer existed is in.  Seed it from the
             # theme so the device has an addressable layout on the very first
-            # reconnect after upgrading, instead of only after the user next
-            # picks a theme by hand.
+            # reconnect after upgrading.
             #
             # SAFE ONLY WHILE THE PRECEDENCE RESOLVER IS LIVE.  Empty currently
             # means "no layout of my own" and resolves to the theme's anyway,
@@ -247,193 +410,234 @@ class LoadTheme(Command[ThemeResult]):
                     "element(s) from %s for %s",
                     len(seeded), theme.name, self.key,
                 )
-                app.settings.set_user_overlay_elements(self.key, seeded)
+                app.settings.set_user_overlay_elements(self.key, seeded, catalog)
+        elif app.settings.for_device(self.key).user_overlay_catalog is None:
+            log.info("LoadTheme: %s's working layer fits — recording it as "
+                     "laid out in %s", self.key, catalog)
+            app.settings.set_user_overlay_catalog(self.key, catalog)
 
-        # If device is attached + connected + Renderer available, send an
-        # immediate first frame.  Otherwise the theme is saved for the
-        # next connect / tick.
-        theme_path_str = str(theme.path.resolve())
+    def _apply_masks(self, app: App, theme: Theme, catalog: str) -> None:
+        """An explicit switch drops the applied-mask override, then applies
+        the mask the theme bundles.  The override goes FIRST, so a theme with
+        its own mask still gets it: dropping the override is not refusing the
+        theme's.  Otherwise the previous theme's mask bled onto the next
+        maskless one.  A restore keeps the user's mask -- re-applying the
+        theme's would replace it, and ApplyMask wipe the restored edits.
 
-        # A theme can carry an attached mask under a top-level ``mask``
-        # key — a library ref (``web/zt{w}{h}/<id>``, written by SaveTheme)
-        # or a legacy absolute path.  ``mask_path`` resolves either shape
-        # to the absolute ``01.png`` (relative refs would never load via
-        # ``Path("web/...")``, which is relative to cwd).  ``ApplyMask``
-        # then applies the image + auto-position; the mask's overlay
-        # layout, when the theme has one, lives in the theme's own inline
-        # ``elements`` — ApplyMask won't clobber it unless the resolved
-        # mask dir carries its own ``config1.dc``.
-        # On restore (reset_overrides=False) the user's last-applied mask is
-        # already persisted — do NOT re-apply the theme's bundled mask, which
-        # would override it (and ApplyMask would wipe the restored edits).
-        # An explicit theme switch drops the applied-mask override, which this
-        # Command's ``reset_overrides`` docstring has always claimed and never
-        # did.  Only the gui got it, by clearing ``mask_path`` by hand right
-        # before dispatching — so the CLI, the API and qtgui kept the previous
-        # theme's mask layered over the new theme's background.  ``SaveTheme``
-        # names the failure exactly where it clears the same field: "an
-        # override survives the next switch, so it would bleed this theme's
-        # mask onto the next maskless theme the user picks."
-        #
-        # Cleared BEFORE the embedded-mask block below, so a theme that bundles
-        # its own mask still gets it applied — dropping the OVERRIDE is not the
-        # same as refusing the theme's own.
+        The bundled ``mask`` is a library ref (``web/zt{w}{h}/<id>``, written
+        by SaveTheme) or a legacy absolute path; ``mask_path`` resolves either
+        to the absolute ``01.png``."""
         if self.reset_overrides:
             log.info("LoadTheme: %s — dropping the applied-mask override "
                      "(explicit theme switch)", self.key)
             app.settings.set_mask_path(self.key, None)
         else:
-            # The silent-skip case rule 5 asks for: on restore this is the
-            # RIGHT answer, and a reader chasing "my mask vanished" needs to
-            # see that it was kept on purpose, not that nothing happened.
+            # Kept on purpose, and said so: a reader chasing "my mask
+            # vanished" must see it was kept, not that nothing happened.
             log.info("LoadTheme: %s — keeping the applied mask (restore, "
                      "reset_overrides=False)", self.key)
         embedded_mask = theme.config.get("mask") if self.reset_overrides else None
-        if isinstance(embedded_mask, str) and embedded_mask:
-            resolved_mask = app.themes.mask_path(theme)
-            if resolved_mask is not None:
-                apply = ApplyMask(key=self.key, path=resolved_mask).execute(app)
-                if apply.ok:
-                    log.info("LoadTheme: applied mask %s → %s (%s)",
-                             embedded_mask, resolved_mask, theme.name)
-                else:
-                    log.warning(
-                        "LoadTheme: theme %s mask %s resolved to %s but "
-                        "ApplyMask failed: %s", theme.name, embedded_mask,
-                        resolved_mask, apply.message,
-                    )
-            else:
-                log.warning(
-                    "LoadTheme: theme %s declares mask %r but it did not "
-                    "resolve — skipping", theme.name, embedded_mask,
-                )
+        if not (isinstance(embedded_mask, str) and embedded_mask):
+            return
+        resolved_mask = app.themes.mask_path(theme)
+        if resolved_mask is None:
+            log.warning(
+                "LoadTheme: theme %s declares mask %r but it did not "
+                "resolve — skipping", theme.name, embedded_mask,
+            )
+            return
+        apply = ApplyMask(key=self.key, path=resolved_mask).execute(app)
+        if not apply.ok:
+            log.warning(
+                "LoadTheme: theme %s mask %s resolved to %s but "
+                "ApplyMask failed: %s", theme.name, embedded_mask,
+                resolved_mask, apply.message,
+            )
+            return
+        log.info("LoadTheme: applied mask %s → %s (%s)",
+                 embedded_mask, resolved_mask, theme.name)
+        # ApplyMask adopts the MASK's config1.dc as the working layer -- right
+        # for a mask the user picks, wrong here.  A theme that bundles a mask
+        # is a SAVED theme, and its inline elements are the final layout the
+        # user saw (SaveTheme bakes user > mask > theme into them), so they
+        # win (#301).  Only when it HAS elements: a legacy config.json with
+        # an empty ``dc`` keeps showing its mask's layout.
+        if own := as_working_layer(theme.config.get("elements")):
+            log.info("LoadTheme: %s keeps its own %d element(s) "
+                     "over the bundled mask's layout", theme.name, len(own))
+            app.settings.set_user_overlay_elements(self.key, own, catalog)
 
-        # Theme's OWN 01.png mask: the DC trailer's mask_position is
-        # the mask CENTER on the canvas; the renderer wants the
-        # TOP-LEFT.  Same conversion ApplyMask runs — port the legacy
-        # behavior here so a freshly-loaded theme renders its bundled
-        # mask at the right spot, not stored-center-as-top-left.
+    def _place_own_mask(self, app: App, theme: Theme) -> None:
+        """Place the theme's OWN ``01.png``: the DC trailer stores the mask's
+        CENTER on the canvas, the renderer wants its TOP-LEFT -- the same
+        conversion ApplyMask runs, so a fresh load draws it where it belongs.
+
+        Visibility is NOT set from the theme: the DC's ``mask_visible`` is
+        design metadata ("this theme had a mask"), not a runtime switch."""
         from ...services.overlay import OverlayService
         theme_mask = ThemeDir(theme.path).mask
         pos = theme.config.get("mask_position")
-        if (
-            self.reset_overrides
-            and theme_mask.is_file() and isinstance(pos, (list, tuple))
-            and len(pos) == 2
-        ):
-            device = app.devices.get(self.key)
-            canvas: tuple[int, int] = (0, 0)
-            if device is not None and device.profile is not None:
-                canvas = device.profile.resolution
-            if canvas != (0, 0) and app._renderer is not None:  # pyright: ignore[reportPrivateUsage]
-                try:
-                    img = app._renderer.open_image(theme_mask)  # pyright: ignore[reportPrivateUsage]
-                    mw, mh = app._renderer.surface_size(img)  # pyright: ignore[reportPrivateUsage]
-                except Exception as e:
-                    log.warning(
-                        "LoadTheme: failed to size %s (%s) — using stored center",
-                        theme_mask, e,
-                    )
-                    mw, mh = (0, 0)
-                if mw > 0 and mh > 0:
-                    px, py = OverlayService.calculate_mask_position(
-                        theme.path, (mw, mh), canvas,
-                    )
-                    SetMaskPosition(key=self.key, x=px, y=py).execute(app)
-                    log.info(
-                        "LoadTheme: %s mask %dx%d on %dx%d canvas → "
-                        "top-left (%d, %d) [center stored = %r]",
-                        theme.name, mw, mh, canvas[0], canvas[1], px, py,
-                        list(pos),
-                    )
-        # NB: do NOT dispatch SetMaskVisible from theme.config here.
-        # Legacy's ``OverlayService.theme_mask_visible`` defaults True
-        # and only toggles via explicit user action — the DC trailer's
-        # ``mask_visible`` field is a theme-design metadata flag
-        # ("this theme had a mask"), not a runtime visibility override.
+        if not (self.reset_overrides and theme_mask.is_file()
+                and isinstance(pos, (list, tuple)) and len(pos) == 2):
+            return
+        device = app.devices.get(self.key)
+        canvas: tuple[int, int] = (0, 0)
+        if device is not None and device.profile is not None:
+            canvas = device.profile.resolution
+        if canvas == (0, 0) or app._renderer is None:
+            return
+        try:
+            img = app._renderer.open_image(theme_mask)
+            mw, mh = app._renderer.surface_size(img)
+        except Exception as e:
+            log.warning(
+                "LoadTheme: failed to size %s (%s) — using stored center",
+                theme_mask, e,
+            )
+            return
+        if mw <= 0 or mh <= 0:
+            return
+        px, py = OverlayService.calculate_mask_position(
+            theme.path, (mw, mh), canvas,
+        )
+        SetMaskPosition(key=self.key, x=px, y=py).execute(app)
+        log.info(
+            "LoadTheme: %s mask %dx%d on %dx%d canvas → "
+            "top-left (%d, %d) [center stored = %r]",
+            theme.name, mw, mh, canvas[0], canvas[1], px, py, list(pos),
+        )
 
+    def _show(
+        self, app: App, theme: Theme, path: str, video_path: Path | None,
+        module_bg: tuple[str, str, dict[str, Any]] | None, drawing: str | None,
+    ) -> ThemeResult:
+        """Put the loaded theme on the panel.  The first source the theme
+        carries wins: its cast, its media player, its module background, its
+        video -- else a rendered first frame.  With the panel away or no
+        Renderer the theme is only saved, for the next connect."""
         device = app.devices.get(self.key)
         if device is None or not device.is_connected:
             return self._loaded(
-                theme, theme_path_str,
-                ok=True,
+                theme, path, ok=True,
                 message=f"Theme '{theme.name}' saved (device not connected)",
             )
-        if app._renderer is None:  # pyright: ignore[reportPrivateUsage]
+        if app._renderer is None:
             return self._loaded(
-                theme, theme_path_str,
-                ok=True,
+                theme, path, ok=True,
                 message=f"Theme '{theme.name}' saved (no Renderer attached)",
             )
-
-        # Screencast-backed theme: resume the saved screen-capture region as
-        # the display source (mutually exclusive with a video/image bg).
-        region = app.themes.screencast_region(theme)
-        if region is not None:
-            x, y, w, h, audio = region
-            log.info("LoadTheme: %s carries a screencast region %s — "
-                     "dispatching StartScreencast", theme.name, region)
-            sc = app.dispatch(StartScreencast(
-                key=self.key, x=x, y=y, w=w, h=h, audio=audio,
-            ))
-            return self._loaded(
-                theme, theme_path_str,
-                ok=sc.ok,
-                message=f"Theme '{theme.name}' loaded — {sc.message}"
-                         if sc.ok else f"Theme '{theme.name}': {sc.message}",
-            )
-
-        # Media-player-backed theme: resume the saved source URI via the same
-        # Command every UI dispatches (restores the setting + plays a local
-        # source; a web URL is referenced — streaming playback is a runtime
-        # feature).
-        media_uri = app.themes.media_player_uri(theme)
-        if media_uri is not None:
-            log.info("LoadTheme: %s carries a media-player source %r — "
-                     "dispatching SetMediaPlayer", theme.name, media_uri)
-            app.dispatch(SetMediaPlayer(key=self.key, uri=media_uri))
-
-        # Video-backed themes (Theme.{mp4,mov,webm,zt}) go through the
-        # PlayVideo pipeline so the same VideoStarted event fires for
-        # local + cloud + user-loaded videos — UI handler subscribes
-        # once and starts its animation timer for any of them.  Static
-        # themes (00.png) keep the build-frame-and-send path below.
-        # ``video_path`` was resolved up top — it decides both the
-        # stop-vs-replace branch and this dispatch, so it is read once.
-        if video_path is not None:
-            log.info(
-                "LoadTheme: %s has bundled video %s — dispatching PlayVideo",
-                theme.name, video_path.name,
-            )
-            play = app.dispatch(PlayVideo(key=self.key, path=video_path))
-            if not play.ok:
+        if (shown := self._resume_cast(app, theme, path)) is not None:
+            return shown
+        if (shown := self._resume_media_player(app, theme, path)) is not None:
+            return shown
+        # Picked, its module plays it; on a restore the device's own choice
+        # stands (``RestoreDeviceState`` resumes it).  One whose module is off
+        # waits for it (``pending_background``).
+        if module_bg is not None and self.reset_overrides:
+            played = self._play_module_background(app, theme, *module_bg)
+            if played is not None and played.ok:
                 return self._loaded(
-                theme, theme_path_str,
-                ok=False,
-                message=f"Theme '{theme.name}': {play.message}",
-            )
-            return self._loaded(
-                theme, theme_path_str,
-                ok=True,
-                message=f"Theme '{theme.name}' loaded — playing "
-                         f"{video_path.name} ({play.frame_count} frame(s))",
-            )
+                    theme, path, ok=True,
+                    message=f"Theme '{theme.name}' loaded — {played.message}")
+            # A refused play recorded no choice, so the one drawing still
+            # stood: the status kept naming it and the next reconnect brought
+            # it back over this theme.  ``drawing`` was read before the reset.
+            if drawing is not None:
+                log.info("LoadTheme: %s — ending the %s background that "
+                         "was drawing", theme.name, drawing)
+                app.settings.end_background(self.key, ModuleBackground)
+                _publish_background(app, self.key)
+        if video_path is not None:
+            return self._play_own_video(app, theme, path, video_path)
+        return self._render_first_frame(app, theme, path, device)
 
-        # Read live sensors so the first frame the device sees after a
-        # theme load has real metric values painted, not the no-sensor
-        # warning at every overlay element.  RenderAndSend takes over
-        # from the next tick onward.  Personalize via the same helper
-        # used by MetricsLoop + ReadSensors + RenderAndSend so this
-        # one-shot first-frame matches the cadence the periodic
-        # broadcast will deliver.
-        from ...services.metrics_personalize import personalize_readings
-        s_app = app.settings.app
+    def _resume_cast(
+        self, app: App, theme: Theme, path: str,
+    ) -> ThemeResult | None:
+        """The theme's saved screencast region becomes the panel's source.
+
+        A theme without one ends a running cast when it was PICKED -- a theme
+        is a display source too, and the capture would run on behind it.  When
+        nobody picked it (a reconnect, a restart, the fallback) the user's cast
+        stays the source and the load ends here: the theme's own player,
+        module or video would take the slot, and the one-source rule clear the
+        region just kept (his decision 2026-11-04: a cast comes back).
+        None when the load goes on."""
+        region = app.themes.screencast_region(theme)
+        casting = app.settings.for_device(self.key).screencast_region is not None
+        if region is None and casting and not (
+                self.reset_overrides and self.picked):
+            log.info("LoadTheme: %s shown by TRCC, not picked -- the panel's "
+                     "cast stays its source", theme.name)
+            return self._loaded(theme, path, ok=True,
+                                message=f"Theme '{theme.name}' loaded — the "
+                                        "screencast stays")
+        if region is None:
+            if casting:
+                log.info("LoadTheme: %s carries no screencast — ending the "
+                         "running one", theme.name)
+                _stop_cast(app, self.key)   # this theme takes the panel
+            return None
+        x, y, w, h, audio = region
+        log.info("LoadTheme: %s carries a screencast region %s — "
+                 "dispatching StartScreencast", theme.name, region)
+        sc = app.dispatch(StartScreencast(
+            key=self.key, x=x, y=y, w=w, h=h, audio=audio,
+        ))
+        return self._loaded(
+            theme, path, ok=sc.ok,
+            message=f"Theme '{theme.name}' loaded — {sc.message}"
+                     if sc.ok else f"Theme '{theme.name}': {sc.message}",
+        )
+
+    def _resume_media_player(
+        self, app: App, theme: Theme, path: str,
+    ) -> ThemeResult | None:
+        """The theme's saved media-player source, through the Command every UI
+        dispatches (a local file, or a web URL as a live stream).  The player
+        IS the panel's source then, so the load ends here: going on played
+        the theme's own video, and the one-source rule cleared the player just
+        resumed (measured 2026-11-04).  None when the theme has no player."""
+        media_uri = app.themes.media_player_uri(theme)
+        if media_uri is None:
+            return None
+        log.info("LoadTheme: %s carries a media-player source %r — "
+                 "dispatching SetMediaPlayer", theme.name, media_uri)
+        mp = app.dispatch(SetMediaPlayer(key=self.key, uri=media_uri))
+        return self._loaded(
+            theme, path, ok=mp.ok,
+            message=f"Theme '{theme.name}' loaded — {mp.message}"
+                     if mp.ok else f"Theme '{theme.name}': {mp.message}",
+        )
+
+    def _play_own_video(
+        self, app: App, theme: Theme, path: str, video_path: Path,
+    ) -> ThemeResult:
+        """The theme's bundled video (``Theme.{mp4,mov,webm,zt}``), through
+        the PlayVideo pipeline so the same VideoStarted fires for local, cloud
+        and user videos.  It plays, and chooses nothing."""
+        log.info(
+            "LoadTheme: %s has bundled video %s — dispatching PlayVideo",
+            theme.name, video_path.name,
+        )
+        play = PlayVideo(key=self.key, path=video_path).play(app)
+        if not play.ok:
+            return self._loaded(theme, path, ok=False,
+                                message=f"Theme '{theme.name}': {play.message}")
+        return self._loaded(
+            theme, path, ok=True,
+            message=f"Theme '{theme.name}' loaded — playing "
+                     f"{video_path.name} ({play.frame_count} frame(s))",
+        )
+
+    def _render_first_frame(
+        self, app: App, theme: Theme, path: str, device: Device,
+    ) -> ThemeResult:
+        """Render and send a static theme's first frame now, with live
+        sensors, so the panel shows real readings rather than the no-sensor
+        mark; RenderAndSend takes over from the next tick."""
         try:
-            sensors = personalize_readings(
-                app.platform.sensors().read_all(),
-                temp_unit=s_app.temp_unit,
-                hdd_enabled=s_app.hdd_enabled,
-            )
+            sensors = _live_sensors(app)
         except Exception as e:
             log.warning(
                 "LoadTheme: sensors.read_all() raised %s — first frame "
@@ -446,20 +650,16 @@ class LoadTheme(Command[ThemeResult]):
                 info=device.info, theme=theme, sensors=sensors,
                 profile=device.profile,
             )
-            sent = app.send(self.key, frame)
+            sent = app.senders.send(self.key, frame)
         except (TransportError, Exception) as e:
             app.events.publish(ErrorOccurred(message=str(e), kind="render",
                                              key=self.key))
             _publish_if_disconnect(app, self.key, e)
-            return self._loaded(
-                theme, theme_path_str,
-                ok=False,
-                message=f"Render/send failed: {e}",
-            )
-
+            return self._loaded(theme, path, ok=False,
+                                message=f"Render/send failed: {e}")
         if sent:
-            # Carry the rendered surface so the preview shows the loaded
-            # theme's first frame without re-rendering it.
+            # The rendered surface rides along, so the preview shows this
+            # first frame without rendering it again.
             app.events.publish(FrameSent(
                 key=self.key, bytes_sent=len(frame),
                 surface=app.display.rendered_surface(self.key),
@@ -470,19 +670,140 @@ class LoadTheme(Command[ThemeResult]):
                 else device.info.native_resolution
             )
             encoding = "jpeg" if (prof is not None and prof.jpeg) else "rgb565"
-            # Resolved wire dims + encoding, not just the byte count: a
-            # devicePixelRatio blow-up (#220) shows here as bytes != wire w*h*2
-            # for rgb565 — self-evident against the stated dims.
+            # Wire dims + encoding, not just the byte count: a
+            # devicePixelRatio blow-up (#220) shows as bytes != wire w*h*2.
             log.info(
                 "LoadTheme: %s rendered + sent - wire %dx%d %s (%d bytes) from %s",
-                theme.name, wire_w, wire_h, encoding, len(frame), theme_path_str,
+                theme.name, wire_w, wire_h, encoding, len(frame), path,
             )
         return self._loaded(
-                theme, theme_path_str,
-                ok=sent,
-                message=f"Theme '{theme.name}' loaded and sent ({len(frame)} bytes)"
+            theme, path, ok=sent,
+            message=f"Theme '{theme.name}' loaded and sent ({len(frame)} bytes)"
                      if sent else f"Theme '{theme.name}' rendered but send failed",
-            )
+        )
+
+def _module_picture(app: App, key: str, module: str,
+                    size: tuple[int, int]) -> bytes | None:
+    """A still of the background *module* draws on panel *key*, at *size*, as
+    PNG -- its own preview picture (``BackgroundKind.picture``); None when the
+    module has none to give."""
+    kind = app.drawing.background_kind_of(module)
+    payload = kind.snapshot(key) if kind is not None else None
+    still = kind.picture(payload, size) if kind is not None and payload is not None else None
+    log.info("_module_picture: %s %s at %dx%d -> %s", key, module, *size,
+             f"{len(still)} bytes" if still else "none")
+    return still
+
+
+def _module_drawing(app: App, s: DeviceSettings) -> str | None:
+    """The module whose background a theme saved from *s* carries -- the
+    chosen one, when it is what the panel shows (no cast over it) and it is
+    installed.  The ONE reading SaveTheme's folder and its manifest take: the
+    folder read the choice alone, so a cast over a module saved a theme into
+    that module's folder -- listed only while it is on -- with no module
+    background in it; the manifest skipped the installed check, so a module
+    that was not installed saved a theme with no background at all."""
+    chosen = s.chosen_module
+    drawing = (chosen if chosen and s.display_source is PanelSource.MODULE
+               and app.drawing.background_kind_of(chosen) is not None else None)
+    log.debug("_module_drawing: chosen %s, source %s -> %s", chosen,
+              s.display_source.value, drawing)
+    return drawing
+
+
+def waiting_module(app: App, key: str) -> str:
+    """The title of the module a theme background on *key* waits for -- ""
+    when none waits.  Every UI's "module required" notice reads it."""
+    pending = app.settings.for_device(key).pending_background
+    owner = app.catalog.background_owner(pending.split("/", 1)[0]) if pending else None
+    title = app.modules.manifest(owner).title if owner else ""
+    log.debug("waiting_module: %s -> %r", key, title)
+    return title
+
+
+def _composed_resolution(
+    app: App, key: str, theme: Theme, s: DeviceSettings,
+) -> tuple[int, int] | None:
+    """The resolution the device's live content is composed in -- its folder.
+
+    The content's orientation, not the raw angle: a portrait selection
+    (portrait mask / portrait theme) is ``{h}{w}``, landscape content
+    ``{w}{h}``, so a theme always reloads into the orientation it was composed
+    in.  Folder selection is the asset-catalog concern, kept separate from the
+    renderer's compose canvas.  A device with no live profile falls back to
+    the angle-keyed resolution.  Shared by :class:`SaveTheme` and
+    :class:`ExportCurrentTheme`, which describe the same content.
+    """
+    device = app.devices.get(key)
+    profile = device.profile if device is not None else None
+    if profile is None:
+        log.debug("_composed_resolution: %s has no live profile -- "
+                  "angle-keyed", key)
+        return _resolve_oriented_resolution(app, key)
+    portrait = content_is_portrait(theme, profile, s.mask_path, s.mask_visible)
+    resolution = save_folder_resolution(profile, s.orientation, portrait)
+    log.debug("_composed_resolution: %s portrait=%s -> %s",
+              key, portrait, resolution)
+    return resolution
+
+
+def _clip_end_ms(app: App, source: Path, start_ms: int) -> int:
+    """Where a clip of *source* from *start_ms* ends when no end was given:
+    the file's own end, or 10 s on when the probe cannot say."""
+    probed = app.video_tool.probe(source).duration_ms
+    if probed > 0:
+        log.debug("_clip_end_ms: %s ends at %d ms", source.name, probed)
+        return probed
+    log.warning("_clip_end_ms: cannot probe %s's length -- taking 10 s "
+                "from %d ms", source, start_ms)
+    return start_ms + 10_000
+
+
+@contextmanager
+def _tr_background(app: App, key: str, archive_path: Path,
+                   background: Path | None,
+                   size: tuple[int, int]) -> Iterator[Path | None]:
+    """The background a ``.tr`` export of *background* carries.
+
+    A ``.tr`` holds a still or a ``Theme.zt`` and nothing else
+    (``FormCZTV.buttonDaoChu_Click``), and the Windows app's own video themes
+    ARE a ``Theme.zt`` -- ``UCVideoCut.BmpToThemeFile`` bakes every video at
+    the canvas size when it is imported.  So a video becomes one here, at
+    *size* and the device's fit (what the panel shows), gone on exit.
+    Anything else -- a zip, a still, a ``Theme.zt`` -- passes through.
+    """
+    if (archive_path.suffix.lower() != ".tr" or background is None
+            or MEDIA.kind_of(background) is not MediaKind.ANIMATED
+            or background.suffix.lower() == ".zt"):
+        log.debug("_tr_background: %s carries %s as it is",
+                  archive_path.name, background)
+        yield background
+        return
+
+    from ...services.video_export import VideoExporter
+
+    duration = _clip_end_ms(app, background, 0)
+    if duration > ZT_MAX_DURATION_MS:
+        log.warning("_tr_background: %s runs %d ms -- a Theme.zt holds "
+                    "%d, the rest is cut", background, duration,
+                    ZT_MAX_DURATION_MS)
+    fit = app.settings.for_device(key).fit_mode
+    w, h = size
+    log.info("_tr_background: baking %s into a %dx%d Theme.zt (%d ms, "
+             "fit %s) for %s", background, w, h,
+             min(duration, ZT_MAX_DURATION_MS), fit, archive_path.name)
+    try:
+        with VideoExporter(app.platform.software_install_hint,
+                           video_tool=app.video_tool).baked(
+                VideoExportRequest(source=background, start_ms=0,
+                                   end_ms=min(duration, ZT_MAX_DURATION_MS),
+                                   target_w=w, target_h=h, fit_mode=fit),
+        ) as zt:
+            yield zt
+    except VideoExportError as e:
+        raise ThemeError(f"could not turn the video into a Theme.zt for "
+                         f"the .tr: {e}") from e
+
 
 @dataclass(frozen=True, slots=True)
 class SaveTheme(Command[ThemeResult]):
@@ -505,9 +826,9 @@ class SaveTheme(Command[ThemeResult]):
         background is an image / a mask is present.  Render flags
         (``overlay_enabled`` / ``rotation`` / ``mask_visible`` / …) carry
         over from the source.
-      * image background → stored in the library (deduped); video
-        background → bundled verbatim as ``Theme.<ext>`` (videos dedup
-        poorly and the in-dir convention already reloads them).
+      * background → stored in the user library (deduped) and referenced:
+        an image as ``.png``, an animation in its own container (every
+        animated format ``MEDIA`` declares, .gif included).
       * mask → stored image-only in the library (no ``config1.dc``); the
         manifest's inline ``elements`` own the layout, so ``ApplyMask`` on
         reload applies the mask image + position WITHOUT clobbering them.
@@ -516,9 +837,9 @@ class SaveTheme(Command[ThemeResult]):
         Never sent to the device, so baking the full composite is safe.
       * no ``config1.dc`` — ``load()`` reads ``trcc.json`` directly.
 
-    After a successful save the per-device overrides
-    (``background_path`` / ``mask_path`` /
-    ``user_overlay_elements``) are cleared and ``current_theme`` is
+    After a successful save the per-device overrides (``mask_path`` /
+    ``user_overlay_elements``) are cleared, the background choice is the
+    saved theme's own (its load is a picked one), and ``current_theme`` is
     re-pointed to the new directory.  Without this the next render
     would re-stack the (now-baked-in) overrides on top of the saved
     theme — double-mask, double-bg, doubled overlay text.
@@ -527,6 +848,8 @@ class SaveTheme(Command[ThemeResult]):
     target is removed and the original DeviceSettings are left
     untouched so the user can retry without losing state.
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
     key: str
     name: str
     overwrite: bool = False
@@ -534,82 +857,52 @@ class SaveTheme(Command[ThemeResult]):
     def execute(self, app: App) -> ThemeResult:
         log.info("SaveTheme: key=%s name=%s overwrite=%s",
                  self.key, self.name, self.overwrite)
-        if not is_safe_user_name(self.name):
+        if (refusal := theme_name_refusal(self.name)) is not None:
             log.warning("SaveTheme: rejected unsafe name %r", self.name)
-            return ThemeResult(
-                ok=False, key=self.key, theme_name=self.name,
-                message=(f"invalid theme name {self.name!r} "
-                         "(no path separators, '..', leading '.', or NUL bytes)"),
-            )
-
+            return self._failed(refusal)
         theme = app.active_themes.get(self.key)
         if theme is None:
             log.warning("SaveTheme: no active theme for %s — refusing to save",
                         self.key)
-            return ThemeResult(
-                ok=False, key=self.key, theme_name=self.name,
-                message=(f"no active theme for {self.key} — load one first"),
-            )
-
+            return self._failed(f"no active theme for {self.key} — load one first")
         device_settings = app.settings.for_device(self.key)
-        # Save into the folder matching the content's orientation, not the raw
-        # angle — the content's parent folder IS the orientation.  A connected
-        # device carries its profile, so we key the resolution on
-        # save_folder_resolution: a portrait selection (portrait mask / portrait
-        # theme) → theme{h}{w}; landscape content → theme{w}{h}.  This makes
-        # save + reload agree — a theme always reloads into the orientation it
-        # was composed in.  (Folder selection is the asset-catalog concern, kept
-        # separate from the renderer's compose canvas.)  Disconnected (no live
-        # profile) falls back to the angle-keyed resolution, unchanged.
-        device = app.devices.get(self.key)
-        profile = device.profile if device is not None else None
-        if profile is not None:
-            portrait = content_is_portrait(
-                theme, profile, device_settings.mask_path,
-                device_settings.mask_visible,
-            )
-            resolution = save_folder_resolution(
-                profile, device_settings.orientation, portrait,
-            )
-        else:
-            resolution = _resolve_oriented_resolution(app, self.key)
+        resolution = _composed_resolution(app, self.key, theme, device_settings)
         if resolution is None:
             log.warning(
                 "SaveTheme: cannot resolve resolution for %s "
                 "— device must be connected with a known profile",
                 self.key,
             )
-            return ThemeResult(
-                ok=False, key=self.key, theme_name=self.name,
-                message=(f"cannot resolve resolution for {self.key} "
-                         "(connect the device first)"),
-            )
+            return self._failed(f"cannot resolve resolution for {self.key} "
+                                "(connect the device first)")
         w, h = resolution
 
-        target = app.platform.paths().user_theme_dir(w, h) / self.name
+        # A theme whose background a module draws is kept with that module:
+        # listed only while it is on (``user_theme_dirs``).
+        module = _module_drawing(app, device_settings)
+        paths = app.platform.paths()
+        target = (paths.user_module_theme_dir(module, w, h) if module
+                  else paths.user_theme_dir(w, h)) / self.name
+        # The name is the user's: taken if a theme of it is kept anywhere.
+        same_name = [d / self.name for d in user_theme_dirs(app, w, h)
+                     if app.themes.is_theme_dir(d / self.name)]
         log.info(
             "SaveTheme: source=%s target=%s resolution=%dx%d "
             "bg_override=%r mask_override=%r user_elements=%d",
             theme.path, target, w, h,
-            device_settings.background_path,
+            device_settings.chosen_file,
             device_settings.mask_path,
             len(device_settings.user_overlay_elements or ()),
         )
-        if target.exists() and not self.overwrite:
-            log.info("SaveTheme: target %s exists — overwrite confirmation "
-                     "needed", target)
-            return ThemeResult(
-                ok=False, key=self.key, theme_name=self.name,
-                target_exists=True,
-                message=f"A theme named {self.name!r} already exists.",
-            )
+        if (target.exists() or same_name) and not self.overwrite:
+            log.info("SaveTheme: %r is taken (%s) — overwrite confirmation "
+                     "needed", self.name, same_name or [target])
+            return self._failed(f"A theme named {self.name!r} already exists.",
+                                target_exists=True)
 
-        # Assemble into a staging dir that the store swaps over the target on
-        # a clean exit and discards on any failure.  The three hand-rolled
-        # try/except arms this replaces — create, assemble, finalize — each
-        # repeated ``rmtree(staging)`` and each returned its own wording for
-        # what is one outcome: the save did not happen and the previous theme
-        # is untouched.
+        # Assembled in a staging dir the store swaps over the target on a
+        # clean exit and discards on any failure: the save either happened,
+        # or the previous theme is untouched.
         try:
             with app.themes.stage(target) as staging:
                 manifest = self._build_manifest(
@@ -618,29 +911,48 @@ class SaveTheme(Command[ThemeResult]):
                 self._write_manifest(app, staging, manifest)
                 self._write_thumbnail(app, staging, theme)
         except (OSError, ThemeError, TrccError) as e:
-            return ThemeResult(
-                ok=False, key=self.key, theme_name=self.name,
-                message=f"failed to save theme: {e}",
-            )
+            log.warning("SaveTheme: %r not saved to %s: %s",
+                        self.name, target, e)
+            return self._failed(f"failed to save theme: {e}")
+        # Overwritten: the one theme of that name is the one just saved, even
+        # when the old one was kept in the other folder.
+        for old in (o for o in same_name if o != target):
+            log.info("SaveTheme: replacing %s, kept in another folder", old)
+            app.themes.delete(old.parent, old.name)
 
-        # The device's overrides pointed at the SOURCE theme's assets.  They
-        # are captured inside the saved theme now, so drop them before the
-        # switch — this part IS SaveTheme's own business ("what I just baked
-        # in is no longer an override").
+        self._switch_to(app, target)
+        app.events.publish(ThemeSaved(
+            key=self.key, theme_name=self.name, path=str(target),
+        ))
+        return ThemeResult(
+            ok=True, key=self.key, theme_name=self.name,
+            theme_path=str(target),
+            message=f"theme saved as '{self.name}' at {target}",
+        )
+
+    def _failed(self, message: str, *, target_exists: bool = False) -> ThemeResult:
+        """The one shape of a save that did not happen."""
+        log.debug("SaveTheme %s: -> not saved %r", self.key, message)
+        return ThemeResult(ok=False, key=self.key, theme_name=self.name,
+                           target_exists=target_exists, message=message)
+
+    def _switch_to(self, app: App, target: Path) -> None:
+        """Make the saved theme the device's live state.
+
+        The device's overrides pointed at the SOURCE theme's assets, and are
+        baked into the saved theme now, so they go.  The background choice
+        needs no clearing: the switch is a picked load, which ends it.
+
+        The switch is a theme switch, so it is LoadTheme's: one writer of
+        ``active_themes`` keeps the working layer and the loaded theme from
+        disagreeing.  A hand-rolled copy here had already drifted -- it never
+        applied the theme's bundled mask or restarted a video background.
+
+        ``mask_path`` is cleared again AFTER it: LoadTheme writes it when it
+        applies a theme's bundled mask, so a theme with its own mask came back
+        holding an override pointing at itself -- which survives the next
+        switch and bleeds this mask onto the next maskless theme."""
         app.settings.set_mask_path(self.key, None)
-        app.settings.set_background_path(self.key, None)
-        # Establishing the saved theme as the device's live state is EXACTLY a
-        # theme switch, so dispatch the Command that owns one.
-        #
-        # This used to hand-roll LoadTheme — its own comment admitted it
-        # ("same switch LoadTheme performs") — re-pointing ``active_themes``,
-        # writing ``current_theme`` and busting the cache itself.  Two copies
-        # of one rule, already drifted: the copy never applied the theme's own
-        # bundled mask and never restarted a video background, and when
-        # LoadTheme learned to adopt the overlay layout into the working layer
-        # the copy had to be taught the same thing separately.  One writer of
-        # ``active_themes`` means the working layer cannot disagree with the
-        # theme that is actually loaded, structurally rather than by hand.
         switched = LoadTheme(key=self.key, path=target).execute(app)
         if not switched.ok:
             log.warning(
@@ -648,29 +960,11 @@ class SaveTheme(Command[ThemeResult]):
                 "(%s) — the theme is on disk, the device still shows the "
                 "previous one", self.name, target, switched.message,
             )
-        # ...and re-assert self-containment afterwards.  ``mask_path`` /
-        # ``background_path`` are OVERRIDE fields ("use this instead of the
-        # theme's"), and LoadTheme writes the mask one as a side effect of
-        # applying a theme's bundled mask — so a theme that bundles its own
-        # mask comes back holding an override that points at itself.  Harmless
-        # to render (the renderer resolves the same image either way) but not
-        # harmless to keep: an override survives the next switch, so it would
-        # bleed this theme's mask onto the next maskless theme the user picks.
-        # A saved theme owns its assets; the device overrides nothing.
         app.settings.set_mask_path(self.key, None)
-        app.settings.set_background_path(self.key, None)
         _invalidate_scene(app, self.key)
         log.info(
             "SaveTheme: %s — cleared overrides + switched the device to %s",
             self.name, target,
-        )
-
-        app.events.publish(ThemeSaved(
-            key=self.key, theme_name=self.name, path=str(target),
-        ))
-        return ThemeResult(
-            ok=True, key=self.key, theme_name=self.name,
-            message=f"theme saved as '{self.name}' at {target}",
         )
 
     # ── Manifest assembly (called by execute, error-rolled-back as a unit) ──
@@ -689,10 +983,39 @@ class SaveTheme(Command[ThemeResult]):
         Carries the source's render flags, the baked overlay layout (see
         :meth:`_combine_elements`), and library refs for the background
         image / mask (see :meth:`_store_background` / :meth:`_store_mask`).
-        A video background is bundled verbatim by :meth:`_store_background`
-        and produces no ref.
+        An animated background is stored in its own container by
+        :meth:`_store_background` and referenced like an image.
         """
-        manifest: dict = {"name": self.name, "width": width, "height": height}
+        manifest = self._live_manifest(app, theme, s, self.name,
+                                       width, height)
+        # The background is one thing: a picture, a video -- or an audio
+        # visual, its settings in its own JSON like any library asset.
+        module = _module_drawing(app, s)
+        if module and (still := _module_picture(app, self.key, module, (width, height))):
+            # The theme's own picture of it: what an export carries and a TRCC
+            # without the module shows.  Without it, both had no background.
+            app.themes.write_background(target, still)
+        bg_ref = (self._store_module_background(app, module) if module
+                  else self._store_background(app, theme, s, width, height))
+        if bg_ref is not None:
+            manifest["background"] = bg_ref
+        mask_ref = self._store_mask(app, theme, s, width, height)
+        if mask_ref is not None:
+            manifest["mask"] = mask_ref
+        return manifest
+
+    @classmethod
+    def _live_manifest(
+        cls, app: App, theme: Theme, s: DeviceSettings, name: str,
+        width: int, height: int,
+    ) -> dict:
+        """Everything a theme of the live state says except where its
+        background and mask live -- the part :class:`SaveTheme` (library
+        refs) and :class:`ExportCurrentTheme` (bundled files) share.
+        """
+        log.info("_live_manifest: %r %dx%d from %s", name, width, height,
+                 theme.name)
+        manifest: dict = {"name": name, "width": width, "height": height}
         # The codec names these, so the codec lists them.  Spelled out here,
         # the tuple went on saying ``transparent_display`` after the field was
         # renamed — and a manifest key nothing reads is indistinguishable from
@@ -701,15 +1024,16 @@ class SaveTheme(Command[ThemeResult]):
         for field in THEME_FLAG_KEYS:
             if field in theme.config:
                 manifest[field] = theme.config[field]
+        # The background switch as it is NOW, as the C# saves its live
+        # ``myBjxs`` (buttonBCZT_Click / buttonDaoChu_Click) -- it copied the
+        # source theme's, so a theme saved with the background off came back on.
+        manifest["background_display"] = s.background_mode != "transparent"
+        # The device's region over the source theme's -- the user may have
+        # edited it, and the C# saves its live Jp* (FormCZTV.cs:7290).
+        manifest.update(screencast_dc_flags(s))
         manifest.setdefault("overlay_enabled", True)
-        manifest["elements"] = self._combine_elements(theme, s)
+        manifest["elements"] = cls._combine_elements(theme, s)
 
-        bg_ref = self._store_background(app, theme, s, width, height)
-        if bg_ref is not None:
-            manifest["background"] = bg_ref
-        mask_ref = self._store_mask(app, theme, s, width, height)
-        if mask_ref is not None:
-            manifest["mask"] = mask_ref
         # Screencast is the active display source when the screencast toggle is
         # on (mutually exclusive with a background/video) — store its region
         # config in the user library and reference it by URI.
@@ -721,12 +1045,10 @@ class SaveTheme(Command[ThemeResult]):
                      s.screencast_region, manifest["screencast"])
         # Media-player source (a URI — local path or URL/stream) when its toggle
         # is on — store it in the user library and reference it by URI.
-        if s.media_player_uri:
-            manifest["media_player"] = app.themes.store_media_player(
-                s.media_player_uri,
-            )
+        if media := s.chosen_media:
+            manifest["media_player"] = app.themes.store_media_player(media)
             log.info("SaveTheme: media_player %r → reference %s",
-                     s.media_player_uri, manifest["media_player"])
+                     media, manifest["media_player"])
         return manifest
 
     @staticmethod
@@ -772,6 +1094,16 @@ class SaveTheme(Command[ThemeResult]):
                         "back to source theme %s", kind, cand, kind)
         return source
 
+    def _store_module_background(self, app: App, module: str) -> str | None:
+        """The live background *module* draws, stored as the theme's -- its
+        settings, from the module itself.  None when it is off or draws
+        nothing here (the theme then has no background of its own)."""
+        kind = app.drawing.background_kind_of(module)
+        payload = kind.snapshot(self.key) if kind is not None else None
+        log.info("SaveTheme: %s's %s background -> %s", self.key, module, payload)
+        return (app.themes.store_background_config(kind.prefix, payload)
+                if kind is not None and payload is not None else None)
+
     def _store_background(
         self,
         app: App,
@@ -790,10 +1122,11 @@ class SaveTheme(Command[ThemeResult]):
         COPIED into the USER library (``user_background_dir``, deduped, native
         res) so its ref resolves there.  ``_resolve_asset_ref`` resolves
         user-root first, so a custom asset never reverts to the cloud original.
-        ``DeviceSettings.background_path`` (override) wins over the source theme.
+        The file the user chose (``DeviceSettings.chosen_file``) wins over the
+        source theme's.
         """
         src = self._pick_asset(
-            s.background_path, app.themes.background_path(theme), "background",
+            s.chosen_file, app.themes.background_path(theme), "background",
         )
         if src is None:
             log.warning("SaveTheme: source theme %r has no background",
@@ -819,9 +1152,18 @@ class SaveTheme(Command[ThemeResult]):
         # ``_resolve_asset_ref`` joins under the data dirs, so deriving is
         # both shorter and the only version that can carry a suffix without
         # being taught about one.
-        for root in (paths.user_background_dir(width, height),
-                     app.libraries(self.key).cloud_theme_dir(width, height),
-                     paths.cloud_theme_dir(width, height)):
+        #
+        # A cloud VIDEO is the exception: it is a per-click download
+        # (``CloudThemeService.materialise``) that no data install ever puts
+        # back, so a ref into the cloud library loads BLACK once ``~/.trcc`` is
+        # wiped or reinstalled.  It is copied into the user library like a
+        # custom asset.  Cloud stills keep their refs — the data install
+        # restores those.
+        roots = [paths.user_background_dir(width, height)]
+        if not is_video:
+            roots += [app.libraries(self.key).cloud_theme_dir(width, height),
+                      paths.cloud_theme_dir(width, height)]
+        for root in roots:
             # ``is_under`` resolves BOTH sides itself (the #261 symlink fix), so
             # pre-resolving here only asked the filesystem the same question
             # twice.
@@ -856,7 +1198,16 @@ class SaveTheme(Command[ThemeResult]):
         cloud mask's own ``config1.dc`` is not written here; the saved theme's
         overlay layout lives inline in its ``trcc.json`` (baked elements).
         ``DeviceSettings.mask_path`` (override) wins over the source theme's mask.
+
+        A HIDDEN mask is not saved: a saved theme is what the user saw.
+        ``LoadTheme`` deliberately never applies a stored ``mask_visible``
+        (legacy treats it as design metadata), so a hidden mask stored here
+        came back visible on every reload — and at once, since SaveTheme
+        ends by loading what it wrote (#276).
         """
+        if not s.mask_visible:
+            log.info("SaveTheme: mask is hidden — not saved with the theme")
+            return None
         src = self._pick_asset(
             s.mask_path, app.themes.mask_path(theme), "mask",
         )
@@ -902,31 +1253,15 @@ class SaveTheme(Command[ThemeResult]):
 
         ``Theme.png`` is the chooser's preferred tile and is NEVER rendered
         to the device, so baking the full composite (background + mask +
-        overlay) is safe.  Best-effort: needs a connected device + renderer
-        to snapshot; a headless save falls back to the source theme's
-        thumbnail.  Never raises — a thumbnail miss must not fail the save.
+        overlay) is safe.  Best-effort: a headless save falls back to the
+        source theme's thumbnail.  Never raises — a thumbnail miss must not
+        fail the save.
         """
-        device = app.devices.get(self.key)
-        if device is not None:
-            try:
-                from ...services.metrics_personalize import personalize_readings
-                s_app = app.settings.app
-                sensors = personalize_readings(
-                    app.platform.sensors().read_all(),
-                    temp_unit=s_app.temp_unit, hdd_enabled=s_app.hdd_enabled,
-                )
-                surface = app.display.build_preview_surface(
-                    info=device.info, theme=theme, sensors=sensors,
-                    profile=device.profile,
-                )
-                out = app.themes.write_preview(
-                    target, app.renderer.encode_png(surface),
-                )
-                log.info("SaveTheme: preview snapshot → %s", out)
-                return
-            except Exception as e:
-                log.warning("SaveTheme: preview snapshot failed (%s) — "
-                            "falling back to source thumbnail", e)
+        png = self._preview_png(app, self.key, theme)
+        if png is not None:
+            out = app.themes.write_preview(target, png)
+            log.info("SaveTheme: preview snapshot → %s", out)
+            return
 
         if app.themes.copy_preview(theme.path, target):
             log.info("SaveTheme: copied source thumbnail from %s", theme.path)
@@ -934,120 +1269,32 @@ class SaveTheme(Command[ThemeResult]):
             log.info("SaveTheme: no device + no source thumbnail — "
                      "saved without a grid tile")
 
-@dataclass(frozen=True, slots=True)
-class ExportConfig(Command[ExportConfigResult]):
-    """Write one device's ``DeviceSettings`` to a JSON file.
-
-    Distinct from :class:`ExportTheme`:
-      * ``ExportTheme`` zips a theme directory (background + DC +
-        masks) for sharing the theme assets.
-      * ``ExportConfig`` snapshots the user's per-device prefs (active
-        theme path, brightness, overlay edits, mask choice, fit mode,
-        format prefs, etc.) — for backup / migration between hosts.
-
-    Restore with :class:`ImportConfig`.  File format is the same shape
-    Settings persists internally; the JSON is intentionally human-
-    inspectable so reporters can paste it into issues.
-    """
-    key: str
-    output_path: Path
-
-    def execute(self, app: App) -> ExportConfigResult:
-        import json
-        log.info("ExportConfig: key=%s output=%s", self.key, self.output_path)
+    @staticmethod
+    def _preview_png(app: App, key: str, theme: Theme) -> bytes | None:
+        """The live preview composite as PNG bytes, or None when there is no
+        connected device to snapshot or the render fails.  Never raises."""
+        device = app.devices.get(key)
+        if device is None:
+            log.info("_preview_png: %s not connected — no snapshot", key)
+            return None
         try:
-            snapshot = app.settings.snapshot_device(self.key)
+            sensors = _live_sensors(app)
+            surface = app.display.build_preview_surface(
+                info=device.info, theme=theme, sensors=sensors,
+                profile=device.profile,
+            )
+            return app.renderer.encode_png(surface)
         except Exception as e:
-            log.warning("ExportConfig: snapshot failed for %s: %s", self.key, e)
-            return ExportConfigResult(
-                ok=False, key=self.key, output_path=str(self.output_path),
-                message=f"snapshot failed: {e}",
-            )
-        payload = {
-            "version": 1,
-            "key": self.key,
-            "device": snapshot,
-        }
-        try:
-            self.output_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.output_path.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, default=_json_default_tuple)
-        except OSError as e:
-            return ExportConfigResult(
-                ok=False, key=self.key, output_path=str(self.output_path),
-                message=f"write failed: {e}",
-            )
-        return ExportConfigResult(
-            ok=True, key=self.key, output_path=str(self.output_path),
-            message=(f"exported {self.key} config to {self.output_path}"),
-        )
-
-@dataclass(frozen=True, slots=True)
-class ImportConfig(Command[ImportConfigResult]):
-    """Restore one device's ``DeviceSettings`` from an :class:`ExportConfig` JSON.
-
-    Atomic — replaces the named device's entire settings dataclass.
-    Tolerant of older snapshot versions (unknown fields ignored;
-    missing fields fall back to dataclass defaults).
-
-    Refuses to import when the file's ``key`` field doesn't match the
-    target key — prevents accidental cross-device clobber.  Pass the
-    explicit ``--force`` at the caller edge if migration across keys
-    is intentional (caller responsibility, not Command).
-    """
-    key: str
-    input_path: Path
-
-    def execute(self, app: App) -> ImportConfigResult:
-        import json
-        log.info("ImportConfig: key=%s input=%s", self.key, self.input_path)
-        if not self.input_path.is_file():
-            return ImportConfigResult(
-                ok=False, key=self.key, input_path=str(self.input_path),
-                message=f"file not found: {self.input_path}",
-            )
-        try:
-            with self.input_path.open("r", encoding="utf-8") as f:
-                payload = json.load(f)
-        except (OSError, ValueError) as e:
-            return ImportConfigResult(
-                ok=False, key=self.key, input_path=str(self.input_path),
-                message=f"failed to parse JSON: {e}",
-            )
-        if not isinstance(payload, dict):
-            return ImportConfigResult(
-                ok=False, key=self.key, input_path=str(self.input_path),
-                message="config root must be an object",
-            )
-        snapshot_key = payload.get("key")
-        if snapshot_key and snapshot_key != self.key:
-            return ImportConfigResult(
-                ok=False, key=self.key, input_path=str(self.input_path),
-                message=(f"key mismatch: snapshot is for {snapshot_key!r}, "
-                         f"target is {self.key!r}"),
-            )
-        device_snapshot = payload.get("device")
-        if not isinstance(device_snapshot, dict):
-            return ImportConfigResult(
-                ok=False, key=self.key, input_path=str(self.input_path),
-                message="missing 'device' object in snapshot",
-            )
-        try:
-            app.settings.restore_device(self.key, device_snapshot)
-        except Exception as e:
-            log.warning("ImportConfig: restore failed for %s: %s", self.key, e)
-            return ImportConfigResult(
-                ok=False, key=self.key, input_path=str(self.input_path),
-                message=f"restore failed: {e}",
-            )
-        return ImportConfigResult(
-            ok=True, key=self.key, input_path=str(self.input_path),
-            message=f"restored {self.key} config from {self.input_path}",
-        )
+            log.warning("_preview_png: snapshot failed (%s)", e)
+            return None
 
 @dataclass(frozen=True, slots=True)
 class ExportTheme(Command[ThemeExportResult]):
-    """Zip a theme under ``user_theme_dir(w, h) / theme_name`` to an archive path.
+    """Export a theme under ``user_theme_dir(w, h) / theme_name`` to a file.
+
+    ``.tr`` writes the Windows app's own format, which Windows can import
+    (#272), with a video background baked into the ``Theme.zt`` that format
+    carries; any other name writes our zip, which keeps the video itself.
 
     Device-scoped — resolution comes from the device the caller named via
     ``key``, matching legacy's ``dev.export_config(path)`` shape where the
@@ -1085,7 +1332,7 @@ class ExportTheme(Command[ThemeExportResult]):
             )
         w, h = resolution
 
-        source = app.platform.paths().user_theme_dir(w, h) / self.theme_name
+        source = user_theme_path(app, w, h, self.theme_name)
         if not source.is_dir():
             return ThemeExportResult(
                 ok=False, theme_name=self.theme_name,
@@ -1094,7 +1341,12 @@ class ExportTheme(Command[ThemeExportResult]):
             )
 
         try:
-            app.themes.export(source, self.archive_path)
+            theme = app.themes.load(source)
+            with _tr_background(app, self.key, self.archive_path,
+                                app.themes.background_path(theme),
+                                resolution) as background:
+                app.themes.export(source, self.archive_path,
+                                  background=background)
         except ThemeError as e:
             return ThemeExportResult(
                 ok=False, theme_name=self.theme_name,
@@ -1110,6 +1362,81 @@ class ExportTheme(Command[ThemeExportResult]):
             archive_path=str(self.archive_path),
             message=f"theme '{self.theme_name}' exported to {self.archive_path}",
         )
+
+@dataclass(frozen=True, slots=True)
+class ExportCurrentTheme(Command[ThemeExportResult]):
+    """Export what the device is SHOWING, saved or not, to a file.
+
+    The Windows app's export button (``FormCZTV.buttonDaoChu_Click``, shown on
+    ``UCThemeLocal`` at 441,28) writes the live layout, background, mask and
+    orientation -- not a theme folder, so a program theme or unsaved edits
+    export too.  :class:`ExportTheme` exports a SAVED user theme by name.
+
+    The content is :class:`SaveTheme`'s, described once: the same resolution,
+    the same manifest, the same tile.  Only where the assets go differs --
+    bundled into a throwaway dir (``ContentStore.export_unsaved``), never the
+    user library, which would add a mask or background to a grid.
+    """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
+    key: str
+    archive_path: Path
+
+    def execute(self, app: App) -> ThemeExportResult:
+        name = self.archive_path.stem
+        log.info("ExportCurrentTheme: key=%s archive=%s", self.key,
+                 self.archive_path)
+
+        def failed(message: str) -> ThemeExportResult:
+            log.warning("ExportCurrentTheme: %s", message)
+            return ThemeExportResult(
+                ok=False, theme_name=name,
+                archive_path=str(self.archive_path), message=message,
+            )
+
+        theme = app.active_themes.get(self.key)
+        if theme is None:
+            return failed(f"no active theme for {self.key} — load one first")
+        s = app.settings.for_device(self.key)
+        resolution = _composed_resolution(app, self.key, theme, s)
+        if resolution is None:
+            return failed(f"cannot resolve resolution for {self.key} "
+                          "(connect the device first)")
+
+        manifest = SaveTheme._live_manifest(app, theme, s, name, *resolution)
+        module = _module_drawing(app, s)
+        still = _module_picture(app, self.key, module, resolution) if module else None
+        bg = (None if still else SaveTheme._pick_asset(
+            s.chosen_file, app.themes.background_path(theme), "background",
+        ))
+        mask = (SaveTheme._pick_asset(
+            s.mask_path, app.themes.mask_path(theme), "mask",
+        ) if s.mask_visible else None)
+        try:
+            with _tr_background(app, self.key, self.archive_path, bg,
+                                resolution) as baked:
+                # A module's picture is the background as the panel shows it;
+                # it carried the theme's own picture instead (work list 25 #8).
+                background = still or (
+                    baked if baked is None
+                    or MEDIA.kind_of(baked) is MediaKind.ANIMATED
+                    else app.renderer.encode_png(app.renderer.open_image(baked)))
+                app.themes.export_unsaved(
+                    manifest, self.archive_path, background=background,
+                    mask=mask,
+                    preview=SaveTheme._preview_png(app, self.key, theme),
+                )
+        except (OSError, ThemeError, TrccError) as e:
+            return failed(f"failed to export: {e}")
+
+        app.events.publish(ThemeExported(
+            theme_name=name, archive_path=str(self.archive_path),
+        ))
+        return ThemeExportResult(
+            ok=True, theme_name=name, archive_path=str(self.archive_path),
+            message=f"exported the panel's theme to {self.archive_path}",
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ExportOverlay(Command[ThemeExportResult]):
@@ -1163,7 +1490,7 @@ class ExportOverlay(Command[ThemeExportResult]):
             )
         w, h = resolution
 
-        source_dir = app.platform.paths().user_theme_dir(w, h) / self.theme_name
+        source_dir = user_theme_path(app, w, h, self.theme_name)
         if not source_dir.is_dir():
             return ThemeExportResult(
                 ok=False, theme_name=self.theme_name,
@@ -1218,8 +1545,10 @@ class ImportTheme(Command[ThemeImportResult]):
     directory.
 
     ``name`` defaults to the archive filename's stem when blank.
-    Zip-slip is filtered server-side by ``ContentStore.import_``.
+    Zip-slip is filtered server-side by ``ContentStore.import_``.  Then the
+    imported theme is SHOWN, as the Windows app's import shows it.
     """
+    USES_DEVICE: ClassVar[bool] = True
     key: str
     archive_path: Path
     name: str = ""
@@ -1260,19 +1589,35 @@ class ImportTheme(Command[ThemeImportResult]):
         app.events.publish(ThemeImported(
             theme_name=chosen_name, path=str(theme.path),
         ))
+        # The Windows app's import puts the theme ON the panel
+        # (``FormCZTV.buttonDaoRu_Click`` → ``ReadFileTheme``), whichever UI
+        # asked.  A device that is not connected keeps it in the list only.
+        if app.devices.get(self.key) is None:
+            log.info("ImportTheme: %s not connected — imported, not shown",
+                     self.key)
+            return ThemeImportResult(
+                ok=True, theme_name=chosen_name, path=str(theme.path),
+                message=f"theme imported as '{chosen_name}' at {theme.path}",
+            )
+        shown = app.dispatch(LoadTheme(key=self.key, path=theme.path))
+        log.info("ImportTheme: showing %s → ok=%s", theme.path, shown.ok)
         return ThemeImportResult(
-            ok=True, theme_name=chosen_name, path=str(theme.path),
-            message=f"theme imported as '{chosen_name}' at {theme.path}",
+            ok=shown.ok, theme_name=chosen_name, path=str(theme.path),
+            message=(f"theme imported as '{chosen_name}' and shown"
+                     if shown.ok else
+                     f"theme imported as '{chosen_name}' at {theme.path}, "
+                     f"but showing it failed: {shown.message}"),
         )
 
 @dataclass(frozen=True, slots=True)
 class ListThemes(Query[ThemesListResult]):
     """Enumerate themes for a device resolution.
 
-    With ``resolution=(w, h)`` (the GUI/CLI default), walks both
-    ``paths.theme_dir(w, h)`` (pkg + cloud-downloaded) and
-    ``paths.user_theme_dir(w, h)`` (legacy user-saved location) so
-    in-place users see every theme without a migration step.
+    With ``resolution=(w, h)`` (the GUI/CLI default), walks
+    ``paths.theme_dir(w, h)`` (pkg + cloud-downloaded), then the user's
+    saved themes -- the ordinary folder and the folder of each module that
+    is on (``user_theme_dirs``): a module's themes are not listed while it
+    is off.
 
     With ``directory=``, scans that exact dir (escape hatch for tests
     and ad-hoc browsing).
@@ -1291,7 +1636,7 @@ class ListThemes(Query[ThemesListResult]):
             # saved themes AFTER — both listed, neither hiding the other (dedupe
             # by PATH, not name, so a same-named user + shipped pair both belong,
             # told apart by ``origin``). (#theme-collision)
-            roots = [paths.theme_dir(w, h), paths.user_theme_dir(w, h)]
+            roots = [paths.theme_dir(w, h), *user_theme_dirs(app, w, h)]
         else:
             return ThemesListResult(
                 ok=False, directory="", themes=[],
@@ -1389,7 +1734,7 @@ class ExportDcTheme(Command[ThemeDcExportResult]):
         w, h = resolution
 
         theme_dir = (
-            app.platform.paths().user_theme_dir(w, h) / self.theme_name
+            user_theme_path(app, w, h, self.theme_name)
         )
         if not theme_dir.is_dir():
             return ThemeDcExportResult(
@@ -1401,6 +1746,7 @@ class ExportDcTheme(Command[ThemeDcExportResult]):
             written = app.themes.export_dc(
                 theme_dir, self.output_path,
                 elements=device_overlay_layout(app, self.key),
+                flags=screencast_dc_flags(app.settings.for_device(self.key)),
             )
         except ThemeError as e:
             return ThemeDcExportResult(
@@ -1478,6 +1824,9 @@ class DeleteTheme(Command[DeleteThemeResult]):
         else:
             log.info("DeleteTheme: no device was showing %s — no scene "
                      "invalidated", deleted.name)
+        # Every open theme list drops it, whichever UI asked.
+        app.events.publish(ThemeDeleted(theme_name=deleted.name,
+                                        path=str(deleted)))
         return DeleteThemeResult(
             ok=True, theme_name=deleted.name, path=str(deleted),
             invalidated=invalidated,
@@ -1496,6 +1845,8 @@ class UploadCustomMask(Command[MaskUploadResult]):
 
     Then dispatches ApplyMask so the new mask wires onto the device.
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.MASK
     key: str
     source: Path
 
@@ -1508,8 +1859,10 @@ class UploadCustomMask(Command[MaskUploadResult]):
                          "connect the device or register the product first"),
             )
         try:
-            image = self.source.read_bytes()
-        except OSError as e:
+            shrunk, size = fit_mask_upload(app, self.source, resolution)
+            image = shrunk if shrunk is not None else self.source.read_bytes()
+        except Exception as e:
+            log.warning("UploadCustomMask: cannot read %s: %s", self.source, e)
             return MaskUploadResult(
                 ok=False, key=self.key, path="",
                 message=f"Cannot read source {self.source}: {e}",
@@ -1520,6 +1873,7 @@ class UploadCustomMask(Command[MaskUploadResult]):
         # the image so the upload applies with its metrics.
         dc_bytes = overlay_elements_to_dc(
             device_overlay_layout(app, self.key), allow_empty=True,
+            flags=user_mask_flags(app, self.key, size),
         )
         # Named, not content-addressed: this mask is one the user chose and
         # will look for by name in the browser.  The store owns the layout —
@@ -1619,119 +1973,164 @@ class ListMasks(Query[MasksListResult]):
             message=f"{len(entries)} mask(s) under {target}",
         )
 
-@dataclass(frozen=True, slots=True)
-class RestoreLastTheme(Command[ThemeResult]):
-    """Re-load the theme persisted in Settings for *key*.
-
-    Convenience wrapper around LoadTheme — looks up the last
-    ``current_theme`` for this device and re-dispatches LoadTheme so
-    the render pipeline catches up on connect or after a restart.
+def _saved_theme_path(app: App, key: str,
+                      degrees: int | None = None) -> Path | None:
+    """Where *key*'s persisted theme (``current_theme``) is in the folder of
+    its orientation now, or ``None`` -- nothing saved, or that folder has no
+    theme of the name (saved in the other orientation; a portrait archive
+    that never downloaded).  Shared by the restore and the rotation, so both
+    pick the same theme.
 
     ``current_theme`` is normally the theme's absolute path (written by
-    LoadTheme).  Legacy values can be bare theme names like
-    ``"image:00"`` or ``"Custom_Theme1"`` — those trigger a heuristic
-    search across the device's known theme roots so existing users
-    don't lose their last selection on upgrade.
+    LoadTheme), re-rooted to the device's CURRENT orientation: a non-square
+    panel restored at 90°/270° must load the portrait-catalog variant
+    (theme480854), not the stored landscape path (theme854480), or the
+    preview/dirs go portrait while the theme stays landscape (#136).  A user
+    save never overwrites the shipped theme of the same name, so the persisted
+    path is loaded EXACTLY — never re-resolved to a same-named user theme.
+
+    Legacy values can be bare names (``"image:00"``, ``"Custom_Theme1"``);
+    those are searched across the device's theme roots so an upgrade keeps
+    the user's last selection.  ``reset_overrides=False`` replays the
+    device's persisted overlay edits + mask instead of reverting to the
+    theme's bundled layout (that is an explicit-switch behaviour).
     """
-    key: str
+    stored = app.settings.for_device(key).current_theme
+    if not stored:
+        log.info("_saved_theme_path: %s has no persisted theme", key)
+        return None
+    candidate = Path(stored)
+    path = (oriented_theme_path(app, key, candidate, degrees)
+            if candidate.is_dir() else _search_theme_by_name(app, key, stored))
+    if path is None:
+        log.warning("_saved_theme_path: %s persisted theme %r is not in the "
+                    "folder of its orientation -- Theme1 instead", key, stored)
+    return path
 
-    def execute(self, app: App) -> ThemeResult:
-        log.debug("execute: app=%s", app)
-        settings = app.settings.for_device(self.key)
-        stored = settings.current_theme
-        if not stored:
-            return ThemeResult(
-                ok=False, key=self.key,
-                message=f"No persisted theme for {self.key}",
-            )
 
-        # Absolute or already-resolvable path → use it directly, BUT re-rooted
-        # to the device's current orientation dir: a non-square panel restored
-        # at 90°/270° must load the portrait-catalog variant (theme480854), not
-        # the stored landscape path (theme854480), or the preview/dirs go
-        # portrait while the theme stays landscape (#136).  Orientation is
-        # already restored (``_restore_rotation``) before this runs.
-        # reset_overrides=False: a reconnect/restart restores the device's
-        # persisted overlay edits + last-applied mask, it does not revert to
-        # the theme's bundled layout (that's an explicit-switch behavior).
-        candidate = Path(stored)
-        if candidate.is_dir():
-            # Load EXACTLY the persisted path (re-rooted to the current
-            # orientation).  A user save never overwrites the shipped theme of
-            # the same name, so restore must NOT re-resolve a shipped pointer to
-            # the user one — it loads whatever the user last selected.
-            candidate = oriented_theme_path(app, self.key, candidate)
-            return app.dispatch(LoadTheme(
-                key=self.key, path=candidate, reset_overrides=False,
-            ))
+def _fallback_theme(app: App, key: str,
+                    degrees: int | None = None) -> Path | None:
+    """The theme a device with nothing saved shows: shipped ``Theme1``.
 
-        # Legacy bare-name value — search the known theme roots.
-        resolved = _search_theme_by_name(app, self.key, stored)
-        if resolved is None:
-            return ThemeResult(
-                ok=False, key=self.key, theme_name=stored,
-                message=(f"Persisted theme {stored!r} not found in any "
-                         "known theme root for this device"),
-            )
-        return app.dispatch(LoadTheme(
-            key=self.key, path=resolved, reset_overrides=False,
-        ))
+    Named, not ``themes[0]``: the listing is a plain lexical sort, so Theme1
+    came first only because no shipped name sorts before it.  Shipped themes
+    are listed before the user's, so a same-named user save never wins.  The
+    first listed theme is the fallback's own fallback, for a catalog without
+    a Theme1.
+    Resolved at the device's ORIENTED resolution, so a rotated panel gets its
+    portrait catalog — the same one the theme browsers list.
+    """
+    resolution = _resolve_oriented_resolution(app, key, degrees)
+    if resolution is None:
+        log.warning("_fallback_theme: %s — cannot resolve a resolution", key)
+        return None
+    themes = ListThemes(resolution=resolution).execute(app).themes
+    first = next((t for t in themes if t.name == "Theme1"),
+                 themes[0] if themes else None)
+    log.info("_fallback_theme: %s %dx%d -> %s (%d listed)", key, *resolution,
+             first.path if first else None, len(themes))
+    return Path(first.path) if first else None
+
+
+def _show_saved_theme(app: App, key: str, *, keep_overrides: bool = False,
+                     degrees: int | None = None) -> None:
+    """Load *key*'s saved theme in the folder of its orientation, else Theme1
+    — no background.
+
+    The THEME half of :func:`show_orientation_theme`, shared with the
+    background Commands (``PlayVideo`` / ``SetBackground``), which put their
+    own media on top.  Replaying the saved background here too would decode
+    the old video just before the new one replaced it.  The saved theme
+    replays the device's overlay edits and mask; Theme1 starts clean unless
+    *keep_overrides* (a rotation, whose background and mask the App
+    re-resolves).  A saved theme that fails to load falls to Theme1 too.
+    *degrees*: a rotation's new angle; ``None`` the saved one.
+    """
+    log.info("_show_saved_theme: %s keep_overrides=%s", key, keep_overrides)
+    saved = _saved_theme_path(app, key, degrees)
+    if saved is not None and app.dispatch(
+            LoadTheme(key=key, path=saved, reset_overrides=False)).ok:
+        return
+    if (fallback := _fallback_theme(app, key, degrees)) is not None:
+        app.dispatch(LoadTheme(key=key, path=fallback,
+                               reset_overrides=not keep_overrides, picked=False))
+
+
+def show_orientation_theme(app: App, key: str, degrees: int | None = None) -> None:
+    """Enter the folder of *key*'s orientation and put its theme on the panel
+    -- the C#'s ``ReadFileTheme`` + ``Theme_Click_Event``, run on every
+    rotation and at connect.
+
+    The folder's own theme, brightness, split mode, slideshow and game mode
+    come back (``enter_orientation``), and the slideshow and game mode run if
+    that folder has them on; the theme shown is the one it remembers, the
+    same-named one there, else Theme1 -- never a theme of the other folder.
+    *degrees* is a rotation's new angle; ``None`` is a restore at the saved
+    one.  Only a restore with nothing saved starts the theme clean: a rotation
+    keeps the background and mask overrides, which the App re-resolves for the
+    new orientation.
+
+    One function for the restore and the rotation, which each used to pick
+    the theme their own way -- and the rotation kept the folder it left.
+    """
+    from ...services.slideshow_driver import task_key
+
+    visit = enter_orientation(app, key, degrees)
+    log.info("show_orientation_theme: %s %s folder", key, visit or "unknown")
+    # The slideshow's driver reads any theme it did not load as one picked by
+    # hand and switches the slideshow off.  ``_drive_slideshow`` below starts
+    # a fresh driver (tested); removing it first closes the window in which
+    # the OLD driver ticks during the load -- a race no test can time.
+    app.senders.remove_task(task_key(key))
+    _show_saved_theme(app, key, keep_overrides=degrees is not None,
+                      degrees=degrees)
+    if visit == "first":
+        app.settings.mark_entered(key)
+    _drive_slideshow(app, key)
+    _drive_game_mode(app, key)
+
 
 @dataclass(frozen=True, slots=True)
 class RestoreDeviceState(Command[ThemeResult]):
-    """Ensure *key* has a renderable display state from persisted settings.
+    """Put *key*'s saved display back on the panel — the one restore Command.
 
-    The shared "make this device show something" path every UI dispatches at
-    its display-start entry — the GUI on connect, the CLI ``display play`` /
-    ``keepalive`` before their loop, the API ``restore-theme`` endpoint.
-    Idempotent: a no-op when a theme is already active (a daemon / GUI already
-    primed it), so it's safe to dispatch unconditionally at each entry.
+    Every "restore" in every UI is this: the CLI ``restore-theme`` / ``resume``
+    / ``play`` / ``keepalive``, the API ``restore-theme``, qtgui's button,
+    ``ResetDevice``, and the session's own prime on connect
+    (``PanelPrime.prime``).  It used to be two — this and ``RestoreLastTheme`` —
+    and the UIs picked differently, so ``restore-theme`` reloaded in the CLI
+    and did nothing over the API.
 
-    Order (mirrors the GUI connect-restore, minus GUI-only widget restore):
-      1. Active theme already loaded → done.
-      2. ``RestoreLastTheme`` — the persisted theme + its mask + overlays +
-         bundled video (preserves the device's overrides).
-      3. No persisted theme → auto-load the first available theme
-         (``ListThemes`` → ``LoadTheme``), matching the GUI first-install
-         auto-load so a fresh device still shows something.
-      4. Replay the persisted ``background_path`` video override
-         (``PlayVideo``) so a cloud / user video resumes on top of the theme.
+    It ALWAYS restores: a user who asks gets their theme back, even over a
+    pushed image (the theme load releases the hold).  "Only if the panel is
+    blank" is the automatic caller's rule, and lives there (``PanelPrime.prime``).
 
-    Steps 2-3 render + send an immediate first frame, which also leaves a
-    cached frame — so a keepalive resend has something to push (the terminal
-    "No cached frame — render at least once first" gap this closes). (#150)
+      1. The persisted theme, with its mask + overlay edits + bundled video.
+      2. Nothing persisted → the fallback theme (shipped ``Theme1``).
+      3. Resume the screencast, the module picture or the media player, or
+         replay the picture or video the user chose, over the theme --
+         one choice, so at most one.
+      4. A saved slideshow resumes rotating (it never did when the App
+         started, in any UI but the gui, whose own timer is gone).
+
+    Needs a CONNECTED device, and fails with the connect reason otherwise:
+    ``LoadTheme`` succeeds without one ("saved"), so without this check a
+    CLI loop primed by a restore ticked forever against nothing.
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
     key: str
 
     def execute(self, app: App) -> ThemeResult:
         log.info("RestoreDeviceState: key=%s", self.key)
-        existing = app.active_themes.get(self.key)
-        if existing is not None:
-            log.info("RestoreDeviceState: %s already has an active theme — no-op",
-                     self.key)
-            return ThemeResult(ok=True, key=self.key, theme_name=existing.name,
-                               theme_path=str(existing.path),
-                               message="Display state already active")
+        try:
+            _require_connected_device(app, self.key, level=self.LOG_LEVEL)
+        except (DeviceNotFoundError, DeviceNotConnectedError) as e:
+            log.warning("RestoreDeviceState: %s — %s", self.key, e)
+            return ThemeResult(ok=False, key=self.key, message=str(e))
 
-        # 2. Persisted theme (reset_overrides=False preserves overlay/mask edits).
-        app.dispatch(RestoreLastTheme(key=self.key))
-
-        # 3. Nothing persisted → first available theme (GUI first-install parity).
-        #    Resolve via the shared oriented resolver (device profile → native →
-        #    registry) so a rotate panel lists its portrait catalog, matching
-        #    where the GUI browser lists themes.
-        if app.active_themes.get(self.key) is None:
-            resolution = _resolve_oriented_resolution(app, self.key)
-            if resolution is None:
-                log.warning("RestoreDeviceState: %s — cannot resolve resolution "
-                            "to auto-load a theme", self.key)
-            else:
-                listing = ListThemes(resolution=resolution).execute(app)
-                if listing.themes:
-                    first = Path(listing.themes[0].path)
-                    log.info("RestoreDeviceState: %s no persisted theme — "
-                             "auto-loading first theme %s", self.key, first)
-                    LoadTheme(key=self.key, path=first).execute(app)
+        # A rotation made while the panel was unplugged reaches it here.
+        show_orientation_theme(app, self.key)
 
         theme = app.active_themes.get(self.key)
         if theme is None:
@@ -1743,12 +2142,44 @@ class RestoreDeviceState(Command[ThemeResult]):
                          "or load a theme first"),
             )
 
-        # 4. Resume the persisted cloud / user video background over the theme.
-        bg = app.settings.for_device(self.key).background_path
-        if bg:
-            log.info("RestoreDeviceState: %s replaying persisted background %s",
-                     self.key, bg)
-            app.dispatch(PlayVideo(key=self.key, path=Path(bg)))
+        s = app.settings.for_device(self.key)
+        source = s.display_source
+        if (source is PanelSource.SCREENCAST and s.screencast_region
+                and app.media.live_kind(self.key) is not PanelSource.SCREENCAST):
+            # Resumed like the others (his decision, 2026-11-04) -- unless the
+            # theme just loaded is a cast theme and started it already.
+            x, y, w, h, audio = s.screencast_region
+            log.info("RestoreDeviceState: %s resuming its screencast "
+                     "(%d,%d %dx%d) audio=%s", self.key, x, y, w, h, audio)
+            app.dispatch(StartScreencast(key=self.key, x=x, y=y, w=w, h=h,
+                                         audio=audio))
+        elif source is PanelSource.SCREENCAST:
+            log.info("RestoreDeviceState: %s — its theme's screencast is "
+                     "already running", self.key)
+        elif source is PanelSource.MODULE or s.pending_background:
+            log.info("RestoreDeviceState: %s resuming its module background "
+                     "(%s, waiting %s)", self.key, s.chosen_module,
+                     s.pending_background)
+            app.drawing.resume_background(self.key)
+        elif media := s.chosen_media:
+            log.info("RestoreDeviceState: %s resuming its media player %s",
+                     self.key, media)
+            app.dispatch(SetMediaPlayer(key=self.key, uri=media))
+        elif chosen := s.chosen_file:
+            # The picture or video the USER chose -- never the theme's own,
+            # which its reload above already plays.  It was read from
+            # ``background_path``, where the theme's video was stored as if
+            # picked, and a restart replaced the user's choice with it.
+            # SetBackground draws an image and plays a video.
+            log.info("RestoreDeviceState: %s restoring its background %s",
+                     self.key, chosen)
+            app.dispatch(SetBackground(key=self.key, path=Path(chosen)))
+        else:
+            log.info("RestoreDeviceState: %s shows its theme's own background",
+                     self.key)
+        # The box is beside the background, whichever it is -- not one of
+        # the sources above, so it comes back after them.
+        app.drawing.resume_box(self.key)
 
         return ThemeResult(
             ok=True, key=self.key, theme_name=theme.name,
@@ -1804,10 +2235,10 @@ class ListCloudThemes(Query[CloudThemesListResult]):
 class EnsureDataDownload(Command[EnsureDataDownloadResult]):
     """Force-install the theme + cloud + mask archives for a resolution.
 
-    The DataInstaller is normally invoked implicitly by
-    :class:`DiscoverDevices` (it ensures every attached device's
-    resolution).  This Command exposes the same machinery for users
-    who want to **pre-fetch** before connecting — e.g. populating a
+    The installer normally runs in the background when a device connects
+    (``ConnectDevice`` submits its resolution to the ``DataInstallRunner``).
+    This Command exposes the same machinery for users who want to
+    **pre-fetch** before connecting — e.g. populating a
     laptop's cache while still online so a headless display setup
     works offline later.
 
@@ -1827,6 +2258,10 @@ class EnsureDataDownload(Command[EnsureDataDownloadResult]):
                          "(both dimensions must be > 0)"),
             )
         result = app.data_install.ensure_all((self.width, self.height))
+        # Every open grid re-lists, whichever UI asked -- the connect-time
+        # installer announces the same way.
+        app.events.publish(DataInstalled(resolution=(self.width, self.height),
+                                         ok=result.ok))
         return EnsureDataDownloadResult(
             ok=result.ok,
             width=self.width, height=self.height,
@@ -1843,7 +2278,7 @@ class DownloadCloudTheme(Command[CloudThemeLoadResult]):
     """Fetch a cloud background into the local cache WITHOUT applying it.
 
     The download half of :class:`LoadCloudTheme`, which is a strictly larger
-    operation: it also persists ``background_path`` and dispatches
+    operation: it also records the video as the panel's choice and dispatches
     ``PlayVideo``.  Substituting it here would start playing a theme the user
     has not chosen yet — which is exactly the split legacy makes, and why the
     GUI's cloud browser downloads on one event and applies on another (the
@@ -1853,8 +2288,8 @@ class DownloadCloudTheme(Command[CloudThemeLoadResult]):
     Until this Command existed that download was on no UI's bus — the GUI
     reached ``app.cloud_themes.materialise`` directly and cli / api could not
     pre-fetch at all.  ``materialise`` is documented idempotent: an already
-    cached MP4 is not re-downloaded, and the preview PNG + GIF are only
-    generated when missing, so calling this twice is cheap and safe.
+    cached MP4 is not re-downloaded, and ``ensure_previews`` makes the PNG +
+    GIF only when missing, so calling this twice is cheap and safe.
 
     ``resolution`` is the ORIENTED catalog size (854×480 ↔ 480×854), not the
     panel's native one — cloud backgrounds are catalogued per direction, and
@@ -1872,6 +2307,7 @@ class DownloadCloudTheme(Command[CloudThemeLoadResult]):
             mp4_path = app.cloud_themes.materialise(
                 self.theme_id, self.resolution,
             )
+            app.cloud_themes.ensure_previews(self.theme_id, self.resolution)
         except ValueError as e:
             log.warning("DownloadCloudTheme: ValueError materialising %s: %s",
                         self.theme_id, e)
@@ -1915,12 +2351,13 @@ class LoadCloudTheme(Command[CloudThemeLoadResult]):
       2. ``CloudThemeService.materialise`` downloads the MP4 flat into
          ``paths.cloud_theme_dir(w, h)/<id>.mp4`` and generates the
          first-frame PNG + animated GIF previews for the GUI.
-      3. Persist the new background path on ``DeviceSettings.background_path``
-         so it survives an app restart.
-      4. Dispatch ``PlayVideo(key, path=<mp4>)`` — that's the path
+      3. Dispatch ``PlayVideo(key, path=<mp4>)`` — that's the path
          MediaService + DisplayService already use to render a video
-         background on every tick.
+         background on every tick.  It records the choice itself, and
+         only once the video loads.
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
     key: str
     theme_id: str
 
@@ -1970,13 +2407,10 @@ class LoadCloudTheme(Command[CloudThemeLoadResult]):
                 message=f"Local IO failed: {e}",
             )
 
-        log.info(
-            "LoadCloudTheme: %s ready at %s — setting background override + "
-            "dispatching PlayVideo",
-            self.theme_id, mp4_path,
-        )
-        # Persist the new background on the device — survives restart.
-        app.settings.set_background_path(self.key, str(mp4_path))
+        log.info("LoadCloudTheme: %s ready at %s — dispatching PlayVideo",
+                 self.theme_id, mp4_path)
+        # Not persisted here: PlayVideo saves the path once the video LOADS, so
+        # a play that fails keeps the background the user had.
         # MediaService.load_video populates the playback; DisplayService's
         # ``_resolve_background`` short-circuits to ``playback.current``
         # when a playback exists, so this is the entire "play this video
@@ -2003,6 +2437,8 @@ class LoadImage(Command[ThemeResult]):
     Errors surface as structured Results.  Acceptable extensions:
     PNG / JPG / JPEG / BMP / WEBP.
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
     key: str
     path: Path
 
@@ -2024,6 +2460,19 @@ class LoadImage(Command[ThemeResult]):
                     f"Supported: {', '.join(sorted(MEDIA.exts(MediaKind.IMAGE)))}."
                 ),
             )
+        # Decoded BEFORE it is staged: LoadTheme makes a theme current before
+        # it shows it (so an unplugged panel keeps the choice), so a picture
+        # that would not decode became the current theme, every render after
+        # it raised, and a restart restored it (2026-11-13).
+        try:
+            decoded_size(app, self.path)
+        except TrccError as e:
+            log.warning("LoadImage: %s does not decode (%s) — rejecting",
+                        self.path, e)
+            return ThemeResult(
+                ok=False, key=self.key,
+                message=f"image cannot be read: {self.path} ({e})",
+            )
         # ALWAYS install as 00.png — the strict theme-dir convention the
         # background resolver reads (sibling LoadVideo installs Theme.zt for
         # the same reason).  Keeping the source basename produced a dir the
@@ -2041,6 +2490,190 @@ class LoadImage(Command[ThemeResult]):
                 message=f"Failed to stage image as theme: {e}",
             )
         return app.dispatch(LoadTheme(key=self.key, path=theme_dir))
+
+def theme_name_refusal(name: str) -> str | None:
+    """Why *name* cannot name a saved theme, or None."""
+    if is_safe_user_name(name):
+        return None
+    log.debug("theme_name_refusal: %r is unsafe", name)
+    return (f"invalid theme name {name!r} "
+            "(no path separators, '..', leading '.', or NUL bytes)")
+
+
+#: How one metric element is written in shorthand -- the CLI's ``--metric``.
+METRIC_SPEC_USAGE = (
+    "metric spec: 'metric_key:x,y[:color[:size]]' — e.g. "
+    "'cpu:temp:160,90:#ff8800:24'.  color defaults to '#ffffff', "
+    "size defaults to 16."
+)
+
+#: The coords field, and the only part of a metric spec shaped like this.
+#: Anchoring on it is what makes the parse work: a metric key is itself
+#: colon-namespaced (``cpu:temp``, ``gpu:0:temp``), so counting colons from
+#: either end cannot find the boundary.
+_COORDS_RE = re.compile(r"-?\d+\s*,\s*-?\d+")
+
+
+def metric_element(spec: str) -> dict[str, Any]:
+    """One metric overlay element from its shorthand; ``ValueError`` if bad.
+
+    Grammar: ``metric_key:x,y[:color[:size]]`` where **metric_key may contain
+    colons** — every real sensor key does (``cpu:temp``, ``gpu:0:temp``).
+
+    This used to ``split(":")`` and take ``parts[0]`` as the key, so
+    ``cpu:temp:160,90`` parsed the key as ``cpu`` and the coords as ``temp``.
+    That made ``--metric`` unusable with any actual sensor, including the
+    example printed in the command's own ``--help`` (#286).
+
+    Splitting from the right instead — the fix the reporter found — works only
+    when both optional fields are supplied; ``cpu:temp:160,90`` still breaks.
+    So the boundary is located by SHAPE: coords is the first field matching
+    ``x,y``, everything before it is the key, everything after is
+    ``[color[, size]]``.  That holds for any number of colons on either side.
+    """
+    log.debug("metric_element: spec=%s", spec)
+    parts = spec.split(":")
+    idx = next((i for i, part in enumerate(parts)
+                if _COORDS_RE.fullmatch(part.strip())), None)
+    if idx is None or idx == 0:
+        raise ValueError(f"Invalid metric spec {spec!r}; {METRIC_SPEC_USAGE}")
+    coords = parts[idx]
+    rest = parts[idx + 1:]
+    try:
+        x_str, y_str = coords.split(",")
+        x, y = int(x_str), int(y_str)
+    except (ValueError, IndexError) as e:
+        raise ValueError(
+            f"Invalid coords in {spec!r}; expected 'x,y' got {coords!r}") from e
+    color = rest[0] if rest else "#ffffff"
+    if color and not color.startswith("#"):
+        color = f"#{color}"
+    try:
+        size = int(rest[1]) if len(rest) >= 2 else 16
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid size in {spec!r}; expected int got {rest[1]!r}") from e
+    return {"type": "metric", "metric": ":".join(parts[:idx]),
+            "x": x, "y": y, "color": color, "size": size}
+
+
+@dataclass(frozen=True, slots=True)
+class CreateTheme(Command[CreateThemeResult]):
+    """Show a background, with an optional mask and overlay, and save it.
+
+    The background becomes a one-file theme -- ``LoadImage`` for a picture,
+    ``LoadVideo`` for a video -- so the panel starts clean either way, and a
+    video needs no theme already showing.  It played over the CURRENT theme
+    (``PlayVideo``) until 2026-11-13: refused on a panel showing nothing, and
+    the old theme's mask and overlay stayed.  Then the
+    mask, stored in the user's mask library under its file's name and shown
+    (``UploadCustomMask``), then the overlay (``SetOverlayConfig``,
+    ``EnableOverlay``): the *overlay* file's elements, then one per *metrics*
+    shorthand (:data:`METRIC_SPEC_USAGE`).  Neither leaves the overlay as it
+    is.  Given a *name*, the result is saved as that theme (``SaveTheme``).
+
+    Every UI passes its inputs as given.  The name and the overlay are read
+    first, so a bad one changes nothing; the background and the mask are
+    read by the step that shows them.  The first step that refuses ends it,
+    with that step's message; the steps before it stay done.  Each step gates and connects its device itself, as it does when
+    dispatched on its own.  ``reads`` names the given files the panel still
+    reads, so a caller that staged them deletes only the rest.
+    """
+    key: str
+    background: Path
+    mask: Path | None = None
+    #: A JSON file, ``{"elements": [...]}``, each a flat dict as
+    #: ``SetOverlayConfig`` takes them.
+    overlay: Path | None = None
+    #: Metric elements in shorthand, added after the file's.
+    metrics: tuple[str, ...] = ()
+    #: Save the result as this theme; "" shows it without saving.
+    name: str = ""
+    #: Replace a saved theme of that name.
+    overwrite: bool = False
+
+    def execute(self, app: App) -> CreateThemeResult:
+        log.info("CreateTheme: key=%s background=%s mask=%s overlay=%s "
+                 "metrics=%s name=%r overwrite=%s", self.key,
+                 self.background.name, self.mask.name if self.mask else None,
+                 self.overlay.name if self.overlay else None, self.metrics,
+                 self.name, self.overwrite)
+        try:
+            elements = self._read_inputs(app)
+        except (ValueError, ThemeError) as e:
+            return self._failed(app, str(e))
+        animated = MEDIA.kind_of(self.background) is MediaKind.ANIMATED
+        done: Result = Result()
+        for step in self._steps(animated, elements):
+            done = app.dispatch(step)
+            if not done.ok:
+                return self._failed(app, done.message, target_exists=(
+                    isinstance(done, ThemeResult) and done.target_exists))
+        canvas = app.dispatch(DeviceCanvas(key=self.key))
+        width, height = (canvas.width, canvas.height) if canvas.ok else (0, 0)
+        theme_path = (done.theme_path
+                      if self.name and isinstance(done, ThemeResult) else "")
+        log.info("CreateTheme: %s shown (%s, %dx%d), saved to %r",
+                 self.background.name, "video" if animated else "image",
+                 width, height, theme_path)
+        return CreateThemeResult(
+            ok=True, key=self.key, animated=animated, width=width,
+            height=height, reads=self._still_read(app), theme_path=theme_path,
+            message=(f"Theme created from {self.background.name} "
+                     f"({'video' if animated else 'image'}, {width}x{height})"
+                     + (f", saved as {self.name!r} at {theme_path}"
+                        if self.name else "")),
+        )
+
+    def _read_inputs(self, app: App) -> tuple[dict, ...] | None:
+        """Everything given that must be read, before the panel changes: the
+        name, then the overlay to set (None leaves it).  ``ValueError`` (the
+        name, a metric) or ``ThemeError`` (the file) if bad."""
+        if self.name and (refusal := theme_name_refusal(self.name)):
+            raise ValueError(refusal)
+        if self.overlay is None and not self.metrics:
+            log.debug("CreateTheme._read_inputs: no overlay given")
+            return None
+        from_file = (app.themes.overlay_elements(self.overlay)
+                     if self.overlay is not None else [])
+        layout = (*from_file, *map(metric_element, self.metrics))
+        log.debug("CreateTheme._read_inputs: %d from the file, %d metric(s)",
+                  len(from_file), len(self.metrics))
+        return layout
+
+    def _steps(self, animated: bool,
+               elements: tuple[dict, ...] | None) -> Iterator[Command[Any]]:
+        """What creating it dispatches, in order."""
+        log.debug("CreateTheme._steps: animated=%s overlay=%s", animated,
+                  elements is not None)
+        yield (LoadVideo(key=self.key, path=self.background) if animated
+               else LoadImage(key=self.key, path=self.background))
+        if self.mask is not None:
+            yield UploadCustomMask(key=self.key, source=self.mask)
+        if elements is not None:
+            yield SetOverlayConfig(key=self.key, elements=elements)
+            yield EnableOverlay(key=self.key, enabled=True)
+        if self.name:
+            yield SaveTheme(key=self.key, name=self.name,
+                            overwrite=self.overwrite)
+
+    def _still_read(self, app: App) -> tuple[str, ...]:
+        """The given background, while the panel reads it.  Every step copies
+        what it is given -- a picture, a video, a mask -- so this is ``()``;
+        it is asked of the device rather than assumed, so a step that plays a
+        file in place (``PlayVideo`` did, #249) keeps its file."""
+        chosen = app.settings.for_device(self.key).chosen_file
+        reads = (str(self.background),) if chosen == str(self.background) else ()
+        log.debug("CreateTheme._still_read: chosen=%s -> %s", chosen, reads)
+        return reads
+
+    def _failed(self, app: App, message: str, *,
+                target_exists: bool = False) -> CreateThemeResult:
+        """A refusal's message, with the files the panel reads by then."""
+        reads = self._still_read(app)
+        log.warning("CreateTheme: stopped (%s); still reads %s", message, reads)
+        return CreateThemeResult(ok=False, key=self.key, message=message,
+                                 reads=reads, target_exists=target_exists)
 
 @dataclass(frozen=True, slots=True)
 class ProbeVideoDuration(Query[VideoDurationResult]):
@@ -2060,7 +2693,6 @@ class ProbeVideoDuration(Query[VideoDurationResult]):
     path: Path
 
     def execute(self, app: App) -> VideoDurationResult:
-        del app
         log.info("ProbeVideoDuration.execute: path=%s", self.path)
         if not self.path.is_file():
             log.warning("ProbeVideoDuration.execute: %s is not a file",
@@ -2069,8 +2701,8 @@ class ProbeVideoDuration(Query[VideoDurationResult]):
                 ok=False, path=str(self.path), duration_ms=0,
                 message=f"Video file not found: {self.path}",
             )
-        from ...services.video_export import probe_duration_ms
-        duration = probe_duration_ms(self.path)
+        probe = app.video_tool.probe(self.path)
+        duration = probe.duration_ms
         if duration <= 0:
             log.warning("ProbeVideoDuration.execute: %s probed as 0 ms "
                         "(ffprobe absent, or the file will not decode)",
@@ -2085,6 +2717,7 @@ class ProbeVideoDuration(Query[VideoDurationResult]):
                  duration)
         return VideoDurationResult(
             ok=True, path=str(self.path), duration_ms=duration,
+            width=probe.width, height=probe.height,
             message=f"{duration / 1000:.1f}s",
         )
 
@@ -2108,6 +2741,12 @@ class ExportVideoClip(Command[VideoExportResult]):
     as ``LoadCloudTheme`` versus ``DownloadCloudTheme``: fetch-and-apply
     is not the same capability as fetch.
 
+    **The finished clip lands in the user's background library**
+    (``ContentStore.store_background``): stable across reboots, identical
+    clips kept once, and ``VideoExportFinished.path`` names it.  It was left
+    in the exporter's ``/tmp`` directory, and each UI decided for itself what
+    to do with it -- only gui copied it somewhere safe (#271).
+
     **Returns as soon as the clip is QUEUED.**  ffmpeg runs for minutes
     and the IPC dispatch timeout is 30 s, so waiting here would make the
     Command impossible in daemon mode.  Watch the bus instead: every
@@ -2118,17 +2757,34 @@ class ExportVideoClip(Command[VideoExportResult]):
     The canvas is the panel's NATIVE size — never the oriented one, since
     the firmware applies the mount rotation itself and ``rotation`` here
     is the user's own turn of the footage on top.
+
+    ``fit_mode`` is the trimmer's W/H button, and it had no way to get
+    here: both buttons recorded a flag the exporter never read, so they
+    letterboxed identically and looked broken (#291).  ``None`` keeps the
+    load path — fit inside, never crop — so an export only changes for a
+    user who presses one.
+
+    ``fps`` is the trimmer's 15/24 choice, 15 by default as in the C#
+    (``UCVideoCut.cs:120``).  Every export was 24 until 2026-10-07: the first
+    commit hardcoded it and the selector was never ported.
     """
     key: str
     path: Path
     start_ms: int = 0
     end_ms: int | None = None
     rotation: int = 0
+    fit_mode: FitMode | None = None
+    fps: int = CUTTER_DEFAULT_FPS
 
     def execute(self, app: App) -> VideoExportResult:
+        # ``fit_mode`` is logged WITHOUT touching ``.value``: the entry log
+        # runs before validation, and over IPC an unknown string reaches here
+        # as a plain ``str``.  Reading an attribute off it crashed the
+        # Command before it could refuse the input politely.
         log.info("ExportVideoClip.execute: key=%s path=%s start_ms=%d "
-                 "end_ms=%s rotation=%d", self.key, self.path, self.start_ms,
-                 self.end_ms, self.rotation)
+                 "end_ms=%s rotation=%d fit_mode=%s fps=%s", self.key,
+                 self.path, self.start_ms, self.end_ms, self.rotation,
+                 self.fit_mode or "auto", self.fps)
         if not self.path.is_file():
             log.warning("ExportVideoClip.execute: %s not found", self.path)
             return VideoExportResult(
@@ -2146,7 +2802,7 @@ class ExportVideoClip(Command[VideoExportResult]):
                          f"{', '.join(sorted(MEDIA.exts(MediaKind.ANIMATED)))}."),
             )
 
-        target_w, target_h = _native_size(app, self.key)
+        target_w, target_h, _ = native_canvas(app, self.key)
         if target_w == 0 or target_h == 0:
             log.warning("ExportVideoClip.execute: no canvas known for %s",
                         self.key)
@@ -2193,6 +2849,28 @@ class ExportVideoClip(Command[VideoExportResult]):
                          f"{self.rotation}"),
             )
 
+        if self.fps not in CUTTER_FPS_CHOICES:
+            log.warning("ExportVideoClip.execute: bad fps %r", self.fps)
+            return VideoExportResult(
+                ok=False, source=str(self.path),
+                message=(f"Frame rate must be one of "
+                         f"{'/'.join(map(str, CUTTER_FPS_CHOICES))}, got "
+                         f"{self.fps!r}"),
+            )
+
+        if self.fit_mode is not None and not isinstance(self.fit_mode, FitMode):
+            # Reachable over IPC, where an unknown string falls through the
+            # union coercion as itself rather than raising.  Say so instead of
+            # handing ffmpeg something it cannot mean.
+            log.warning("ExportVideoClip.execute: bad fit mode %r",
+                        self.fit_mode)
+            return VideoExportResult(
+                ok=False, source=str(self.path),
+                message=(f"Fit mode must be omitted for auto, or one of: "
+                         f"{', '.join(m.value for m in FitMode)} — got "
+                         f"{self.fit_mode!r}"),
+            )
+
         token = uuid4().hex
         app.video_export_runner.submit(token, VideoExportRequest(
             source=self.path,
@@ -2201,6 +2879,8 @@ class ExportVideoClip(Command[VideoExportResult]):
             target_w=target_w,
             target_h=target_h,
             rotation=self.rotation,
+            fit_mode=self.fit_mode,
+            fps=self.fps,
         ))
         log.info("ExportVideoClip.execute: queued token=%s for %dx%d",
                  token, target_w, target_h)
@@ -2212,41 +2892,75 @@ class ExportVideoClip(Command[VideoExportResult]):
         )
 
 
-def _native_size(app: App, key: str) -> tuple[int, int]:
-    """The device's NATIVE canvas for *key*, or ``(0, 0)`` if unknowable.
+@dataclass(frozen=True, slots=True)
+class PreviewClip(Command[ClipPreviewResult]):
+    """Start the trimmer's preview of a clip, run by the App -- the range
+    playing at *fps*, or (*still*) the one frame at *start_ms*.
 
-    Native, never oriented: a ``.zt`` is authored for the panel's own
-    pixels and the firmware applies the mount rotation itself.  Rotating
-    here as well would encode the turn twice.
-
-    Prefers an attached device's handshake profile, then its scanned
-    ``native_resolution``, then the product registry — that last step is
-    what lets a user stage a video theme BEFORE plugging the cooler in.
-
-    Shared by :class:`LoadVideo` and :class:`ExportVideoClip`, which want
-    the identical answer for the identical reason.
+    Composed as ``ExportVideoClip`` encodes it, for a panel of *target_w* x
+    *target_h* (0 unknown: rotation only), and shrunk into the window's
+    *box_w* x *box_h*.  *token* is the window's own name for its preview, so
+    two trimmers never stop each other's.  Returns at once; the frames come
+    from :class:`TickClipPreview`.  It ran in each window until 2026-11-05.
     """
-    device = app.devices.get(key)
-    if device is not None:
-        if device.profile is not None:
-            log.debug("_native_size: %s from handshake profile", key)
-            return device.profile.resolution
-        if device.info.native_resolution != (0, 0):
-            log.debug("_native_size: %s from scanned DeviceInfo", key)
-            return device.info.native_resolution
-    try:
-        vid_s, pid_s = key.split(":")
-        vid = int(vid_s, 16)
-        pid = int(pid_s, 16)
-    except ValueError:
-        log.warning("_native_size: %r is not a VID:PID key", key)
-        return (0, 0)
-    product = find_product(vid, pid)
-    if product is None:
-        log.warning("_native_size: %s is not in the product registry", key)
-        return (0, 0)
-    log.debug("_native_size: %s from the product registry", key)
-    return product.native_resolution
+    token: str
+    path: Path
+    start_ms: int
+    end_ms: int
+    box_w: int
+    box_h: int
+    target_w: int = 0
+    target_h: int = 0
+    rotation: int = 0
+    fit_mode: FitMode | None = None
+    fps: int = CUTTER_DEFAULT_FPS
+    still: bool = False
+
+    def execute(self, app: App) -> ClipPreviewResult:
+        log.info("PreviewClip.execute: %s %s %d-%d ms still=%s box=%dx%d", self.token,
+                 self.path.name, self.start_ms, self.end_ms, self.still,
+                 self.box_w, self.box_h)
+        # No existence check here (core does no file I/O): a missing file is
+        # ffmpeg exiting with no frame, which the preview logs and ends.
+        request = VideoExportRequest(
+            source=self.path, start_ms=self.start_ms, end_ms=self.end_ms,
+            target_w=self.target_w, target_h=self.target_h, rotation=self.rotation,
+            fit_mode=self.fit_mode, fps=self.fps)
+        box = (self.box_w, self.box_h)
+        if self.still:
+            app.clip_previews.still(self.token, request, box)
+        else:
+            app.clip_previews.play(self.token, request, box)
+        return ClipPreviewResult(ok=True, token=self.token, active=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TickClipPreview(Command[ClipPreviewResult]):
+    """The next picture of window *token*'s preview -- its timer's tick.
+
+    A Command, not a Query: it moves the preview's cursor on.  ``image`` is
+    empty when the window should keep the picture it shows.
+    """
+    LOG_LEVEL: ClassVar[int] = logging.DEBUG
+    token: str
+
+    def execute(self, app: App) -> ClipPreviewResult:
+        frame_log.debug("TickClipPreview.execute: %s", self.token)
+        frame = app.clip_previews.tick(self.token)
+        return ClipPreviewResult(ok=True, token=self.token, image=frame.image or b"",
+                                 shown=frame.shown, active=frame.active,
+                                 message=frame.error)
+
+
+@dataclass(frozen=True, slots=True)
+class StopClipPreview(Command[ClipPreviewResult]):
+    """End window *token*'s preview: its ffmpeg stopped, its frames removed."""
+    token: str
+
+    def execute(self, app: App) -> ClipPreviewResult:
+        log.info("StopClipPreview.execute: %s", self.token)
+        app.clip_previews.stop(self.token)
+        return ClipPreviewResult(ok=True, token=self.token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2256,15 +2970,23 @@ class LoadVideo(Command[ThemeResult]):
     Conceptually parallel to :class:`LoadImage`: turn an arbitrary file
     into a one-shot theme directory + dispatch :class:`LoadTheme`.
 
-    For ``.zt`` inputs the source is copied straight in.  For real video
-    files (``.mp4``, ``.mov``, ``.webm``, etc.) the file is transcoded
-    into a ``Theme.zt`` via :class:`VideoExporter`, sized to the
-    device's native resolution and optionally clipped to ``start_ms`` →
-    ``end_ms``.
+    The file goes in as it is (``Theme.mp4``, ``Theme.zt``, ...), so it plays
+    the way the gui's video button plays it: decoded at its own size, with
+    the device's fit (``SetFitMode``) applied live and changeable while it
+    plays (#291).  It was transcoded to a canvas-sized ``Theme.zt`` with a
+    fixed contain-fit, so no fit ever reached it, a clip over five minutes
+    failed, and every load ran ffmpeg on the Command.
+
+    ``start_ms`` / ``end_ms`` / ``rotation`` ask for a CUT, which is the
+    C#'s trimmer (``UCVideoCut``): that clip is baked into a ``Theme.zt`` at
+    the canvas, with the device's fit, as the trimmer bakes its W/H choice.
+    A ``.zt`` is already baked and always goes in as it is.
 
     The device must be attached (so we know its native resolution).
     Errors surface as structured Results — never exceptions to UIs.
     """
+    USES_DEVICE: ClassVar[bool] = True
+    REQUIRES: ClassVar[Capability | None] = Capability.THEME
     key: str
     path: Path
     start_ms: int = 0
@@ -2290,7 +3012,7 @@ class LoadVideo(Command[ThemeResult]):
                 ),
             )
 
-        target_w, target_h = _native_size(app, self.key)
+        target_w, target_h, _ = native_canvas(app, self.key)
         if target_w == 0 or target_h == 0:
             return ThemeResult(
                 ok=False, key=self.key,
@@ -2301,36 +3023,44 @@ class LoadVideo(Command[ThemeResult]):
                 ),
             )
 
-        from ...services.video_export import (
-            VideoExporter,
-            VideoExportError,
-            VideoExportRequest,
-            probe_duration_ms,
-        )
+        from ...services.video_export import VideoExporter
 
         # One ``with`` for the whole assembly: the marker is written only on a
         # clean exit, so any failure below leaves a markerless directory that
         # never shows up in the theme list.  The four separate error arms this
         # replaces each returned their own wording for the same outcome — the
         # video was not staged.
+        cut = (self.start_ms, self.end_ms, self.rotation) != (0, None, 0)
+        as_is = not cut or self.path.suffix.lower() == ".zt"
+        log.info("LoadVideo: %s %s", self.path.name,
+                 f"cut {self.start_ms}-{self.end_ms} ms rot {self.rotation}"
+                 if cut else "as it is")
+        # A file that goes in as it is is checked first, as LoadImage's is: a
+        # clip that would not play became the current theme, and a restart
+        # restored it (2026-11-13).  A cut needs no check -- a clip ffmpeg
+        # cannot read fails the export, before anything becomes current.
+        if as_is and (why := app.media.why_unplayable(self.path)) is not None:
+            log.warning("LoadVideo: %s will not play — rejecting", self.path)
+            return ThemeResult(ok=False, key=self.key, message=why)
         try:
             with app.themes.single_file_theme(self.path, "video") as unit:
                 theme_dir = unit.path
-                if self.path.suffix.lower() == ".zt":
-                    unit.install(self.path, ThemeDir.ZT)
+                if as_is:
+                    unit.install(self.path, ThemeDir.video(self.path.suffix))
                 else:
-                    end_ms = self.end_ms
-                    if end_ms is None:
-                        probed = probe_duration_ms(self.path)
-                        end_ms = (probed if probed > 0
-                                  else self.start_ms + 10_000)
-                    produced = VideoExporter().export_zt(VideoExportRequest(
+                    end_ms = (self.end_ms if self.end_ms is not None
+                              else _clip_end_ms(app, self.path, self.start_ms))
+                    produced = VideoExporter(
+                        app.platform.software_install_hint,
+                        video_tool=app.video_tool,
+                    ).export_zt(VideoExportRequest(
                         source=self.path,
                         start_ms=self.start_ms,
                         end_ms=end_ms,
                         target_w=target_w,
                         target_h=target_h,
                         rotation=self.rotation,
+                        fit_mode=app.settings.for_device(self.key).fit_mode,
                     ))
                     unit.adopt(produced, ThemeDir.ZT)
         except VideoExportError as e:

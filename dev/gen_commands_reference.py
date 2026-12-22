@@ -45,7 +45,13 @@ _DOC = _REPO / "doc" / "REFERENCE_COMMANDS.md"
 #: under its own name — the page must never silently omit part of the contract
 #: because nobody added a title for it.
 _GROUPS = {
-    "device": "Devices, display and frames",
+    "connection": "Devices: discover, connect and state",
+    "frames": "Frames, previews and snapshots",
+    "panel": "Panel settings",
+    "background": "The background",
+    "video": "Video",
+    "cast": "Live sources: screencast, module source, inset",
+    "overlay": "Overlay, masks and elements",
     "theme": "Themes, masks and media",
     "led": "LED",
     "system": "System, settings and diagnostics",
@@ -56,10 +62,13 @@ def _render_type(hint: object) -> str:
     """A readable spelling of a field's type, e.g. ``list[tuple[int, int, int]]``."""
     if hint is type(None):
         return "None"
-    if isinstance(hint, type):
-        return hint.__name__
     origin = typing.get_origin(hint)
     args = typing.get_args(hint)
+    # A generic before a plain class: on Python 3.10 ``isinstance(tuple[int],
+    # type)`` is True, so testing ``type`` first rendered ``tuple`` there and
+    # ``tuple[int, int, int]`` on 3.11+ -- one page, two answers.
+    if origin is None and isinstance(hint, type):
+        return hint.__name__
     if origin in (types.UnionType, typing.Union):
         return " | ".join(_render_type(a) for a in args)
     if origin is not None:
@@ -101,8 +110,11 @@ def _fields(cls: type) -> list[tuple[str, str, bool]]:
 
 
 def generate() -> str:
+    from trcc.adapters.modules import specs
     from trcc.core.commands._base import Query
     from trcc.ipc import COMMAND_TYPES
+
+    specs()   # every built-in module's core/: its Commands are TRCC's too
 
     entries = sorted(COMMAND_TYPES.items())
     queries = [c for _n, c in entries if issubclass(c, Query)]
@@ -129,14 +141,16 @@ def generate() -> str:
         "from trcc._boot import trcc",
         "from trcc.core.commands import SendColor",
         "",
-        "app = trcc()                     # in-process, or a daemon client",
+        "app = trcc()                     # the shared App, or in-process",
         'result = app.dispatch(SendColor(key="0402:3922", r=255, g=0, b=0))',
         "result.ok, result.message",
         "```",
         "",
-        "`trcc()` returns an in-process `App`, or an `AppProxy` speaking to the "
-        "daemon when `TRCC_DAEMON=1`. Both expose `dispatch(cmd) -> Result` and "
-        "nothing else, so a UI written against this page works in either mode.",
+        "`trcc()` returns an `AppProxy` speaking to the shared App -- the "
+        "default -- or an in-process `App` (`TRCC_DAEMON=0`, as root, or on "
+        "Windows). Both are the same `CommandBus`: `dispatch(cmd) -> Result`, "
+        "`events`, `remote` and `on_app_gone`, so a UI written against this "
+        "page works either way.",
         "",
         "Over the socket the same call is one line of JSON:",
         "",
@@ -153,7 +167,10 @@ def generate() -> str:
 
     by_group: dict[str, list[tuple[str, type]]] = {}
     for name, cls in entries:
-        module = cls.__module__.rsplit(".", 1)[-1].lstrip("_")
+        parts = cls.__module__.split(".")
+        # A module's Commands are grouped under it -- ``trcc.modules.<key>``.
+        module = (f"{parts[2]} module" if parts[:2] == ["trcc", "modules"]
+                  else parts[-1].lstrip("_"))
         by_group.setdefault(module, []).append((name, cls))
 
     ordered = [g for g in _GROUPS if g in by_group]

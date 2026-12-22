@@ -2,7 +2,8 @@
 """FormCZTVInit branch tracer — run a device fingerprint through the C#.
 
 A line-cited transcription of the C# device-onboarding function
-``FormCZTVInit`` (**TRCC 2.1.6**, ``TRCC.CZTV/FormCZTV.cs:858``) plus the
+``FormCZTVInit`` (the oracle release, ``core.csharp.ORACLE_RELEASE``;
+``TRCC.CZTV/FormCZTV.cs:858``) plus the
 catalog selector it calls at the end, ``SetThemeInfo_ThemeML`` (``:1247``).
 Given a handshake fingerprint ``(fbl, mode, pm, pmSub)`` it walks the SAME
 branches the C# walks, prints every one it hits, and returns the resulting
@@ -26,8 +27,8 @@ tests ``fbl == 49``.
 A stale oracle is worse than no oracle: it manufactures agreement.  Verify the
 tree before trusting a citation::
 
-    grep -rh AssemblyVersion ~/Downloads/TRCC_2.1.6_decompiled/Properties/*.cs
-    # -> [assembly: AssemblyVersion("2.1.6.0")]
+    grep -rh AssemblyVersion "$TRCC_DECOMPILE"/Properties/*.cs
+    # -> must equal core.csharp.ORACLE_VERSION (tests/test_oracle_version.py)
 
 Run::
 
@@ -39,6 +40,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+
+from core.csharp import ORACLE_RELEASE
 
 # The display angle FormCZTVInit passes down when the device has no saved one.
 # `themeDirection == -1` is the C#'s "first boot" sentinel, and it is the only
@@ -88,7 +91,25 @@ class CztvState:
     isBiliPingmu: bool = False         # widescreen "split screen" mode
     isFanLcd: bool = False             # fan-hub LCD (fbl == 54)
 
-    ThemeML: str = "240320\\"          # C# field initialiser: PORTRAIT
+    #: ``FormCZTV.cs:468`` — ``private string ThemeML = "320240\\";``
+    #:
+    #: **LANDSCAPE, and it was written here as ``"240320\\"`` — transposed —
+    #: with a comment asserting "PORTRAIT".** Nothing in
+    #: ``SetThemeInfo_ThemeML`` ever assigns ``240320``; grep the decompile and
+    #: the string does not occur as a catalog at all. A panel the selector does
+    #: not branch on keeps this initialiser, so every such fingerprint was
+    #: compared against a value the C# never holds.
+    #:
+    #: Cost: **Mjolnir 320x240 pm5 (#176) was reported as a ThemeML divergence**
+    #: for as long as this line has existed. It is a MATCH — we answer
+    #: ``320240`` and so does the C#. It was the row that looked most
+    #: interesting precisely because 320x240 is NOT among the nine resolutions
+    #: the C# mount-tests, and the reason it was not among them is that no
+    #: mount rule was ever involved.
+    #:
+    #: (``FormLCD`` is a DIFFERENT form with its own default, ``2560720\\`` at
+    #: ``FormLCD.cs:206``. This model walks ``FormCZTV``.)
+    ThemeML: str = "320240\\"
     trace: list[str] = field(default_factory=list)
 
     def hit(self, line: int, msg: str) -> None:
@@ -109,6 +130,18 @@ class CztvState:
         if self.myDevicePingMu == 5:
             return (320, 240)
         return (240, 320)
+
+    @property
+    def models_geometry(self) -> bool:
+        """Did ``FormCZTVInit`` resolve a panel, or leave the header default?
+
+        With no resolution flag set (and not the pm 5 branch), ``resolution``
+        is the 20-byte header's hardcoded 240x320 (FormCZTV.cs:4205 writes
+        ``240, 0, 64, 1``) -- a WIRE CONSTANT, not a panel size, so nothing
+        can be compared to it.
+        """
+        return (self.myDevicePingMu == 5
+                or any(getattr(self, flag) for flag, _ in _FLAG_RESOLUTIONS))
 
 
 # Flag -> geometry, in the order the C# header table tests them.
@@ -177,14 +210,21 @@ def form_cztv_init(
         st.mySubMode = pmSub
         st.hit(928, "mode==2 && pm==68 -> isBiliPingmu, is1280x480, fbl = 192")
         st.hit(933, f"  mySubMode = pmSub = {pmSub}")
-    elif m == 2 and pm in (9, 11):
+    elif m == 2 and pm in (9, 11, 20):
         st.isBiliPingmu = st.is854x480 = True
         st.fbl = 224
-        st.hit(943, "mode==2 && (pm==9||11) -> isBiliPingmu, is854x480, "
+        st.mySubMode = pmSub
+        st.hit(947, "mode==2 && (pm==9||11||20) -> isBiliPingmu, is854x480, "
                     "fbl = 224")
-        st.hit(943, "  NO mySubMode assignment — every sibling branch has one, "
-                    "this one does not, so it stays 0 and 854x480's "
-                    "`mySubMode == 2` rotation arm is UNREACHABLE")
+        st.hit(952, f"  mySubMode = pmSub = {pmSub}")
+        st.hit(952, "  ADDED IN 2.1.8.  Through 2.1.6 this branch had no "
+                    "mySubMode assignment while every sibling did, so it "
+                    "stayed 0 and 854x480's `mySubMode == 2` rotation arm "
+                    "(:3848, a 180 degree offset) was UNREACHABLE.  We "
+                    "recorded that omission on 2026-08-17; their binary is "
+                    "dated 2026-09-16.  pm 20 joined the same branch in the "
+                    "same release.  NOTE the 800x480 sibling below did NOT "
+                    "get the same fix, so its arm is still dead")
     elif m == 2 and pm in (10, 16):
         st.isBiliPingmu = st.is960x540 = True
         st.fbl = 224
@@ -195,8 +235,12 @@ def form_cztv_init(
     elif m == 2 and pm == 12:
         st.isBiliPingmu = st.is800x480 = True
         st.fbl = 224
-        st.hit(972, "mode==2 && pm==12 -> isBiliPingmu, is800x480, fbl = 224")
-        st.hit(972, "  NO mySubMode assignment — same dead arm as 854x480")
+        st.hit(977, "mode==2 && pm==12 -> isBiliPingmu, is800x480, fbl = 224")
+        st.hit(977, "  NO mySubMode assignment — it stays 0, so the "
+                    "`mySubMode == 2` arm at :3848 is UNREACHABLE for "
+                    "800x480.  MEASURED in 2.1.8: still absent here, while "
+                    "the 854x480 branch above GAINED it — so this is the one "
+                    "surviving dead arm, not a shared one")
     elif m == 2 and pm in (13, 17, 18):
         st.isBiliPingmu = st.is960x320 = True
         st.fbl = 224
@@ -207,8 +251,17 @@ def form_cztv_init(
     elif m == 2 and pm == 15:
         st.is640x172 = True
         st.fbl = 224
-        st.hit(1001, "mode==2 && pm==15 -> is640x172, fbl = 224 "
+        st.hit(1006, "mode==2 && pm==15 -> is640x172, fbl = 224 "
                      "(no preview window, no isBiliPingmu)")
+    elif m == 2 and pm == 4:
+        # NEW IN 2.1.8, and the only branch of its shape: it sets the mount and
+        # NOTHING else -- no resolution flag, no fbl -- so geometry still falls
+        # through to the bare 240x320 default while the per-SKU mount is
+        # recorded.  Transcribed as-is; what panel reports pm=4 is unknown.
+        st.mySubMode = pmSub
+        st.hit(1011, "mode==2 && pm==4 -> mySubMode only (no resolution, "
+                     "no fbl)")
+        st.hit(1013, f"  mySubMode = pmSub = {pmSub}")
     else:
         st.hit(865, f"  (no pm-ladder branch matched: pm={pm}, mode={m})")
 
@@ -220,10 +273,16 @@ def form_cztv_init(
         st.hit(1006, "mode==3 && pm==100 && fbl==58 -> pm = 101 "
                      "(gates the frame-skip logic)")
     elif st.myDeviceMode == 3 and st.myDevicePingMu == 100 and fbl == 54:
-        st.isFanLcd = True
-        st.myDeviceMode = 2
-        st.hit(1010, "mode==3 && pm==100 && fbl==54 -> isFanLcd, mode = 2 "
-                     "(so the fan hub encodes JPEG)")
+        # REWORKED IN 2.1.8 (:1019).  Through 2.1.6 every fan hub was isFanLcd
+        # and mode 2 (JPEG).  Now isFanLcd is SUB 1 only, mySubMode is
+        # assigned, and SUB 4 stays mode 3 — so it encodes RGB565.
+        st.isFanLcd = st.pmSub == 1
+        st.mySubMode = st.pmSub
+        if st.pmSub != 4:
+            st.myDeviceMode = 2
+        st.hit(1019, f"mode==3 && pm==100 && fbl==54 -> isFanLcd="
+                     f"{st.isFanLcd}, mySubMode = pmSub = {st.pmSub}, "
+                     f"mode = {st.myDeviceMode}")
     elif st.myDeviceMode == 3 and st.myDevicePingMu == 100 and fbl == 128:
         st.myDeviceMode = 2
         st.isBiliPingmu = st.is1280x480 = True
@@ -237,7 +296,9 @@ def form_cztv_init(
     elif st.myDeviceMode == 3 and st.myDevicePingMu == 100 and fbl == 59:
         st.is640x172 = True
         st.fbl = fbl = 224
-        st.hit(1036, "mode==3 && pm==100 && fbl==59 -> is640x172, fbl = 224")
+        st.mySubMode = st.pmSub
+        st.hit(1052, "mode==3 && pm==100 && fbl==59 -> is640x172, fbl = 224")
+        st.hit(1056, f"  mySubMode = pmSub = {st.pmSub}   (new in 2.1.8)")
     elif st.myDeviceMode == 3 and st.myDevicePingMu == 100 and fbl == 60:
         st.is176x320 = True
         st.fbl = fbl = 224
@@ -269,22 +330,38 @@ def form_cztv_init(
     return st
 
 
-# Resolution -> (landscape token, portrait token).  Every one of these blocks
-# has the identical shape in the C#: on first boot `pmSub < 5` picks landscape
-# (and sets the angle to 0) or portrait (angle 90); afterwards the saved angle
-# decides, `% 180 == 0` being landscape.  1600x720 is the exception and is
-# handled separately because it is the only one that assigns mySubMode.
-_THEME_TOKENS: tuple[tuple[str, str, str], ...] = (
-    ("is176x320",  "320176",  "176320"),
-    ("is1280x480", "1280480", "4801280"),
-    ("is1920x462", "1920462", "4621920"),
-    ("is1920x440", "1920440", "4401920"),
-    ("is640x480",  "640480",  "480640"),
-    ("is640x172",  "640172",  "172640"),
-    ("is854x480",  "854480",  "480854"),
-    ("is960x320",  "960320",  "320960"),
-    ("is960x540",  "960540",  "540960"),
-    ("is800x480",  "800480",  "480800"),
+# Resolution -> (landscape token, portrait token, first pmSub meaning PORTRAIT,
+# the guard's line in FormCZTV.cs).
+#
+# These blocks DO NOT have the identical shape, which is what this table used
+# to claim while applying one hardcoded `pmSub < 5` to all ten rows.  Measured
+# against `control-flow.json` (which walks every line of the .cs and cannot
+# skip), SetThemeInfo_ThemeML holds:
+#
+#     8 x `pmSub < 5`      -> portrait from 5
+#     1 x `pmSub <= 5`     -> is1920x462 ONLY, portrait from 6
+#     1 x no pmSub guard   -> is1280x480, landscape on first boot ALWAYS;
+#                             its `4801280\` catalog is reached only once the
+#                             USER has turned the dial (`themeDirection % 180`)
+#
+# Shipping the uniform rule reported a portrait mount for 1280x480 that the C#
+# never performs, and put 1920x462's boundary one SUB byte too low.  Both
+# reached `tests/test_csharp_conformance.py` as recorded divergences against
+# our own correct code.
+#
+# ``portrait_from = None`` means the block has no pmSub guard at all.
+# 1600x720 is handled separately: it is the only one that assigns mySubMode.
+_THEME_TOKENS: tuple[tuple[str, str, str, int | None, int], ...] = (
+    ("is176x320",  "320176",  "176320",     5, 1269),
+    ("is1280x480", "1280480", "4801280", None, 1356),
+    ("is1920x462", "1920462", "4621920",    6, 1376),
+    ("is1920x440", "1920440", "4401920",    5, 1400),
+    ("is640x480",  "640480",  "480640",     5, 1424),
+    ("is640x172",  "640172",  "172640",     5, 1448),
+    ("is854x480",  "854480",  "480854",     5, 1472),
+    ("is960x320",  "960320",  "320960",     5, 1496),
+    ("is960x540",  "960540",  "540960",     5, 1520),
+    ("is800x480",  "800480",  "480800",     5, 1544),
 )
 
 # The squares, which ignore orientation entirely (:1249-1264).
@@ -311,6 +388,9 @@ def set_theme_info_theme_ml(st: CztvState) -> None:
 
     for flag, token in _SQUARE_TOKENS:
         if getattr(st, flag):
+            # 2.1.8 (:1270): a 360x360 hub off SUB 1 takes the `360360m` catalog.
+            if flag == "is360x360" and st.pmSub != 1:
+                token = f"{token}m"
             st.ThemeML = f"{token}\\"
             st.hit(1249, f"{flag} -> ThemeML = {st.ThemeML!r} "
                          f"(squares ignore orientation)")
@@ -335,26 +415,29 @@ def set_theme_info_theme_ml(st: CztvState) -> None:
         st.hit(1289, f"is1600x720 -> ThemeML = {st.ThemeML!r}")
         return
 
-    for flag, land, port in _THEME_TOKENS:
+    for flag, land, port, portrait_from, line in _THEME_TOKENS:
         if not getattr(st, flag):
             continue
         if st.themeDirection == FIRST_BOOT:
-            # FIRST BOOT: the SUB byte picks the mount orientation.  This is
-            # the same `pmSub < 5` test our port calls `portrait_mounted`.
-            if st.pmSub < 5:
+            # FIRST BOOT: the SUB byte picks the mount orientation — but the
+            # threshold is the ROW's, not a shared 5, and a row with no guard
+            # (1280x480) is landscape whatever the SUB byte says.
+            if portrait_from is None or st.pmSub < portrait_from:
                 st.ThemeML, st.themeDirection = f"{land}\\", 0
-                st.hit(1471, f"{flag} first boot, pmSub<5 -> ThemeML = "
+                why = ("no pmSub guard" if portrait_from is None
+                       else f"pmSub<{portrait_from}")
+                st.hit(line, f"{flag} first boot, {why} -> ThemeML = "
                              f"{st.ThemeML!r}, themeDirection = 0 (landscape)")
             else:
                 st.ThemeML, st.themeDirection = f"{port}\\", 90
-                st.hit(1477, f"{flag} first boot, pmSub>=5 -> ThemeML = "
-                             f"{st.ThemeML!r}, themeDirection = 90 "
+                st.hit(line, f"{flag} first boot, pmSub>={portrait_from} -> "
+                             f"ThemeML = {st.ThemeML!r}, themeDirection = 90 "
                              f"(PORTRAIT MOUNT)")
         else:
             landscape = st.themeDirection % 180 == 0
             st.ThemeML = f"{land if landscape else port}\\"
-            st.hit(1483, f"{flag} angle={st.themeDirection} -> ThemeML = "
-                         f"{st.ThemeML!r}")
+            st.hit(line + 11, f"{flag} angle={st.themeDirection} -> ThemeML = "
+                              f"{st.ThemeML!r}")
         return
 
     st.hit(1247, f"no resolution flag set -> ThemeML stays {st.ThemeML!r} "
@@ -385,7 +468,7 @@ def main() -> int:
     st = form_cztv_init(args.fbl, m=args.mode, pm=args.pm, pmSub=args.sub,
                         themeDirection=args.angle)
     print(f"\nFormCZTVInit(fbl={args.fbl}, mode={args.mode}, pm={args.pm}, "
-          f"pmSub={args.sub})  —  TRCC 2.1.6\n")
+          f"pmSub={args.sub})  —  TRCC {ORACLE_RELEASE}\n")
     for row in st.trace:
         print(row)
     w, h = st.resolution

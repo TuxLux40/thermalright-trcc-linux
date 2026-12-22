@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import array
 import logging
+import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -19,17 +21,17 @@ from PySide6.QtGui import (
     QFontDatabase,
     QGuiApplication,
     QImage,
+    QImageReader,
     QPainter,
     QPen,
-    QPixmap,
     QTransform,
 )
 
-from ...core._frames import unpad_rows
 from ...core.errors import TrccError
 from ...core.logs import per_frame
-from ...core.models import RawFrame
+from ...core.models import THEME_FONT, RawFrame
 from ...core.ports import Renderer
+from . import turbojpeg
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
@@ -42,8 +44,9 @@ _FONT_CACHE: dict[tuple[int, bool, bool, str], QFont] = {}
 # we additionally register everything bundled under src/trcc/assets/fonts/ so a
 # user who lacks YaHei still gets it.  The default font then resolves from the
 # union — the user's installed copy if present, else the bundled one.
-_THEME_DEFAULT_FAMILY = "Microsoft YaHei"
 _FONT_SUFFIXES = (".ttf", ".ttc", ".otf")
+#: Qt's switch for its GLib event dispatcher, read when an app is built.
+_NO_GLIB = "QT_NO_GLIB"
 _FONTS_REGISTERED = False
 
 
@@ -53,7 +56,7 @@ def _register_bundled_fonts() -> None:
     Drop a font into ``src/trcc/assets/fonts/`` → it just works.  The user's
     SYSTEM + downloaded fonts are already in the DB via Qt, so after this the DB
     is the union of both — the renderer then resolves the theme family
-    (``_THEME_DEFAULT_FAMILY``) from the user's own copy when installed, else the
+    (``THEME_FONT``) from the user's own copy when installed, else the
     bundled one.  Does NOT mutate the global app font (that would shift GUI
     widget metrics + leak across tests); the renderer picks its own font in
     ``_get_font`` instead.
@@ -80,14 +83,67 @@ def _ensure_qt_app() -> None:
     QApplication is already running (GUI mode).
     """
     if QGuiApplication.instance() is None:
-        # Offscreen platform plugin = no window system needed
-        import os
-        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        log.info("QtRenderer: bootstrapping offscreen QGuiApplication (headless mode)")
-        QGuiApplication(sys.argv)
+        # Offscreen, and no desktop platform theme, on Qt's own command line
+        # — which beats the environment for this one app and changes nothing
+        # a child process inherits.  It used to ``setdefault`` the env var,
+        # so an inherited ``QT_QPA_PLATFORM=wayland`` WON: a daemon or CLI
+        # with no reachable compositor dumped core on its first render, and
+        # one started from a Wayland gui bound itself to that session (#311).
+        # An inherited platform theme loaded too: gtk3 alone is +19 MB, and
+        # a KDE one pulls in the Quick and Wayland libraries #299 measured.
+        # Measured on PySide6 6.11: both inherited, this gives offscreen,
+        # 49 MB, Core/Gui/DBus only.
+        argv = [sys.argv[0] if sys.argv else "trcc",
+                "-platform", "offscreen", "-platformtheme", "none"]
+        log.info("QtRenderer: bootstrapping offscreen QGuiApplication "
+                 "(headless mode) argv=%s", argv[1:])
+        # Without Qt's GLib event dispatcher (#323).  With it, creating the
+        # app takes GLib's DEFAULT main context for this thread and keeps
+        # it -- and in a headless process nothing ever runs Qt's loop, so
+        # every GLib loop on another thread waits forever to acquire it: the
+        # logind listener never heard PrepareForSleep, the PipeWire portal's
+        # Response rides the same loop.  Measured: after the app, another
+        # thread's ``acquire()`` is False; with QT_NO_GLIB it is True and both
+        # signals arrive.  Set only while the app is built, and removed --
+        # Qt reads it once, here, and a child process must not inherit it.
+        # A window builds its own QApplication first and never reaches this.
+        inherited = os.environ.get(_NO_GLIB)
+        os.environ[_NO_GLIB] = "1"
+        try:
+            QGuiApplication(argv)
+        finally:
+            if inherited is None:
+                del os.environ[_NO_GLIB]
+            else:
+                os.environ[_NO_GLIB] = inherited
     else:
         log.debug("QtRenderer: reusing existing QGuiApplication")
     _register_bundled_fonts()
+    _load_image_plugins()
+
+
+_image_plugins_loaded = False
+
+
+def _load_image_plugins() -> None:
+    """Load Qt's image-format plugins now, on the thread that starts Qt.
+
+    Otherwise the first decode loads them, and that decode runs on a worker:
+    the Visualizer's tile pictures decode on ``trcc-VisualTile`` (measured
+    2026-12-03 -- its first JPEG mapped libqjpeg, libqgif, libqico and
+    libqicns).  Qt's plugin loader takes process-wide locks, and CI's 3.11 job
+    hung for 40 minutes with that worker inside ``loadFromData`` while the main
+    thread sat in the event loop (run 47003290824, test_hudgui).  Asking for
+    the supported formats loads every plugin once -- 4 MB, 2.5 ms -- so no
+    later decode, on any thread, has one left to load.
+    """
+    global _image_plugins_loaded
+    if _image_plugins_loaded:
+        return
+    _image_plugins_loaded = True
+    formats = QImageReader.supportedImageFormats()
+    log.info("_load_image_plugins: %d image formats ready on %s",
+             len(formats), threading.current_thread().name)
 
 
 def _rgb_tuple_to_qcolor(color: tuple[int, ...]) -> QColor:
@@ -170,7 +226,7 @@ class QtRenderer(Renderer):
         return result
 
     def resize(self, surface: Any, width: int, height: int) -> Any:
-        log.debug("resize: width=%d height=%d", width, height)
+        frame_log.debug("resize: width=%d height=%d", width, height)
         return surface.scaled(
             width, height,
             Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -183,11 +239,6 @@ class QtRenderer(Renderer):
             return QImage(surface)
         xform = QTransform().rotate(degrees)
         return surface.transformed(xform, Qt.TransformationMode.SmoothTransformation)
-
-    def flip_horizontal(self, surface: Any) -> Any:
-        """Mirror surface across the vertical axis (X → -X)."""
-        log.debug("flip_horizontal: called")
-        return surface.mirrored(horizontal=True, vertical=False)
 
     # ── Adjustments ───────────────────────────────────────────────────
 
@@ -209,7 +260,7 @@ class QtRenderer(Renderer):
         composite black at that alpha.  ``percent >= 100`` is a no-op
         (legacy doesn't implement brightness boost above 100% either).
         """
-        log.debug("apply_brightness: percent=%d", percent)
+        frame_log.debug("apply_brightness: percent=%d", percent)
         if percent >= 100:
             return surface
         result = surface.copy()
@@ -274,7 +325,7 @@ class QtRenderer(Renderer):
         # Default overlay text to the theme family (Microsoft YaHei, registered
         # from the bundled/system union) instead of the app default — so theme
         # text matches the Windows app without mutating the global app font.
-        family = family or _THEME_DEFAULT_FAMILY
+        family = family or THEME_FONT
         cache_key = (size, bold, italic, family)
         cached = _FONT_CACHE.get(cache_key)
         if cached is not None:
@@ -285,6 +336,11 @@ class QtRenderer(Renderer):
         font.setPointSize(size)
         font.setBold(bold)
         font.setItalic(italic)
+        # Pinned: Qt picks hinting from the SCREEN, and turns it off on a
+        # scaled one, so letter edges on the panel moved with the desktop's
+        # scaling.  Vertical is what an unscaled desktop gets by default
+        # (measured: identical pixels), so nothing changes at 1x (#220).
+        font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
         _FONT_CACHE[cache_key] = font
         return font
 
@@ -342,32 +398,52 @@ class QtRenderer(Renderer):
             return words.tobytes()
         return data
 
+    def raw_argb32(self, surface: Any) -> tuple[bytes, int, int, int]:
+        """QImage → its ARGB32 bytes, converted only if it is not already."""
+        frame_log.debug("raw_argb32: format=%s", surface.format())
+        if surface.format() != QImage.Format.Format_ARGB32:
+            surface = surface.convertToFormat(QImage.Format.Format_ARGB32)
+        return (bytes(surface.constBits()), surface.width(), surface.height(),
+                surface.bytesPerLine())
+
     def encode_jpeg(self, surface: Any, quality: int = 95,
                     max_size: int = 0) -> bytes:
-        """Encode QImage → JPEG bytes.  Optionally retry lower quality until ≤ max_size."""
-        log.debug("encode_jpeg: quality=%d max_size=%d", quality, max_size)
-        def _save(q: int) -> bytes:
-            log.debug("_save: q=%s", q)
-            from PySide6.QtCore import QBuffer, QIODevice
-            qbuf = QBuffer()
-            qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
-            surface.save(qbuf, "JPEG", q)
-            qbuf.close()
-            return bytes(qbuf.data().data())
+        """Encode QImage → JPEG bytes.  Optionally retry lower quality until ≤ max_size.
 
-        data = _save(quality)
-        if not max_size or len(data) <= max_size:
-            return data
-        # Shrink-quality loop
-        for q in (85, 75, 60, 45, 30):
-            data = _save(q)
-            log.debug("QtRenderer.encode_jpeg: q=%d size=%d (target ≤%d)",
-                      q, len(data), max_size)
-            if len(data) <= max_size:
+        Through TurboJPEG at full colour (4:4:4) where this system has it
+        (``turbojpeg.load``): Qt's own writer drops to 4:2:0 below quality 91,
+        exactly where this loop goes, and a saturated edge fringed (#336).
+        A frame that does not fit even at q=30 in 4:4:4 tries 4:2:0, so the
+        panel is never sent one its firmware drops (#251).  No TurboJPEG:
+        Qt's writer, as before.
+        """
+        frame_log.debug("encode_jpeg: quality=%d max_size=%d", quality, max_size)
+        encoder = turbojpeg.load()
+        attempts = [(q, turbojpeg.SAMP_444) for q in (quality, 85, 75, 60, 45, 30)]
+        if encoder is not None:
+            attempts += [(q, turbojpeg.SAMP_420) for q in (60, 45, 30)]
+        data = b""
+        for q, sampling in attempts:
+            data = (encoder.encode(surface, q, sampling) if encoder is not None
+                    else self._qt_jpeg(surface, q))
+            frame_log.debug("QtRenderer.encode_jpeg: q=%d samp=%d size=%d (target ≤%d)",
+                            q, sampling, len(data), max_size)
+            if not max_size or len(data) <= max_size:
                 return data
         log.warning("QtRenderer.encode_jpeg: %d bytes exceeds target %d "
                     "even at q=30", len(data), max_size)
         return data  # last attempt, may still exceed
+
+    @staticmethod
+    def _qt_jpeg(surface: Any, quality: int) -> bytes:
+        """Qt's own JPEG writer -- the encoder where TurboJPEG is missing."""
+        frame_log.debug("QtRenderer._qt_jpeg: q=%d", quality)
+        from PySide6.QtCore import QBuffer, QIODevice
+        qbuf = QBuffer()
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        surface.save(qbuf, "JPEG", quality)
+        qbuf.close()
+        return bytes(qbuf.data().data())
 
     def encode_png(self, surface: Any) -> bytes:
         """Encode QImage → PNG bytes (lossless).
@@ -375,7 +451,7 @@ class QtRenderer(Renderer):
         Used by ``GET /devices/{key}/display/preview`` for dashboard
         snapshots — JPEG would chew up overlay text + small CJK glyphs.
         """
-        log.debug("encode_png: called")
+        frame_log.debug("encode_png: called")
         from PySide6.QtCore import QBuffer, QIODevice
         qbuf = QBuffer()
         qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -425,19 +501,27 @@ class QtRenderer(Renderer):
     # ── Legacy boundary (raw RGB24 video frame → QImage) ──────────────
 
     def from_raw_rgb24(self, frame: RawFrame) -> Any:
-        log.debug("from_raw_rgb24: %dx%d", frame.width, frame.height)
-        qimg = QImage(
+        # Per frame on a screen cast: the per-frame family, never the file.
+        frame_log.debug("from_raw_rgb24: %dx%d", frame.width, frame.height)
+        # No ``.copy()``: converting to another format already returns an
+        # image with its own pixels, so the copy only duplicated the whole
+        # grab -- 6.5 ms of a 1920x1080 frame's 6.5, measured 2026-10-07,
+        # against 1.36 ms without it.
+        return QImage(
             frame.data, frame.width, frame.height,
             frame.width * 3,
             QImage.Format.Format_RGB888,
-        ).copy()  # .copy() detaches from input buffer
-        return qimg.convertToFormat(QImage.Format.Format_ARGB32)
+        ).convertToFormat(QImage.Format.Format_ARGB32)
 
-    def to_raw_rgb24(self, surface: Any) -> RawFrame:
-        """Port method — the work lives in the module-level function, which the
-        Qt UI also calls without needing a ``Renderer`` (or an ``App``)."""
-        frame_log.debug("to_raw_rgb24: delegating to qimage_to_raw_rgb24")
-        return qimage_to_raw_rgb24(surface)
+    def from_raw_rgba(self, frame: RawFrame) -> Any:
+        """RGBA8888 bytes as ARGB32, alpha kept: ``composite`` blends it
+        source-over.  From Alex Shutov's overlay mode (#335)."""
+        frame_log.debug("from_raw_rgba: %dx%d", frame.width, frame.height)
+        return QImage(
+            frame.data, frame.width, frame.height,
+            frame.width * 4,
+            QImage.Format.Format_RGBA8888,
+        ).convertToFormat(QImage.Format.Format_ARGB32)
 
     # ── Fonts ─────────────────────────────────────────────────────────
 
@@ -457,38 +541,3 @@ class QtRenderer(Renderer):
         log.info("QtRenderer.list_fonts: %d families", len(families))
         return families
 
-    # ── Convenience: QPixmap export for GUI preview ───────────────────
-
-    @staticmethod
-    def to_pixmap(surface: Any) -> QPixmap:
-        """Convert a QImage surface to a QPixmap (for GUI display)."""
-        log.debug("to_pixmap: called")
-        return QPixmap.fromImage(surface)
-
-
-def qimage_to_raw_rgb24(image: Any) -> RawFrame:
-    """A ``QImage`` as packed RGB24 — the shape the wire speaks.
-
-    A module-level function, not just a ``Renderer`` method, because the Qt UI
-    layer needs it WITHOUT an ``App``: the gui's screencast tick produces a
-    ``QImage`` and ``SendScreencastFrame`` wants a ``RawFrame``, and reaching
-    ``app.renderer`` to convert was the last thing in ``ui/`` that raised under
-    ``TRCC_DAEMON=1`` (``AttributeError: AppProxy has no attribute 'renderer'``,
-    measured at 39 occurrences in ~7 seconds of a driven screencast — the timer
-    fires every 150 ms).
-
-    Duplicating the conversion in the GUI would have scored BETTER on the
-    contract audit, which counts imports rather than duplication.
-
-    ``constBits()`` spans the whole buffer INCLUDING per-line padding — Qt
-    aligns each scanline to 4 bytes, so any width whose ``*3`` is not a
-    multiple of 4 carries junk at the end of every row.  Stripping it is
-    ``core._frames.unpad_rows``, shared with both screencast adapters.
-    """
-    img = image.convertToFormat(QImage.Format.Format_RGB888)
-    width, height = img.width(), img.height()
-    stride = img.bytesPerLine()
-    log.debug("qimage_to_raw_rgb24: %dx%d (stride=%d packed=%d)",
-              width, height, stride, width * 3)
-    data = unpad_rows(bytes(img.constBits()), width, height, stride)
-    return RawFrame(data=data, width=width, height=height)

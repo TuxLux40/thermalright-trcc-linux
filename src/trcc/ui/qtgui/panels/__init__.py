@@ -8,6 +8,7 @@ from .display_panel import DisplayPanel
 from .led_panel import LedPanel
 from .local_theme_browser import LocalThemeBrowser
 from .mask_browser import MaskBrowser
+from .modules_panel import ModulesPanel
 from .overlay_editor import OverlayEditorPanel
 from .preview_panel import PreviewPanel
 from .screencast_panel import ScreencastPanel
@@ -25,6 +26,7 @@ __all__ = [
     "LedPanel",
     "LocalThemeBrowser",
     "MaskBrowser",
+    "ModulesPanel",
     "OverlayEditorPanel",
     "PreviewPanel",
     "ScreencastPanel",

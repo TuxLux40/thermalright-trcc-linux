@@ -7,26 +7,28 @@ Holds one Platform (the OS), one dict of live Devices keyed by their
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any, TypeVar
 
 from .adapters.device import DEVICES
+from .adapters.media.ffmpeg import FfmpegTool
 from .adapters.repo.github_releases import GitHubReleases
-from .adapters.repo.http import UrllibHttpFetcher
 from .adapters.theme.cloud import CzhordeCatalog
 from .adapters.theme.filesystem import FileContentStore
 from .core.commands import Command
-from .core.errors import DeviceDisconnectedError, DeviceNotFoundError
+from .core.errors import (
+    NotADeviceKey,
+    UsbBackendMissing,
+)
 from .core.events import (
     BackgroundChanged,
     BrightnessChanged,
-    DateFormatChanged,
+    DataInstalled,
     DeviceAttached,
+    DeviceConnected,
     DeviceDetached,
-    DeviceDisconnected,
-    ErrorOccurred,
+    Event,
     EventBus,
     FitModeChanged,
     LedSettingsChanged,
@@ -39,53 +41,67 @@ from .core.events import (
     SplitModeChanged,
     SystemResumed,
     TempUnitChanged,
-    TimeFormatChanged,
     VideoStarted,
     VideoStopped,
 )
 from .core.led_models import LedRuntimeState
 from .core.libraries import DeviceLibraries
-from .core.logs import per_frame
+from .core.logs import current_origin, per_frame, recurring_warning, sink_for
 from .core.models import (
-    DeviceInfo,
-    DeviceQuirks,
-    HardwareMetrics,
+    Capability,
     Theme,
-    oriented_resolution,
-    quirks_for,
 )
 from .core.ports import (
+    CommandBus,
     DataInstallRunner,
     Device,
     Diagnostics,
+    Module,
+    ModuleDevices,
+    ModuleServices,
     Platform,
     Renderer,
     SendScheduler,
-    SendTask,
+    TlsIdentity,
     VideoExportRunner,
+    VideoTool,
 )
-from .core.protocol import artwork_variant, mask_variant
-from .core.registry import find_product
-from .core.results import ConnectResult, Result
+from .core.protocol import background_variant, mask_variant, theme_variant
+from .core.results import Result
+from .module_catalog import ModuleCatalog
+from .orientation_reload import OrientationReload
 from .services.audio import AudioCapture
 from .services.background import BackgroundSlot
+from .services.clip_preview import ClipPreviews
 from .services.cloud_theme import CloudThemeService
-from .services.device_sender import DeviceSender
+from .services.connections import Connections
+from .services.data_install import DataInstallService
 from .services.display import DisplayService
 from .services.first_run import FirstRunService
+from .services.game_mode import GameModeGate
 from .services.led_animation_loop import LedAnimationLoop
 from .services.led_effects import LEDEffectEngine
 from .services.media import MediaService
 from .services.metrics_loop import MetricsLoop
 from .services.migration import LibraryMigration
+from .services.module_feeds import ModuleFeeds
+from .services.module_install import ModuleInstaller
+from .services.module_resources import ModuleResources
+from .services.modules import ModuleRunner, ModuleSpec
 from .services.overlay import OverlayService
+from .services.panel_drawing import PanelDrawing
+from .services.panel_prime import PanelPrime
+from .services.preview_backfill import PreviewBackfill
 from .services.quickstart import QuickstartService
+from .services.reconnect_watcher import ReconnectWatcher
 from .services.settings import Settings
 from .services.slideshow import SlideshowService
+from .services.update_check import UpdateCheck
+from .services.update_watch import UpdateWatch
+from .services.video_loop import VideoLoop
 
 log = logging.getLogger(__name__)
 frame_log = per_frame(__name__)
-
 
 R = TypeVar("R", bound=Result)
 
@@ -95,7 +111,7 @@ R = TypeVar("R", bound=Result)
 # =========================================================================
 
 
-class App:
+class App(CommandBus):
     """Application hub.
 
     * `platform` — the OS (Linux/Windows/macOS/BSD), DI'd at construction.
@@ -109,25 +125,25 @@ class App:
     def __init__(self, platform: Platform,
                  renderer: Renderer | None = None,
                  send_scheduler: SendScheduler | None = None,
+                 data_install: DataInstallService | None = None,
                  data_install_runner: DataInstallRunner | None = None,
                  video_export_runner: VideoExportRunner | None = None,
+                 modules: Mapping[str, type[Module] | ModuleSpec] | None = None,
+                 video_tool: VideoTool | None = None,
+                 audio: AudioCapture | None = None,
+                 diagnostics: Diagnostics | None = None,
                  ) -> None:
         log.debug("__init__: platform=%s renderer=%s", platform, renderer)
         self.platform = platform
-        self.devices: dict[str, Device] = {}
-        # Last scan's live DeviceInfo per key — carries the firmware fingerprint
-        # (bcdDevice) that ``attach`` needs to resolve per-device quirks but the
-        # static ProductInfo can't know.  Populated by DiscoverDevices.  (#228)
-        self._scanned: dict[str, DeviceInfo] = {}
-        # Devices that were discovered but failed to connect, keyed by VID:PID.
-        # The model's queryable record of "what didn't come up, and why" — read
-        # back via the DeviceConnectionIssues command (bus-pure, survives the
-        # GUI not existing yet when the failure happened).
-        self._connect_issues: dict[str, ConnectResult] = {}
-        self.events = EventBus()
+        self._events = EventBus()
         self.settings = Settings(platform.paths())
         self.themes = FileContentStore(platform.paths())
-        self.media = MediaService()
+        #: What video work is handed to -- the ffmpeg programs unless injected.
+        self.video_tool: VideoTool = video_tool or FfmpegTool(
+            platform.software_install_hint, platform.full_ffmpeg_hint)
+        self.media = MediaService(video_tool=self.video_tool)
+        #: The trimmers' previews, run here so a window only draws them.
+        self.clip_previews = ClipPreviews(video_tool=self.video_tool)
         # The current background per device.  Here rather than on
         # DisplayService because ``_wire_display`` rebuilds that service
         # whenever a renderer is attached, and a background that vanished on
@@ -136,24 +152,32 @@ class App:
         # Currently-loaded Theme per device — set by LoadTheme, read by
         # RenderAndSend ticker, cleared on DisconnectDevice.
         self.active_themes: dict[str, Theme] = {}
+        # Panels a one-shot push holds (SendImage / SendColor / SendFrame /
+        # SetLedColors): nothing implicit may paint over them until the next
+        # theme load or LED settings change.  In memory only — a restart, like
+        # a reconnect, gives the panel back to its saved theme (#306).
+        self.held: set[str] = set()
         # Per-device LED runtime counters — populated lazily by RenderLed,
         # cleared by DisconnectDevice.  Not persisted — these are tick
         # phase counters, not user prefs.
         self.led_runtime: dict[str, LedRuntimeState] = {}
-        self.led_effects = LEDEffectEngine()
-        # Latest RAW sensor sample, cached from the MetricsLoop broadcast
-        # (once per refresh_interval_s).  Per-tick consumers — RenderLed driven
-        # by the 150 ms LedAnimationLoop — read THIS instead of re-polling the
-        # sensors ~7×/s.  A per-tick re-poll resampled instantaneous readings,
-        # so the displayed metric flickered between ticks (the "sporadic
-        # metrics" bug).  Kept raw (un-personalized) so consumers apply their
-        # own temp-unit conversion exactly as a fresh read did.  ``None`` until
-        # the first broadcast — consumers fall back to a one-off read.
-        self.last_raw_readings: dict[str, float] | None = None
-        self.last_raw_snapshot: HardwareMetrics | None = None
-        # Cloud theme catalog + service.  HTTP adapter is the only seam
-        # that talks to the network; tests inject a fake fetcher.
-        self.http = UrllibHttpFetcher()
+        # What every module's host reaches: what it draws on a panel, what
+        # flows between it and the App, what it may borrow.  Before the LED
+        # engine, which asks the modules' live colours for a cooler (#160).
+        # ``drawing`` and ``feeds`` are also the App's own handles: Commands
+        # put a module's drawing back, and the LED engine asks the colours.
+        self.drawing = PanelDrawing(self)
+        self.feeds = ModuleFeeds(self)
+        self.module_services = ModuleServices(
+            drawing=self.drawing, feeds=self.feeds, resources=ModuleResources(self))
+        self.led_effects = LEDEffectEngine(live=self.feeds.live_led_colors)
+        # Each panel's game-mode hysteresis -- whether a busy CPU holds it and
+        # how far the count has run.  The App's, not the task's, because
+        # every frame source must be able to ask "is this panel held?".
+        self.game_gates: dict[str, GameModeGate] = {}
+        # Cloud theme catalog + service.  The platform's fetcher is the only
+        # seam that talks to the network -- a test or dev platform's is offline.
+        self.http = platform.http_fetcher()
         self.cloud_themes = CloudThemeService(
             catalog=CzhordeCatalog(
                 http=self.http,
@@ -165,18 +189,22 @@ class App:
                 cache_dir=platform.paths().data_dir() / "web",
             ),
             paths=platform.paths(),
+            video_tool=self.video_tool,
         )
         # GitHub releases adapter for `check_for_update` Command.
         self.github_releases = GitHubReleases(http=self.http)
         # Per-resolution data installer (themes + cloud previews +
         # masks).  Dispatched from DiscoverDevices when an attached
-        # device's resolution hasn't been seen before.
-        from .adapters.repo.data_install import HttpDataInstaller
-        from .services.data_install import DataInstallService
-        self.data_install = DataInstallService(
-            paths=platform.paths(),
-            installer=HttpDataInstaller(http=self.http),
-        )
+        # device's resolution hasn't been seen before.  Injected by a test
+        # that must see what is installed; the default runner below is built
+        # on whichever one this is, so the two can never disagree.
+        if data_install is None:
+            from .adapters.repo.data_install import HttpDataInstaller
+            data_install = DataInstallService(
+                paths=platform.paths(),
+                installer=HttpDataInstaller(http=self.http),
+            )
+        self.data_install = data_install
         # ...and the worker that runs it OFF the caller's thread.  Six
         # archives (~30 MB for a non-square panel) used to download inline
         # from ConnectDevice, which put them on the GUI's startup path — the
@@ -202,7 +230,10 @@ class App:
             from .adapters.infra.video_export_runner import (
                 ThreadVideoExportRunner,
             )
-            video_export_runner = ThreadVideoExportRunner(self.events)
+            video_export_runner = ThreadVideoExportRunner(
+                self.events, self.themes,
+                install_hint=platform.software_install_hint,
+                video_tool=self.video_tool)
         self.video_export_runner: VideoExportRunner = video_export_runner
         # Per-device slideshow cursor — tick-driven, no background thread.
         self.slideshow = SlideshowService()
@@ -213,19 +244,32 @@ class App:
         # ``audio=True``, persist it in ``screencast_region``, and never see a
         # bar.  Started by ``StartScreencast``, stopped by ``StopScreencast``
         # once no device still wants it.
-        self.audio = AudioCapture()
-        # Per-device send workers (actors) — one owns each device's wire,
+        # Injected by a test that turns screencast audio on: the real one
+        # opens the microphone on a native thread that outlives the test.
+        self.audio = audio if audio is not None else AudioCapture()
+        # Per-device send workers (``SendWorkers``, built by ``Connections``) —
+        # one owns each device's wire,
         # serializing every write + keepalive-resending volatile (Bulk/LY)
         # firmware (absorbing the former KeepaliveService cache).  Created on
         # connect, dropped on disconnect.  The
         # scheduler (execution) is injected so tests drive it deterministically
         # (``SyncSendScheduler``); production defaults to a thread per device.
         # See ``doc/SEND_FOUNDATION.md``.
-        self.senders: dict[str, DeviceSender] = {}
         if send_scheduler is None:
             from .adapters.infra.send_scheduler import ThreadSendScheduler
             send_scheduler = ThreadSendScheduler()
-        self._send_scheduler: SendScheduler = send_scheduler
+        # The attached devices, their connections and their send workers.
+        self.connections = Connections(
+            platform, self.settings, self, self.events, send_scheduler, DEVICES,
+            new_watcher=self._new_watcher)
+        # Read-only views of what ``connections`` owns, for the many readers.
+        self.devices: Mapping[str, Device] = self.connections.devices
+        self.senders = self.connections.senders
+        # The coldplug, under the name ``AppProxy`` also answers to
+        # (proxy.py): the gui splash calls it on whichever it holds, so it
+        # must stay on the App's own surface -- the proxy has no
+        # ``connections``.  An alias, not a method: the work is Connections'.
+        self.discover_and_connect = self.connections.discover_and_connect
         # One-time library migration: early cutover builds saved user
         # content directly under user_content_dir (`theme{w}{h}`, `web`);
         # the current layout roots it under `data/` (mirroring the shipped
@@ -251,8 +295,15 @@ class App:
         # Diagnostics port — health / doctor / debug-report / package-manager /
         # gpu-reader, bound to this platform.  Core Commands + quickstart reach
         # diagnostics through this injected port (never importing the adapter).
-        from .adapters.diagnostics.adapter import DiagnosticsAdapter
-        self.diagnostics: Diagnostics = DiagnosticsAdapter(platform)
+        # Injected by a test that must tell its answers from the real suite's.
+        if diagnostics is None:
+            from .adapters.diagnostics.adapter import DiagnosticsAdapter
+            diagnostics = DiagnosticsAdapter(platform)
+        self.diagnostics: Diagnostics = diagnostics
+        # TLS for the LAN API — ``ProvideApiTls`` reaches it through this port,
+        # so no UI imports the adapter or does network I/O of its own.
+        from .adapters.infra.tls import CryptographyTls
+        self.tls: TlsIdentity = CryptographyTls()
         # Quickstart — guided first-session orchestrator.  Sequences
         # doctor + scan with explicit step boundaries so any UI renders
         # the same flow.
@@ -268,6 +319,8 @@ class App:
         # slow sensor broadcast — breathing/colour-cycle/rainbow/carousel need
         # the C#-cadence to actually animate.  Same opt-in start as metrics_loop.
         self.led_animation_loop = LedAnimationLoop(self)
+        # The one video ticker (#249) — see services/video_loop.py.
+        self.video_loop = VideoLoop(self)
         self._renderer = renderer
         # DisplayService is lazy: needs a Renderer.  None until one is set.
         self._display: DisplayService | None = None
@@ -284,17 +337,22 @@ class App:
         # {01.png, config1.dc} unit (cloud masks are read-only — the helper
         # no-ops for them).  See _helpers.persist_user_mask_dc.
         self.events.subscribe(OverlayChanged, self._persist_user_mask_dc)
+        # A layout edit or a mask's layout can add, move or take away a
+        # theme's module element (#328).  A theme load calls sync_element
+        # itself: its ThemeLoaded comes before the new layout is adopted.
+        self.events.subscribe(OverlayChanged, self.drawing.on_layout_changed)
+        self.events.subscribe(MaskApplied, self.drawing.on_layout_changed)
         # Hotplug bridge: connect a device the moment it appears.  The monitor
         # only PUBLISHES DeviceAttached — without this subscriber the splash
         # discover is the only connect path, so a device plugged in after
         # launch (or present-but-not-ready during the boot discover) never
         # connects (#139).  Core-level so CLI / API / GUI / daemon all benefit.
-        self.events.subscribe(DeviceAttached, self._on_device_attached)
+        self.events.subscribe(DeviceAttached, self.connections.on_device_attached)
         # ...and release it the moment it goes away.  Every hotplug monitor
         # PUBLISHED DeviceDetached but nothing subscribed, so an unplugged
         # device kept a dead transport in self.devices — the sender spun
         # forever and the replug could never reconnect (#254, #246).
-        self.events.subscribe(DeviceDetached, self._on_device_detached)
+        self.events.subscribe(DeviceDetached, self.connections.on_device_detached)
         # Rotation reload: when a device's orientation flips, reload its
         # active theme + mask from the orientation-keyed resolution dir
         # (theme1280480 ↔ theme4801280, web/zt1280480 ↔ web/zt4801280).
@@ -303,7 +361,9 @@ class App:
         # The cutover dropped this — rotation only switched the GUI browser, so
         # an active theme/mask stayed pinned to the landscape dir.  Core-level so
         # CLI / API / GUI / daemon all benefit.
-        self.events.subscribe(OrientationChanged, self._on_orientation_changed)
+        self.orientation_reload = OrientationReload(self)
+        self.events.subscribe(OrientationChanged,
+                              self.orientation_reload.on_orientation_changed)
         # Resume-from-suspend: the USB transport a device opened before the
         # machine slept is stale on wake — writes silently no-op (or the
         # consecutive-failure recovery never trips), so the panel stays blank
@@ -312,16 +372,29 @@ class App:
         # ConnectDevice reopens the transport and emits DeviceConnected, after
         # which the metrics / LED-animation loops and render observers resume on
         # their own.  Core-level so the daemon, GUI and CLI all recover.
-        self.events.subscribe(SystemResumed, self._on_system_resumed)
-        # Hotplug listener — caller (daemon, GUI launcher, tests) decides
-        # whether to ``start_hotplug``.  In-process CLI scripts that
-        # only do one Command don't need it; the daemon and GUI do.
-        self._hotplug_started = False
-        # Whether the one-shot coldplug has run this process.  Tracks that it
-        # RAN, not that it succeeded: ``start_session`` must not repeat a
-        # discover the gui's splash worker already did, or a device that
-        # failed to connect is retried and recorded twice.
-        self._coldplug_done = False
+        self.events.subscribe(SystemResumed, self.connections.on_system_resumed)
+        # Cloud tiles: a video downloaded while ffmpeg was missing, or whose
+        # GIF failed, had a static tile for good.  Each landed install gives
+        # its resolution's videos their GIFs, off every caller's thread.
+        self.preview_backfill = PreviewBackfill(self.cloud_themes)
+        self.events.subscribe(DataInstalled, self.preview_backfill.on_data_installed)
+        # Whether a newer TRCC exists: asked here, for every window, from
+        # start_session on -- never by a window (services/update_watch.py).
+        self.update_check = UpdateCheck(self)
+        self.update_watch = UpdateWatch(self.update_check.check,
+                                        self.update_check.report)
+        # Session prime: inside a long-lived session (daemon / gui / qtgui /
+        # api) a panel that connects, or whose themes finish installing,
+        # shows its saved display — decided HERE, once, instead of by each UI
+        # (#148 was one UI missing its copy).  Subscribed in __init__ on
+        # purpose: the bus calls handlers in subscription order, so the panel
+        # is primed before any UI hears DeviceConnected, and no UI races it.
+        # A one-shot CLI never starts a session, so ``trcc color`` does not
+        # load a theme first.
+        self.panel_prime = PanelPrime(self, self.devices, self.active_themes,
+                                      self.held)
+        self.events.subscribe(DeviceConnected, self.panel_prime.prime_all)
+        self.events.subscribe(DataInstalled, self.panel_prime.prime_all)
         # Seed the persisted GPU choice into the (singleton) enumerator so a
         # restart / CLI / API / daemon honours it, not just an in-session GUI
         # click — the composition root applies persisted state to the port.
@@ -330,198 +403,52 @@ class App:
             self.platform.sensors().set_preferred_gpu(self.settings.app.active_gpu)
         if self.settings.app.active_disk:
             self.platform.sensors().set_preferred_disk(self.settings.app.active_disk)
+        # The dashboard's FAN rows pick which header fills each LCD fan slot
+        # (#145).  Read only when a dashboard was saved; the sensors are built
+        # only when a row actually pins one, like the two choices above.
+        if self.sysinfo.path.is_file():
+            from .core.commands._helpers import fan_slot_pins
+            self.sysinfo.load()
+            if pins := fan_slot_pins(self.sysinfo.panels):
+                self.platform.sensors().set_fan_slot_pins(pins)
+        # Every module, and the ones the user has on switched on: last, so a
+        # module's enable meets an App that is otherwise whole.  Enabling only
+        # registers; a module's hardware and threads start with the session.
+        self.catalog = ModuleCatalog(platform, self.settings, self.events, self.http,
+                                     self.themes, self.module_services, modules)
+        self.catalog.enable_saved()
 
-    def _persist_user_mask_dc(self, event: Any) -> None:
+    @property
+    def modules(self) -> ModuleRunner:
+        """Every module and which are on -- the catalog's runner."""
+        frame_log.debug("App.modules")
+        return self.catalog.modules
+
+    @property
+    def module_installer(self) -> ModuleInstaller:
+        """Getting more modules -- the catalog's installer."""
+        log.debug("App.module_installer")
+        return self.catalog.installer
+
+    @property
+    def module_devices(self) -> ModuleDevices:
+        """This user's reach to each module's USB devices -- the catalog's."""
+        log.debug("App.module_devices")
+        return self.catalog.devices
+
+    def _persist_user_mask_dc(self, event: OverlayChanged) -> None:
         """On any overlay-metric edit (``OverlayChanged``), rewrite an active
         user mask's ``config1.dc`` so its metric placement is editable +
-        durable.  ``event`` is ``Any`` to satisfy the ``Handler`` type, as
-        ``_on_visual_change`` does."""
+        durable."""
         log.debug("_persist_user_mask_dc: event=%s", event)
         from .core.commands._helpers import persist_user_mask_dc
         persist_user_mask_dc(self, event.key)
 
-    def _release_stale_device(self, key: str) -> None:
-        """Stop the sender and close a dead transport, keeping the content.
-
-        The teardown half of a replug.  Deliberately NOT :meth:`detach` —
-        that also drops ``active_themes`` / ``led_runtime`` / media /
-        slideshow, so the panel would come back BLANK.  Same choice
-        :meth:`_on_system_resumed` makes: release only what the vanished USB
-        node invalidated, so the next render repaints the same content.
-
-        Sender first, then close, matching :meth:`detach` — otherwise an
-        in-flight write races the disconnect.
-        """
-        self.stop_sender(key)
-        device = self.devices.pop(key, None)
-        if device is None:
-            return
-        try:
-            device.disconnect()
-        except Exception:
-            log.exception("_release_stale_device: disconnect %s raised", key)
-
-    def _on_device_detached(self, event: Any) -> None:
-        """Hotplug ``DeviceDetached`` → release the handle the unplug killed.
-
-        Without this the device stayed in ``self.devices`` holding a dead
-        transport, so (a) its ``DeviceSender`` spun forever logging a write
-        failure every ~150 ms, and (b) the replug's ``DeviceAttached`` hit the
-        "already connected" guard below and never reconnected — the panel only
-        recovered by restarting the process (#254, #246).
-        """
-        if event.key not in self.devices:
-            log.debug("_on_device_detached: %s not attached", event.key)
-            return
-        log.info("_on_device_detached: %s unplugged — stopping sender + "
-                 "releasing stale transport", event.key)
-        self._release_stale_device(event.key)
-
-    def _on_device_attached(self, event: Any) -> None:
-        """Hotplug ``DeviceAttached`` → connect the device.
-
-        Runs on the hotplug poll thread (same off-main-thread pattern the
-        splash ``BootstrapWorker`` already uses for ``ConnectDevice``).  A
-        genuinely-connected device is a no-op, so coldplug replays and
-        duplicate adds stay idempotent.  On success ``ConnectDevice`` emits
-        ``DeviceConnected``, which UIs already observe.
-        """
-        existing = self.devices.get(event.key)
-        if existing is not None and existing.is_connected:
-            log.debug("_on_device_attached: %s already connected", event.key)
-            return
-        if existing is not None:
-            # Present but DEAD: the detach event never arrived (coalesced or
-            # dropped udev event, or a monitor that only reports adds).  The
-            # entry is a corpse holding a stale transport, so tear it down
-            # rather than bail — bailing here was the #254 / #246 bug.
-            log.info("_on_device_attached: %s present but not connected — "
-                     "releasing stale transport before reconnect", event.key)
-            self._release_stale_device(event.key)
-        log.info("_on_device_attached: connecting %s", event.key)
-        from .core.commands import ConnectDevice
-        self.dispatch(ConnectDevice(key=event.key))
-
-    def _on_system_resumed(self, _event: Any) -> None:
-        """``SystemResumed`` → reconnect every attached device after wake.
-
-        Runs on the power-listener thread — the same off-main-thread pattern
-        ``_on_device_attached`` uses to dispatch ``ConnectDevice``.  The device
-        is already in ``self.devices`` with a STALE transport, so we rebuild it
-        like a replug: stop the old send worker (it is bound to the dead device),
-        release the stale transport, then ``ConnectDevice`` re-attaches a fresh
-        device + transport, re-handshakes, starts a new sender and emits
-        ``DeviceConnected``.  We deliberately do NOT ``detach`` — that would drop
-        the active theme / LED runtime and the panel would come back blank;
-        keeping them lets the metrics / LED-animation loops and render observers
-        repaint the same content on the next tick.  So both the LED segment
-        displays and the LCD panels recover without a manual restart (#189).
-        """
-        from .core.commands import ConnectDevice
-        keys = list(self.devices)
-        log.info("_on_system_resumed: reconnecting %d device(s) after wake", len(keys))
-        for key in keys:
-            old = self.devices.get(key)
-            log.info("_on_system_resumed: %s — stale transport after suspend, "
-                     "stop sender + reopen", key)
-            self.stop_sender(key)
-            if old is not None:
-                try:
-                    old.disconnect()
-                except Exception:
-                    log.exception("_on_system_resumed: disconnect %s raised", key)
-            self.dispatch(ConnectDevice(key=key))
-
-    def _on_orientation_changed(self, event: Any) -> None:
-        """``OrientationChanged`` → reload the active theme + mask from the
-        orientation-keyed resolution dir.
-
-        Non-square panels store theme / web-mask catalogs per oriented
-        resolution (``theme1280480`` vs ``theme4801280``, ``web/zt1280480`` vs
-        ``web/zt4801280``).  On rotation the active content must follow — the
-        port of the C# ``UpDateUCComboBox1`` reload.  Theme first, then the
-        user mask (so an explicitly-applied mask wins over the theme's bundled
-        one).  Each reload is best-effort + skipped when no rotated variant is
-        on disk (the renderer pixel-rotates the landscape art as fallback,
-        matching C# ``isFanZhuan``).  ``event`` is ``Any`` to satisfy the
-        ``Handler`` type, as the other subscribers do.
-        """
-        key = event.key
-        device = self.devices.get(key)
-        if device is None or device.profile is None:
-            log.debug("_on_orientation_changed: %s not connected — skip", key)
-            return
-        bw, bh = oriented_resolution(device.profile.resolution, event.degrees)
-        paths = self.platform.paths()
-        s = self.settings.for_device(key)
-        log.info("_on_orientation_changed: %s degrees=%d catalog=%dx%d",
-                 key, event.degrees, bw, bh)
-
-        from .core.commands import ApplyMask, LoadCloudTheme, LoadTheme
-        from .core.commands._helpers import oriented_theme_path
-
-        web_root = paths.data_dir() / "web"
-
-        # Active theme → reload from the rotated-resolution theme dir.  Shared
-        # resolver with RestoreLastTheme so connect-restore + runtime rotation
-        # agree on the oriented variant (#136).
-        #
-        # reset_overrides=False: a rotation re-roots the SAME theme to its
-        # oriented variant — it is NOT an explicit theme switch.  The original
-        # C# app rotates at the render layer and NEVER drops the user's overlay/
-        # background/mask edits on rotate; legacy's startup restore likewise
-        # re-applied them.  Resetting here (the old default=True) PERSIST-CLEARED
-        # user_overlay_elements + stopped video + reverted the cloud background —
-        # so on a connect/restart the user's "last preview with changes" was lost
-        # before RestoreLastTheme could replay it.  Preserve them; the dedicated
-        # cloud-background + mask reload blocks below still re-resolve those two
-        # to the oriented resolution.  (Catalog selection + encode are untouched,
-        # so the hardware-verified widescreen behavior in #169 is unaffected.)
-        if s.current_theme:
-            cur = Path(s.current_theme)
-            cand = oriented_theme_path(self, key, cur, degrees=event.degrees)
-            if cand != cur:
-                log.info("_on_orientation_changed: reload theme %s → %s "
-                         "(preserve overrides)", cur.name, cand)
-                self.dispatch(LoadTheme(key=key, path=cand,
-                                        reset_overrides=False))
-
-        # Active cloud background → re-apply from the rotated-resolution web dir.
-        # Stored as ``web/{res}/<id>``; ``LoadCloudTheme`` now materialises per
-        # ORIENTED resolution, so re-dispatching it re-fetches ``web/{bw}{bh}/<id>``
-        # and re-applies — the port of the C# ``buttonSelectBackgroundImage`` →
-        # ``ucThemeWeb1.CheakDirectionB`` on every rotation.  After the theme
-        # reload (which may reset the override) and before the mask (so the mask
-        # still composites on top).  User-uploaded backgrounds (under
-        # ``user_content_dir``) are native-res and stay.
-        bgp = s.background_path
-        if bgp:
-            bg_path = Path(bgp)
-            if (bg_path.parent.parent == web_root
-                    and bg_path.parent.name.isdigit()
-                    and bg_path.parent.name != f"{bw}{bh}"):
-                log.info("_on_orientation_changed: reload cloud background "
-                         "%s → web/%dx%d", bg_path.name, bw, bh)
-                self.dispatch(LoadCloudTheme(key=key, theme_id=bg_path.stem))
-
-        # Active user mask → re-resolve to the rotated zt dir (after the theme,
-        # so it overrides the theme's bundled mask).  Only cloud zt masks have
-        # per-orientation variants; user-uploaded masks are native-res and stay.
-        mp = s.mask_path
-        if mp and s.mask_visible:
-            mask_path = Path(mp)
-            zt_parent = mask_path.parent.parent  # .../web/zt{w}{h}
-            if (zt_parent.parent == web_root
-                    and zt_parent.name.startswith("zt")):
-                # Same SKU library on the way out as on the way in: a
-                # 480x480 panel at PM 3 lives in zt480480y, and rotating it
-                # into plain zt480480 would silently swap its mask set.
-                cand = (self.libraries(key).cloud_mask_dir(bw, bh)
-                        / mask_path.parent.name)
-                if cand.exists() and cand != mask_path.parent:
-                    log.info("_on_orientation_changed: reload mask %s → %s",
-                             mask_path.parent.name, cand)
-                    self.dispatch(ApplyMask(key=key, path=cand))
+    def _new_watcher(self, key: str) -> ReconnectWatcher:
+        """A reconnect watcher for *key*.  Every scheduler task is handed the
+        App, so the App builds it; ``Connections`` only asks for one."""
+        log.debug("_new_watcher: %s", key)
+        return ReconnectWatcher(self, key)
 
     def libraries(self, key: str) -> DeviceLibraries:
         """The artwork libraries the device at *key* reads from.
@@ -545,13 +472,26 @@ class App:
         resolution = profile.resolution
         libs = DeviceLibraries(
             paths,
-            variant=artwork_variant(resolution, hs.sub_byte),
+            # Themes and backgrounds take the SAME letter today -- every rule
+            # the C# has for them agrees.  They are separate fields because the
+            # C# keeps separate directory families and 360x360 already
+            # disagrees (ThemeML360360m exists, GifDirectoryWeb360360m does
+            # not), so the seam has to exist before that rule can be added.
+            theme_variant=theme_variant(resolution, hs.sub_byte),
+            background_variant=background_variant(resolution, hs.sub_byte),
             mask_variant=mask_variant(resolution, hs.sub_byte, hs.pm_byte),
         )
-        log.debug("libraries: %s %dx%d sub=%d pm=%d → variant=%r mask=%r",
+        log.debug("libraries: %s %dx%d sub=%d pm=%d → theme=%r bg=%r mask=%r",
                   key, *resolution, hs.sub_byte, hs.pm_byte,
-                  libs.variant, libs.mask_variant)
+                  libs.theme_variant, libs.background_variant,
+                  libs.mask_variant)
         return libs
+
+    @property
+    def has_renderer(self) -> bool:
+        """Whether a Renderer is attached -- an LED-only App has none (#299)."""
+        frame_log.debug("App.has_renderer: %s", self._renderer is not None)
+        return self._renderer is not None
 
     def set_renderer(self, renderer: Renderer) -> None:
         """Attach a Renderer (headless modes can defer until needed)."""
@@ -559,15 +499,24 @@ class App:
         self._renderer = renderer
         self._wire_display(renderer)
 
+    def _unsupported_sensors(self) -> frozenset[str]:
+        """The host's static "no backend reads this" set -- asked by the
+        overlay only when a metric comes back blank, so building an App does
+        not build the sensors (see OverlayService.__init__)."""
+        unsupported = self.platform.sensors().unsupported()
+        frame_log.debug("App._unsupported_sensors: %d key(s)", len(unsupported))
+        return unsupported
+
     def _wire_display(self, renderer: Renderer) -> None:
         log.debug("_wire_display: renderer=%s", type(renderer).__name__)
         self._display = DisplayService(
             renderer=renderer,
             themes=self.themes,
-            # The host's static "can never read this" set, resolved ONCE —
-            # see OverlayService.__init__.
+            # The host's static "can never read this" set, asked only when a
+            # metric comes back blank — see OverlayService.__init__.
             overlay=OverlayService(
-                renderer, unsupported=self.platform.sensors().unsupported(),
+                renderer,
+                unsupported=self._unsupported_sensors,
             ),
             settings=self.settings,
             media=self.media,
@@ -595,7 +544,7 @@ class App:
         the renderer directly without going through DisplayService's
         scene cache.  Raises if no renderer is attached.
         """
-        log.debug("renderer")
+        frame_log.debug("renderer")
         if self._renderer is None:
             raise RuntimeError(
                 "Renderer unavailable — call App.set_renderer(...) first"
@@ -604,146 +553,27 @@ class App:
 
     # ── Device lifecycle ──────────────────────────────────────────────
 
-    def attach(self, vid: int, pid: int, *,
-               quirk_transport: bool = False) -> Device:
-        """Build and cache a Device for (vid, pid).  Does not connect.
-
-        Resolves the right transport for the device's wire via the
-        Platform, then DI's it into the Device constructor.  Device
-        classes never touch Platform — they only know their transport.
-
-        *quirk_transport* opts in to a firmware's overriding transport (the
-        HID output-report one, #228).  It is **off by default on purpose**:
-        that override is keyed on ``(vid, pid, bcdDevice)``, and that
-        fingerprint is NOT unique — Thermalright ships several panels as
-        ``0416:5302`` firmware 4.07.  At least one of them (#267) handshakes
-        correctly on the ordinary transport, at its true landscape size, while
-        the override has never been confirmed to drive any real panel by
-        anyone, including the reporter who supplied it.  So the proven path
-        goes first and ``ConnectDevice`` retries with the override only if
-        that fails — an unproven path can then only ever help.
-        """
-        log.info("attach: %04x:%04x quirk_transport=%s", vid, pid, quirk_transport)
-        info = find_product(vid, pid)
-        if info is None:
-            raise DeviceNotFoundError(
-                f"Unknown product: {vid:04x}:{pid:04x}"
-            )
-        cls = DEVICES[info.wire]
-        quirks = self._quirks_for(vid, pid)
-        # Which transport a WIRE needs is the Platform's business — it owns the
-        # Wire→opener table, so this no longer branches on Wire.SCSI.  What
-        # remains is a FIRMWARE override: one revision accepts only HID output
-        # reports (#228), and that is keyed on (vid, pid, bcdDevice), not on
-        # wire — so it belongs here with the rest of quirk resolution.
-        if quirks.hid_reports and quirk_transport:
-            from .adapters.device.transport import HidApiTransport
-            log.info("attach: %04x:%04x retrying on HID output reports (quirk)",
-                     vid, pid)
-            transport = HidApiTransport(vid, pid)
-        else:
-            if quirks.hid_reports:
-                log.debug("attach: %04x:%04x has a HID output-report quirk, "
-                          "trying the ordinary transport first", vid, pid)
-            transport = self.platform.open_transport(info.wire, vid, pid)
-        device = cls(info, transport)
-        # Hand down the OS-specific EACCES hint (resolved here, where Platform
-        # is in scope) so the device's recovery tracker can surface it without
-        # the device knowing which OS it's on.
-        device.set_permission_hint(self.platform.permission_denied_hint())
-        # Where this device may persist its own state — resolved through the
-        # Paths port here, so no adapter has to reach for Path.home().
-        device.set_state_dir(self.platform.paths().config_dir())
-        # Inject firmware-specific overrides resolved from the live fingerprint.
-        device.set_quirks(quirks)
-        self.devices[device.key] = device
-        log.debug("App.attach: %s → %s", device.key, cls.__name__)
-        return device
-
-    def remember_scan(self, infos: list[DeviceInfo]) -> None:
-        """Cache the live DeviceInfo per key from a scan, so a later ``attach``
-        can resolve firmware quirks from the fingerprint (bcdDevice).  (#228)"""
-        log.debug("remember_scan: infos=%s", infos)
-        for info in infos:
-            self._scanned[info.key] = info
-
-    def _quirks_for(self, vid: int, pid: int) -> DeviceQuirks:
-        """Resolve firmware quirks from the device's live fingerprint.
-
-        Quirks are keyed on ``(vid, pid, bcdDevice)``, and bcdDevice comes off
-        the USB descriptor — so it is knowable at connect time whether or not
-        anything scanned first.  We look in the scan cache, and **enumerate to
-        fill it when the key is missing** rather than assuming bcdDevice 0.
-
-        That assumption was a real bug (#267).  ``DiscoverDevices`` is the only
-        thing that populates the cache, and no CLI wire command runs it —
-        ``trcc display color`` / ``load-theme`` / ``led render`` and
-        ``trcc device connect`` all go straight to ``ConnectDevice``.  So a
-        quirked panel got its quirks in the GUI (which discovers at splash) and
-        none at all from the CLI: the Frozen Warframe SE was sent the very init
-        packet its quirk exists to suppress, rebooted mid-connect, and the
-        frame went to a device that was no longer listening — "153600 bytes
-        sent", blank screen.  A Command must not behave differently because
-        some *other* Command happened to run first.
-
-        Best-effort: an enumeration failure logs and falls back to the empty
-        default, because a quirk lookup must never be the thing that breaks a
-        connect.
-        """
-        key = f"{vid:04x}:{pid:04x}"
-        if key not in self._scanned:
-            log.debug("_quirks_for: %s not scanned — enumerating for its "
-                      "fingerprint", key)
-            try:
-                self.remember_scan(self.platform.scan_devices())
-            except Exception as e:
-                log.warning("_quirks_for: scan for %s failed (%s) — resolving "
-                            "quirks without a fingerprint", key, e)
-        info = self._scanned.get(key)
-        bcd = info.bcd_device if info is not None else 0
-        log.debug("_quirks_for: %s bcdDevice=0x%04x", key, bcd)
-        return quirks_for(vid, pid, bcd)
-
-    def get(self, key: str) -> Device:
-        """Look up an attached device.  Raises if not attached."""
-        # Per-frame: the render path looks the device up on every tick, so this
-        # was 16 records/second and 37% of everything a default log still
-        # wrote after the frame family was gated.  It was missed because
-        # app.py was excluded wholesale to special-case ``dispatch`` below.
-        frame_log.debug("get: key=%s", key)
-        device = self.devices.get(key)
-        if device is None:
-            raise DeviceNotFoundError(f"Not attached: {key}")
-        return device
-
     # ── Connect-issue model (queried via DeviceConnectionIssues) ─────────
-
-    def note_connect_issue(self, result: ConnectResult) -> None:
-        """Record a failed connect so any UI can query why it didn't come up."""
-        log.info("note_connect_issue: key=%s msg=%s", result.key, result.message)
-        self._connect_issues[result.key] = result
-
-    def clear_connect_issue(self, key: str) -> None:
-        """Drop a device's recorded failure (it connected, or it's gone)."""
-        if self._connect_issues.pop(key, None) is not None:
-            log.info("clear_connect_issue: key=%s", key)
-
-    def connection_issues(self) -> list[ConnectResult]:
-        """Current connect failures — the queryable model state."""
-        log.debug("connection_issues")
-        return list(self._connect_issues.values())
 
     def detach(self, key: str) -> None:
         """Disconnect and drop a device.  Frees the scene cache + active theme."""
         log.info("detach: key=%s", key)
-        self.clear_connect_issue(key)
+        self.connections.issues.clear(key)
+        self.senders.forget_lost(key)
+        was_casting = self.settings.for_device(key).screencast_region is not None
         # Stop the send worker BEFORE closing the transport so no in-flight
         # write races the disconnect (the scheduler joins the thread).
-        self.stop_sender(key)
-        device = self.devices.pop(key, None)
-        if device is not None:
-            device.disconnect()
+        self.stop_sources(key)
+        self.connections.drop(key)
+        if was_casting:
+            # After the pop: a panel counts as casting while it is attached,
+            # so released before it, the mic and the capture session stayed
+            # open with nothing casting (measured 2026-11-04).  Its saved cast
+            # stays, for its return.
+            from .core.commands.cast import release_unused_cast
+            release_unused_cast(self)
         self.active_themes.pop(key, None)
+        self.held.discard(key)
         self.led_runtime.pop(key, None)
         self.media.unload(key)
         self.backgrounds.clear(key)
@@ -772,19 +602,42 @@ class App:
         Without this, a daemon on those three comes up owning USB with
         nothing connected until the user physically replugs.
 
+        It also switches on the session prime (``PanelPrime``): from here on a
+        panel that connects, or whose themes finish installing, shows its saved
+        display.  Every UI used to do that its own way — the API not at all.
+
         Idempotent, like everything it calls: a repeat skips the coldplug and
         the loops early-return.  ``on_progress`` is forwarded to
         :meth:`discover_and_connect` for splash display.
         """
         log.info("start_session: coldplug_done=%s devices=%d",
-                 self._coldplug_done, len(self.devices))
-        if self._coldplug_done:
+                 self.connections.coldplug_done, len(self.devices))
+        self.panel_prime.start()
+        if self.connections.coldplug_done:
             log.info("start_session: coldplug already ran — skipping it")
         else:
-            self.discover_and_connect(on_progress)
-        self.start_hotplug()
+            self.connections.discover_and_connect(on_progress)
+        # The gui's splash coldplug ran before the session existed, so its
+        # connects primed nothing.  Idempotent for everything already primed.
+        self.panel_prime.prime_all()
+        self.connections.start_hotplug()
         self.metrics_loop.start()
         self.led_animation_loop.start()
+        self.video_loop.start()
+        self.update_watch.start()
+        self.modules.start_session()
+
+    @property
+    def events(self) -> EventBus:
+        """The in-process event bus (the ``CommandBus`` port)."""
+        frame_log.debug("events: in-process bus")
+        return self._events
+
+    @property
+    def remote(self) -> bool:
+        """False: this process runs the Commands (the ``CommandBus`` port)."""
+        log.debug("remote: in-process App")
+        return False
 
     def close(self) -> None:
         """Disconnect every attached device + stop background threads.
@@ -796,207 +649,78 @@ class App:
         alive past ``QApplication.quit()``.
         """
         log.info("close: devices=%d", len(self.devices))
+        self.update_watch.stop()
         self.metrics_loop.stop()
         self.led_animation_loop.stop()
-        self.stop_hotplug()
+        # Each module ends what it runs; the user's choice stays saved.
+        self.modules.close()
+        self.video_loop.stop()
+        self.clip_previews.close()
+        self.connections.stop_hotplug()
         # Blank every panel before releasing it so it goes dark on shutdown
         # instead of holding its last frame lit (#143).  Best-effort: the
         # Command swallows a mid-unplug send, and any unexpected error here
         # must not block device release below.
         from .core.commands import SleepDevice
-        for key in list(self.devices):
+        # Connected panels only: an unconnected one cannot take the black
+        # frame, and SleepDevice uses its device -- dispatching it would retry
+        # a failed connect (with its handshake retries) on the way out.
+        for key in [k for k, d in self.devices.items() if d.is_connected]:
             try:
                 self.dispatch(SleepDevice(key=key))
             except Exception:
                 log.exception("close: SleepDevice raised for %s", key)
         for key in list(self.devices):
             self.detach(key)
-        self._send_scheduler.shutdown()
+        self.senders.shutdown()
         self.data_install_runner.shutdown()
         self.video_export_runner.shutdown()
 
     # ── Send workers ──────────────────────────────────────────────────
 
-    def start_sender(self, key: str) -> None:
-        """Create + start the per-device send worker (idempotent).
+    def game_engaged(self, key: str) -> bool:
+        """Whether game mode holds *key*'s panel -- the C#'s ``myCpuHigh``.
 
-        Called after a successful ``ConnectDevice`` handshake.  The worker
-        owns the device's wire from here until ``stop_sender``.
+        Every producer of the panel's own picture asks this and stands still
+        while it is True, as the C#'s ``Timer_event`` returns before drawing
+        anything (FormCZTV.cs:2988): the video, the slideshow, the cast, the
+        stream and the reactive re-render.  Only the game task draws.
         """
-        device = self.devices.get(key)
-        if device is None:
-            log.warning("start_sender: %s not attached", key)
-            return
-        existing = self.senders.get(key)
-        if existing is not None:
-            if existing.device is device:
-                return
-            # A sender for a device we no longer hold.  An unstable replug
-            # produces several `add` events in a row, and this method runs on
-            # the hotplug thread: one pass can register a sender just after
-            # another has released the device it was built for.  Treating
-            # "a sender exists" as "the right sender exists" then wedged the
-            # panel permanently — the stale worker logged `send() called
-            # before connect()` thousands of times while the freshly
-            # reconnected device never got a worker at all, because this
-            # returned early.  Only killing the process recovered it (#254).
-            log.warning(
-                "start_sender: %s has a sender bound to a released device — "
-                "replacing it (unstable replug)", key,
-            )
-            self.stop_sender(key)
-        sender = DeviceSender(
-            device, volatile=device.needs_keepalive,
-            on_failure=self._on_sender_failure,
-        )
-        self.senders[key] = sender
-        self._send_scheduler.add(sender)
-        log.info("start_sender: %s volatile=%s", key, device.needs_keepalive)
+        gate = self.game_gates.get(key)
+        engaged = gate is not None and gate.engaged
+        frame_log.debug("game_engaged: %s %s", key, engaged)
+        return engaged
 
-    def _on_sender_failure(self, key: str, exc: BaseException | None) -> None:
-        """A worker's fire-and-forget write failed — publish the same events a
-        Command's ``except TransportError`` would (the producer that submitted
-        it isn't waiting, so the sender routes the failure here)."""
-        if exc is None:
-            log.warning("_on_sender_failure: %s write returned False", key)
-            return
-        self.events.publish(ErrorOccurred(
-            message=str(exc), kind="transport", key=key,
-        ))
-        if isinstance(exc, DeviceDisconnectedError):
-            log.info("_on_sender_failure: %s auto-disconnect (recovery threshold)",
-                     key)
-            self.events.publish(DeviceDisconnected(key=key))
+    def stop_sources(self, key: str) -> None:
+        """Stop what plays on *key*'s panel: its screencast, slideshow, stream,
+        module source and game mode.
 
-    def add_task(self, task: SendTask) -> None:
-        """Drive *task* on the shared scheduler.
-
-        The scheduler is not device-senders-only: its contract is
-        ``key``/``wait``/``wake``/``run_once``, which is a periodic task and
-        says nothing about writing. This is the seam for anything else that
-        needs a cadence without owning a thread — the screencast driver is the
-        first. Such a task MUST use a namespaced key: the scheduler evicts by
-        key, so a bare device key would stop that device's own sender.
-        """
-        log.info("add_task: %s", task.key)
-        self._send_scheduler.add(task)
-
-    def remove_task(self, key: str) -> None:
-        """Stop driving the task registered under *key* (idempotent)."""
-        log.info("remove_task: %s", key)
-        self._send_scheduler.remove(key)
-
-    def stop_sender(self, key: str) -> None:
-        """Stop + drop the send worker for *key* (idempotent).
-
-        Also drops the device's NAMESPACED drivers — screencast and slideshow —
-        which live in the same scheduler.  Removing only the bare key would
-        leave a disconnected device being captured or rotated forever: the
-        driver would keep dispatching, and every turn would fail on a device
-        that is no longer attached.  The namespacing exists because the
-        scheduler evicts by key and would otherwise have killed this device's
-        own sender; that same namespacing is why each removal has to be
+        Only for letting the panel go (``detach``: a disconnect, quitting),
+        never for a blink -- see ``SendWorkers.stop``.  While the panel is away
+        the drivers wait (``BaseSendTask``), so a lost panel costs no capture.
+        The namespacing exists because the scheduler evicts by key and would
+        otherwise kill the device's own sender; it is also why each removal is
         explicit here, and why a NEW driver must be added to this list.
         """
-        from .services.screencast_driver import task_key as screencast_task
+        from .services.game_mode_driver import task_key as game_task
         from .services.slideshow_driver import task_key as slideshow_task
+        from .services.source_driver import live_task_keys
 
-        self._send_scheduler.remove(screencast_task(key))
-        self._send_scheduler.remove(slideshow_task(key))
-        sender = self.senders.pop(key, None)
-        if sender is None:
-            return
-        log.info("stop_sender: %s", key)
-        self._send_scheduler.remove(key)
-
-    def send(self, key: str, payload: Any, *, wait: bool = True) -> bool:
-        """Submit a frame to a device's send worker.
-
-        The single funnel for every wire write.  ``wait=True`` (default)
-        blocks for the device's success bool — one-shot CLI/API sends;
-        ``wait=False`` is fire-and-forget for the per-frame hot path.
-        """
-        sender = self.senders.get(key)
-        if sender is None:
-            log.warning("send: no sender for %s (not connected?)", key)
-            return False
-        return sender.submit(payload, wait=wait)
-
-    def exclusive_wire(self, key: str) -> AbstractContextManager[None]:
-        """Context manager holding a device's wire exclusively for a
-        multi-frame upload (boot animation), so the worker's frame/keepalive
-        writes can't interleave.  ``nullcontext`` when there's no sender."""
-        sender = self.senders.get(key)
-        if sender is None:
-            log.debug("exclusive_wire: no sender for %s — nullcontext", key)
-            return nullcontext()
-        return sender.exclusive()
+        log.info("stop_sources: %s", key)
+        # Every kind of live picture's driver, from the one list of kinds.
+        self.senders.drop_tasks([*live_task_keys(key), slideshow_task(key),
+                                 game_task(key)])
+        self.game_gates.pop(key, None)
+        # The panel's live picture, whichever it is -- its choice
+        # (``background``, ``screencast_region``) stays
+        # saved: only the running parts stop.
+        self.media.close_live(key)
+        self.media.close_inset(key)
+        self.media.close_element(key)
 
     # ── Coldplug ──────────────────────────────────────────────────────
 
-    def discover_and_connect(
-        self, on_progress: Callable[[str], None] | None = None,
-    ) -> None:
-        """Coldplug: discover attached devices and connect each.
-
-        Dispatches ``DiscoverDevices`` (enumerate the registry against live
-        USB), then ``ConnectDevice(key=…)`` per product (attach transport +
-        handshake).  Only the connect step populates ``self.devices``, which
-        every UI's sidebar / device picker reads — without this loop a
-        long-lived UI starts empty and every device-keyed dispatch errors with
-        "Not attached: vid:pid".  Long-lived UIs (gui / qtgui) call this once
-        on startup; ``start_hotplug`` handles live changes afterwards; one-shot
-        CLI scripts skip it.  ``on_progress`` receives a human string per step
-        (splash display); connect *failures* are logged + recorded on the App
-        model (queried via ``DeviceConnectionIssues``), never raised.
-        """
-        from .core.commands import ConnectDevice, DiscoverDevices
-
-        def _say(message: str) -> None:
-            log.debug("_say: message=%s", message)
-            if on_progress is not None:
-                on_progress(message)
-
-        log.info("discover_and_connect: starting coldplug")
-        self._coldplug_done = True
-        _say("Discovering devices…")
-        result = self.dispatch(DiscoverDevices())
-        for product in result.products:
-            _say(f"Connecting {product.vendor} {product.product}…")
-            connect = self.dispatch(ConnectDevice(key=product.key))
-            if not connect.ok:
-                log.warning(
-                    "discover_and_connect: connect %s failed: %s",
-                    product.key, connect.message,
-                )
-        log.info(
-            "discover_and_connect: %d product(s) discovered, %d attached",
-            len(result.products), len(self.devices),
-        )
-
     # ── Hotplug ───────────────────────────────────────────────────────
-
-    def start_hotplug(self) -> None:
-        """Start the OS hotplug listener (idempotent).
-
-        Translates udev / kernel events into ``DeviceAttached`` /
-        ``DeviceDetached`` events on ``self.events``.  Long-lived
-        processes (daemon, GUI) should call this once on startup;
-        one-shot CLI scripts can skip it.
-        """
-        log.info("start_hotplug: started=%s", self._hotplug_started)
-        if self._hotplug_started:
-            return
-        self.platform.hotplug().start(self.events)
-        self._hotplug_started = True
-
-    def stop_hotplug(self) -> None:
-        """Stop the hotplug listener (idempotent)."""
-        log.info("stop_hotplug: started=%s", self._hotplug_started)
-        if not self._hotplug_started:
-            return
-        self.platform.hotplug().stop()
-        self._hotplug_started = False
 
     # ── Command dispatch ──────────────────────────────────────────────
 
@@ -1019,23 +743,82 @@ class App:
         # per-frame family and are silenced with it, while one-shot dispatches
         # ("dispatch LoadTheme(...)") stay in every report, which is what a
         # report is read for.
-        sink = frame_log if cmd.LOG_LEVEL <= logging.DEBUG else log
-        sink.log(cmd.LOG_LEVEL, "dispatch %r", cmd)
-        result = cmd.execute(self)
+        # ``[origin]`` names the UI that asked (``UserInterface.dispatch``), or
+        # ``core`` for what the app does on its own.  It goes BEFORE the word:
+        # ``dev/tools/diagnose.py`` replays a report by matching
+        # ``dispatch Name(`` anywhere in the line, old reports and new.
+        origin = current_origin()
+        sink = sink_for(cmd.LOG_LEVEL, log, frame_log)
+        sink.log(cmd.LOG_LEVEL, "[%s] dispatch %r", origin, cmd)
+        if (why := self._lacks_capability(cmd) or self._module_off(cmd)) is not None:
+            result = cmd.refusal(why)
+        else:
+            if cmd.USES_DEVICE:
+                self._connect_for(cmd)
+            try:
+                result = cmd.execute(self)
+            except (NotADeviceKey, UsbBackendMissing) as e:
+                # Settings refused an entry for a key naming no device, or
+                # there is no libusb to scan with: the Command's own failed
+                # Result, as a capability refusal is -- the App stays up and
+                # every UI hears why (no libusb killed it at boot, 2026-12-02).
+                result = cmd.refusal(str(e))
         if not getattr(result, "ok", True):
-            log.warning(
-                "%s failed: %s",
-                type(cmd).__name__,
+            # A per-tick Command that fails fails again next tick: warn once
+            # per distinct message, or a broken screencast writes seven
+            # WARNINGs a second into the file ``trcc report`` sends.
+            warn = (partial(recurring_warning, log) if sink is frame_log
+                    else log.warning)
+            warn(
+                "[%s] %s failed: %s",
+                origin, type(cmd).__name__,
                 getattr(result, "message", "(no message)"),
             )
         else:
             sink.log(
                 cmd.LOG_LEVEL,
-                "%s ok: %s",
-                type(cmd).__name__,
+                "[%s] %s ok: %s",
+                origin, type(cmd).__name__,
                 getattr(result, "message", ""),
             )
         return result
+
+
+    def _lacks_capability(self, cmd: Command[Any]) -> str | None:
+        """Why *cmd*'s device cannot do what it ``REQUIRES``, or None."""
+        frame_log.debug("_lacks_capability: %s requires %s", type(cmd).__name__,
+                        cmd.REQUIRES.value if cmd.REQUIRES else "nothing")
+        if cmd.REQUIRES is None:
+            return None
+        from .core.commands._helpers import _lacks
+        return _lacks(self, getattr(cmd, "key", ""), cmd.REQUIRES)
+
+    def _module_off(self, cmd: Command[Any]) -> str | None:
+        """Why *cmd* cannot run because its ``MODULE`` is off or missing, or None."""
+        frame_log.debug("_module_off: %s module=%r", type(cmd).__name__, cmd.MODULE)
+        if not cmd.MODULE or self.modules.is_on(cmd.MODULE):
+            return None
+        if cmd.MODULE not in self.modules:
+            return f"the {cmd.MODULE} module is not installed -- install it in Modules"
+        return (f"{self.modules.manifest(cmd.MODULE).title} is off -- "
+                "turn it on in Modules")
+
+    def _connect_for(self, cmd: Command[Any]) -> None:
+        """Bring *cmd*'s device up before it runs — the one place that decides.
+
+        An attempt, never a gate: the Command still runs and says what an
+        absent device means to IT — ``SendColor`` fails, ``LoadTheme`` still
+        saves the choice.  A failed connect is recorded, so the Command's "Not
+        attached" carries the reason.
+        """
+        key = getattr(cmd, "key", "")
+        device = self.devices.get(key)
+        if not key or (device is not None and device.is_connected):
+            return
+        from .core.commands import EnsureConnected
+        log.info("_connect_for: %s needs %s — connecting", type(cmd).__name__,
+                 key)
+        self.dispatch(EnsureConnected(key=key))
 
 
 # =========================================================================
@@ -1086,14 +869,6 @@ class _DeviceRenderObserver:
             # up the change on the very next render — UIs don't have
             # to loop over handlers and force a re-render themselves.
             TempUnitChanged,
-            # Per-device clock + date format changes — DisplayService
-            # reads DeviceSettings.{time_format,date_format} in
-            # compute_clock; the Command's invalidate already drops
-            # the scene cache, this just kicks the re-render so the
-            # user sees the change without waiting for the next
-            # sensor tick.
-            TimeFormatChanged,
-            DateFormatChanged,
             # Any LED settings mutation (mode, colour, selected metric
             # page/zone, carousel) — re-render the device + preview right
             # away instead of waiting for the next sensor tick.  RenderLed
@@ -1103,7 +878,7 @@ class _DeviceRenderObserver:
         ):
             app.events.subscribe(event_cls, self._on_visual_change)
 
-    def _on_visual_change(self, event: Any) -> None:
+    def _on_visual_change(self, event: Event) -> None:
         """Any visual-mutation event → one RenderAndSend per affected key.
 
         Per-device events (BrightnessChanged, MaskApplied, etc.) carry
@@ -1111,8 +886,6 @@ class _DeviceRenderObserver:
         events (SensorsUpdated) re-render every connected device with
         an active theme — the new sensor reading affects every overlay.
         """
-        if self._app._renderer is None:  # pyright: ignore[reportPrivateUsage]
-            return
         keys: list[str]
         evt_key = getattr(event, "key", "")
         if evt_key:
@@ -1137,6 +910,7 @@ class _DeviceRenderObserver:
                 if d.is_connected
                 and (d.is_led or k in self._app.active_themes)
                 and k not in animating
+                and k not in self._app.held
             ]
         for key in keys:
             device = self._app.devices.get(key)
@@ -1154,6 +928,19 @@ class _DeviceRenderObserver:
                 # sensor broadcast doesn't race the metric page forward.
                 self._app.dispatch(self._RenderLed(key=key, advance=False))
                 continue
+            if Capability.FRAME_RENDER not in device.info.capabilities:
+                log.debug(
+                    "DeviceRenderObserver: skip %s for %s (draws no frames)",
+                    type(event).__name__, key,
+                )
+                continue
+            # No renderer stops the FRAME path only.  This guard sat at the
+            # top and skipped the LED branch too, which never needed one --
+            # an LED-only App (#299) would have frozen its segment displays.
+            if not self._app.has_renderer:
+                frame_log.debug("DeviceRenderObserver: skip %s for %s (no "
+                                "renderer)", type(event).__name__, key)
+                continue
             theme = self._app.active_themes.get(key)
             if theme is None:
                 log.debug(
@@ -1161,27 +948,18 @@ class _DeviceRenderObserver:
                     type(event).__name__, key,
                 )
                 continue
-            # A screencast OWNS the panel while it runs: its tick already
-            # composes background + mask + metrics at capture rate, so a
-            # reactive theme render here is a SECOND producer writing the same
-            # device.  It is not a harmless extra frame -- the two composites
-            # differ (the screencast's background is the captured region, this
-            # one's is the theme), so at ~7 fps capture against a 2 s sensor
-            # tick the panel alternated ~13 screen frames with one theme frame:
-            # the reported "blinking metrics mask" (2026-09-14).
-            #
-            # Gating the PRODUCER, not the send: the metrics still refresh,
-            # sooner in fact, because the capture tick composes them at 7 fps
-            # instead of 0.5 Hz.
-            if self._app.settings.for_device(key).screencast_region is not None:
-                log.debug(
-                    "DeviceRenderObserver: skip %s for %s (screencast owns "
-                    "the panel; its tick renders at capture rate)",
-                    type(event).__name__, key,
+            from .services.source_driver import cadence_owner
+            owner = cadence_owner(self._app, key)
+            if owner is not None:
+                frame_log.debug(
+                    "DeviceRenderObserver: skip %s for %s (%s owns the panel; "
+                    "its tick renders at its own rate)",
+                    type(event).__name__, key, owner,
                 )
                 continue
-            log.debug(
+            frame_log.debug(
                 "DeviceRenderObserver: %s for %s → RenderAndSend",
                 type(event).__name__, key,
             )
             self._app.dispatch(self._RenderAndSend(key=key))
+
