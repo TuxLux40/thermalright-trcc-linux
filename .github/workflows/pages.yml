@@ -24,6 +24,9 @@ concurrency:
 
 jobs:
   publish:
+    # Only the upstream repository hosts the module index (MODULE_INDEX_URL).
+    # Forks have no Pages site, so configure-pages would fail there.
+    if: github.repository == 'Lexonight1/thermalright-trcc-linux'
     runs-on: ubuntu-latest
     # A ceiling, not a target: the build is seconds, the deploy a minute.
     timeout-minutes: 10
